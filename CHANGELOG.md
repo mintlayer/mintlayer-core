@@ -9,7 +9,7 @@ Exceptions are the API server and WASM bindings, which have their own changelogs
 
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.5.0] - 2026-11-28
 
 ### Added
   - Node:
