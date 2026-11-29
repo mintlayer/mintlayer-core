@@ -739,6 +739,7 @@ async fn spending_the_genesis_premint_debits_the_address(#[case] seed: Seed) {
             spend_destination.clone(),
         ))
         .build();
+    let spend_tx_id = transaction.transaction().get_id();
 
     let block = create_block(
         &mut rng,
@@ -771,6 +772,18 @@ async fn spending_the_genesis_premint_debits_the_address(#[case] seed: Seed) {
         .unwrap()
         .expect("the spending transaction credits its destination");
     assert_eq!(spend_balance, premint_amount);
+
+    // both sides of the spend carry the transaction in their address history
+    let premint_history = db_tx.get_address_transactions(premint_address.as_str()).await.unwrap();
+    assert!(
+        premint_history.contains(&spend_tx_id),
+        "the spend is missing from the premint address history: {premint_history:?}"
+    );
+    let spend_history = db_tx.get_address_transactions(spend_address.as_str()).await.unwrap();
+    assert!(
+        spend_history.contains(&spend_tx_id),
+        "the spend is missing from the recipient address history: {spend_history:?}"
+    );
     let holders = db_tx
         .get_top_address_amounts(CoinOrTokenId::Coin, u32::MAX, None)
         .await
