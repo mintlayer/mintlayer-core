@@ -2298,8 +2298,6 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
 
                     match utxo.into_output() {
                         TxOutput::Burn(_)
-                        | TxOutput::Transfer(_, _)
-                        | TxOutput::LockThenTransfer(_, _, _)
                         | TxOutput::IssueNft(_, _, _)
                         | TxOutput::DataDeposit(_)
                         | TxOutput::CreateDelegationId(_, _)
@@ -2327,6 +2325,45 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                 .entry(address.clone())
                                 .or_default()
                                 .insert(tx.get_id());
+                        }
+                        // a spent block reward debits the address that received it, the same
+                        // way the spending of a transaction output does below; the genesis
+                        // premint is a Transfer output of the genesis block reward, so leaving
+                        // it undeleted keeps a phantom balance behind once it is spent
+                        TxOutput::LockThenTransfer(output_value, destination, _)
+                        | TxOutput::Transfer(output_value, destination) => {
+                            let address = Address::<Destination>::new(&chain_config, destination)
+                                .expect("Unable to encode destination");
+
+                            address_transactions
+                                .entry(address.clone())
+                                .or_default()
+                                .insert(tx.get_id());
+
+                            match output_value {
+                                OutputValue::TokenV0(_) => {}
+                                OutputValue::TokenV1(token_id, amount) => {
+                                    decrease_address_amount(
+                                        acc,
+                                        address,
+                                        &amount,
+                                        CoinOrTokenId::TokenId(token_id),
+                                        block_height,
+                                    )
+                                    .await;
+                                    transaction_tokens.insert(token_id);
+                                }
+                                OutputValue::Coin(amount) => {
+                                    decrease_address_amount(
+                                        acc,
+                                        address,
+                                        &amount,
+                                        CoinOrTokenId::Coin,
+                                        block_height,
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                     }
                 }
