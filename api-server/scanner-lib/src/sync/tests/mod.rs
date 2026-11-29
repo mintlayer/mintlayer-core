@@ -761,7 +761,7 @@ async fn spending_the_genesis_premint_debits_the_address(#[case] seed: Seed) {
         .await
         .unwrap();
     assert!(
-        balance.map_or(true, |amount| amount == Amount::from_atoms(0)),
+        balance.is_none_or(|amount| amount == Amount::from_atoms(0)),
         "the spent genesis premint is still counted on the address balance: {balance:?}"
     );
     let spend_address = Address::<Destination>::new(&chain_config, spend_destination)
