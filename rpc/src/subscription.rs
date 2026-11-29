@@ -17,6 +17,8 @@
 //! [Ethereum pubsub spec](https://geth.ethereum.org/docs/interacting-with-geth/rpc/pubsub).
 
 use jsonrpsee::{PendingSubscriptionAcceptError, SubscriptionMessage};
+
+use logging::log;
 use tokio::sync::mpsc;
 
 use utils_networking::broadcaster;
@@ -87,11 +89,29 @@ pub async fn accept<T>(pending: Pending) -> Result<Sink<T>, Error> {
 /// e.g. when the subscription parameters fail validation.
 ///
 /// Note that returning an error from a subscription method does not reach the client; the
-/// request must be rejected explicitly.
+/// request must be rejected explicitly. For a failure that is not the client's fault (a
+/// server-side or capacity problem), use [`reject_internal`], so that the client does not
+/// classify the failure as a mistake of its own.
 pub async fn reject(pending: Pending, message: impl std::fmt::Display) {
     pending
         .reject(jsonrpsee::types::error::ErrorObjectOwned::owned(
             jsonrpsee::types::error::INVALID_PARAMS_CODE,
+            message.to_string(),
+            None::<Box<serde_json::value::RawValue>>,
+        ))
+        .await;
+}
+
+/// Reject a subscription request with an internal-error code delivered to the client, e.g.
+/// when the node cannot serve the subscription for a reason that is not a client mistake
+/// (a failing handle call, the node shutting down).
+///
+/// As with [`reject`], returning an error from a subscription method does not reach the
+/// client; the request must be rejected explicitly.
+pub async fn reject_internal(pending: Pending, message: impl std::fmt::Display) {
+    pending
+        .reject(jsonrpsee::types::error::ErrorObjectOwned::owned(
+            jsonrpsee::types::error::INTERNAL_ERROR_CODE,
             message.to_string(),
             None::<Box<serde_json::value::RawValue>>,
         ))
@@ -144,7 +164,18 @@ async fn forward_queue<T, U: serde::Serialize, Q: EventQueue<T>>(
             return Ok(ForwardingEnd::QueueEnded);
         };
         if let Some(event) = filter_map_fn(event) {
-            subscription.send(&event).await?;
+            // a send failure means the client connection is gone: end the forwarder through the
+            // same ClientGone result as the subscription-closed path, instead of surfacing the
+            // transport error, so both close paths report the same server-side outcome; the
+            // failure is logged, so even a close that turns out to have another cause (e.g. a
+            // serialization failure of a future event type) leaves a trace
+            if let Err(err) = subscription.send(&event).await {
+                log::debug!(
+                    "The subscription forwarder could not send an event to the client: {err}; \
+                     ending the subscription as a client disconnect"
+                );
+                return Ok(ForwardingEnd::ClientGone);
+            }
         }
     }
 }

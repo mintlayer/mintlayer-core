@@ -76,17 +76,27 @@ impl RpcTradingPair {
         let Some(pairs) = pairs else {
             return Ok(None);
         };
+        // a raw list far longer than the cap cannot yield a valid subscription, even with
+        // every pair repeated, so it is rejected before any of it is parsed; within the
+        // bound, a pair listed several times counts once
+        if pairs.len() > MAX_TRADING_PAIRS * 4 {
+            return Err(RpcTradingPairError::TooManyPairs {
+                count: pairs.len(),
+                max: MAX_TRADING_PAIRS,
+            });
+        }
         // the pairs are parsed one by one into the set, so that an invalid one is reported
-        // without the others being buffered first; the cap applies to the distinct pairs
+        // and an over-long list is rejected without buffering more than the cap; the cap
+        // applies to the distinct pairs
         let mut set = DexTradePairSet::default();
         for pair in pairs {
             set.insert(pair.parse()?);
-        }
-        if set.len() > MAX_TRADING_PAIRS {
-            return Err(RpcTradingPairError::TooManyPairs {
-                count: set.len(),
-                max: MAX_TRADING_PAIRS,
-            });
+            if set.len() > MAX_TRADING_PAIRS {
+                return Err(RpcTradingPairError::TooManyPairs {
+                    count: set.len(),
+                    max: MAX_TRADING_PAIRS,
+                });
+            }
         }
         Ok((!set.is_empty()).then_some(set))
     }
@@ -114,7 +124,10 @@ fn parse_currency(side: &'static str, value: &str) -> Result<Currency, RpcTradin
 fn truncate(value: &str) -> String {
     match value.char_indices().nth(ECHOED_VALUE_CHARS) {
         // the index is a character boundary by construction
-        Some((index, _)) => value.get(..index).unwrap_or(value).to_owned(),
+        Some((index, _)) => value
+            .get(..index)
+            .expect("a char_indices index is a character boundary")
+            .to_owned(),
         None => value.to_owned(),
     }
 }
@@ -438,6 +451,18 @@ mod tests {
         // one more rejects the subscription
         assert_eq!(
             RpcTradingPair::parse_pairs(pairs_of(1..=max as u64 + 1)),
+            Err(RpcTradingPairError::TooManyPairs {
+                count: max + 1,
+                max
+            })
+        );
+        // the cap rejects while the list is being parsed: a malformed pair positioned
+        // after the cap-many valid ones is never reached, the cap error wins
+        let mut oversize: Vec<_> = (1..=max as u64).map(pair_of).collect();
+        oversize.push(pair_of(max as u64 + 1));
+        oversize.push(pair("not-a-currency", "coin"));
+        assert_eq!(
+            RpcTradingPair::parse_pairs(Some(oversize)),
             Err(RpcTradingPairError::TooManyPairs {
                 count: max + 1,
                 max
