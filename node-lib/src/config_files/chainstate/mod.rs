@@ -20,7 +20,11 @@ use serde::{Deserialize, Serialize};
 use chainstate::ChainstateConfig;
 
 /// The chainstate subsystem configuration.
+///
+/// Unknown keys are rejected so that a typo in the config file fails loudly
+/// instead of silently leaving the setting at its default.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ChainstateConfigFile {
     /// The number of maximum attempts to process a block.
     pub max_db_commit_attempts: Option<usize>,
