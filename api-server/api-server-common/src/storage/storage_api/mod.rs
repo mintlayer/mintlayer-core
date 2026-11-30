@@ -270,6 +270,13 @@ impl PoolDataWithExtraInfo {
     }
 }
 
+/// Freezing an already frozen order means the indexed state diverged from the
+/// chain (the consensus rules only allow one freeze), so callers surface it as
+/// an error instead of panicking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("Attempt to freeze an already frozen order")]
+pub struct OrderAlreadyFrozenError;
+
 #[derive(Debug, Eq, PartialEq, Clone, Encode, Decode)]
 pub struct Order {
     pub creation_block_height: BlockHeight,
@@ -340,9 +347,11 @@ impl Order {
         }
     }
 
-    pub fn freeze(self) -> Self {
-        assert!(!self.is_frozen);
-        Self {
+    pub fn freeze(self) -> Result<Self, OrderAlreadyFrozenError> {
+        if self.is_frozen {
+            return Err(OrderAlreadyFrozenError);
+        }
+        Ok(Self {
             creation_block_height: self.creation_block_height,
             conclude_destination: self.conclude_destination,
             give_currency: self.give_currency,
@@ -353,7 +362,7 @@ impl Order {
             ask_balance: self.ask_balance,
             is_frozen: true,
             next_nonce: self.next_nonce,
-        }
+        })
     }
 }
 
@@ -859,6 +868,15 @@ pub trait ApiServerStorageRead: Sync {
         token_id: TokenId,
     ) -> Result<Option<FungibleTokenData>, ApiServerStorageError>;
 
+    /// Point-in-time variant of [`Self::get_fungible_token_issuance`]: returns the token
+    /// issuance state as of `block_height`, i.e. the latest history row with
+    /// `block_height <= block_height`.
+    async fn get_fungible_token_issuance_at_or_below_height(
+        &self,
+        token_id: TokenId,
+        block_height: BlockHeight,
+    ) -> Result<Option<FungibleTokenData>, ApiServerStorageError>;
+
     async fn get_nft_token_issuance(
         &self,
         token_id: TokenId,
@@ -894,6 +912,14 @@ pub trait ApiServerStorageRead: Sync {
     ) -> Result<BTreeMap<CoinOrTokenStatistic, Amount>, ApiServerStorageError>;
 
     async fn get_order(&self, order_id: OrderId) -> Result<Option<Order>, ApiServerStorageError>;
+
+    /// Point-in-time variant of [`Self::get_order`]: returns the order state as of
+    /// `block_height`, i.e. the latest history row with `block_height <= block_height`.
+    async fn get_order_at_or_below_height(
+        &self,
+        order_id: OrderId,
+        block_height: BlockHeight,
+    ) -> Result<Option<Order>, ApiServerStorageError>;
 
     async fn get_all_orders(
         &self,

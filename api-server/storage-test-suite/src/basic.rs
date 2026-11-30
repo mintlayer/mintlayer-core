@@ -2181,7 +2181,7 @@ async fn orders<'a, S: for<'b> Transactional<'b>>(rng: &mut impl CryptoRng, stor
     );
 
     // Freeze an order
-    let order1_frozen = order1.clone().freeze();
+    let order1_frozen = order1.clone().freeze().unwrap();
     db_tx
         .set_order_at_height(order1_id, &order1_frozen, block_height.next_height())
         .await
@@ -2462,6 +2462,125 @@ where
     assert_eq!(
         db_tx.get_pool_delegations_at_or_below_height(pool_id, h30).await.unwrap(),
         BTreeMap::from([(d1_id, d1_h20), (d2_id, d2_h20)])
+    );
+
+    db_tx.commit().await.unwrap();
+    Ok(())
+}
+
+/// Point-in-time reads: connecting a block at height h must observe order and
+/// fungible token issuance state as of h, never rows written by higher blocks.
+async fn point_in_time_order_and_token_reads<S, Fut, F>(
+    storage_maker: Arc<F>,
+    seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(seed_maker());
+
+    let mut storage = storage_maker().await;
+    let mut db_tx = storage.transaction_rw().await.unwrap();
+    let chain_config = create_unit_test_config();
+    db_tx.reinitialize_storage(&chain_config).await.unwrap();
+
+    let (h5, h10, h15, h20, h30) = (
+        BlockHeight::new(5),
+        BlockHeight::new(10),
+        BlockHeight::new(15),
+        BlockHeight::new(20),
+        BlockHeight::new(30),
+    );
+
+    // token issuance rows across heights: the supply is minted at h30
+    let token_id = TokenId::random_using(&mut rng);
+    let (_, pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let token_at_h10 = FungibleTokenData {
+        token_ticker: "XXXX".as_bytes().to_vec(),
+        number_of_decimals: 18,
+        metadata_uri: "http://uri".as_bytes().to_vec(),
+        circulating_supply: Amount::ZERO,
+        total_supply: TokenTotalSupply::Unlimited,
+        is_locked: false,
+        frozen: IsTokenFrozen::No(IsTokenFreezable::Yes),
+        authority: Destination::PublicKeyHash(PublicKeyHash::from(&pk)),
+        next_nonce: AccountNonce::new(0),
+    };
+    let token_at_h30 = token_at_h10
+        .clone()
+        .mint_tokens(Amount::from_atoms(500), token_at_h10.next_nonce);
+    db_tx
+        .set_fungible_token_issuance(token_id, h10, token_at_h10.clone())
+        .await
+        .unwrap();
+    db_tx
+        .set_fungible_token_data(token_id, h30, token_at_h30.clone())
+        .await
+        .unwrap();
+
+    // token issuance is read as of the requested height
+    assert_eq!(
+        db_tx
+            .get_fungible_token_issuance_at_or_below_height(token_id, h5)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db_tx
+            .get_fungible_token_issuance_at_or_below_height(token_id, h15)
+            .await
+            .unwrap(),
+        Some(token_at_h10.clone())
+    );
+    assert_eq!(
+        db_tx
+            .get_fungible_token_issuance_at_or_below_height(token_id, h30)
+            .await
+            .unwrap(),
+        Some(token_at_h30.clone())
+    );
+
+    // order rows across heights: the order is partially filled at h30
+    let (order_id, order_at_h10) = random_order(
+        &mut rng,
+        h10,
+        CoinOrTokenId::Coin,
+        CoinOrTokenId::TokenId(token_id),
+    );
+    let order_at_h30 = order_at_h10.clone().fill(&chain_config, h30, Amount::from_atoms(1));
+    db_tx.set_order_at_height(order_id, &order_at_h10, h10).await.unwrap();
+    db_tx.set_order_at_height(order_id, &order_at_h30, h30).await.unwrap();
+
+    // order state is read as of the requested height
+    assert_eq!(
+        db_tx.get_order_at_or_below_height(order_id, h5).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        db_tx.get_order_at_or_below_height(order_id, h15).await.unwrap(),
+        Some(order_at_h10.clone())
+    );
+    assert_eq!(
+        db_tx.get_order_at_or_below_height(order_id, h30).await.unwrap(),
+        Some(order_at_h30.clone())
+    );
+
+    // the rollback of rows above h20 is observed by the bounded reads
+    db_tx.del_orders_above_height(h20).await.unwrap();
+    db_tx.del_token_issuance_above_height(h20).await.unwrap();
+    assert_eq!(
+        db_tx.get_order_at_or_below_height(order_id, h30).await.unwrap(),
+        Some(order_at_h10.clone())
+    );
+    assert_eq!(
+        db_tx
+            .get_fungible_token_issuance_at_or_below_height(token_id, h30)
+            .await
+            .unwrap(),
+        Some(token_at_h10)
     );
 
     db_tx.commit().await.unwrap();
@@ -2804,7 +2923,7 @@ where
     assert!(!has_more);
 
     // a frozen order is not part of the book either
-    let order2_frozen = order2.clone().freeze();
+    let order2_frozen = order2.clone().freeze().unwrap();
     db_tx
         .set_order_at_height(order2_id, &order2_frozen, block_height.next_height())
         .await
@@ -2983,6 +3102,7 @@ where
             point_in_time_pool_and_delegation_reads,
             storage_maker.clone()
         ),
+        make_test!(point_in_time_order_and_token_reads, storage_maker.clone()),
         make_test!(top_address_amounts, storage_maker.clone()),
         make_test!(order_book_entries, storage_maker.clone()),
         make_test!(get_utxos_batch_semantics, storage_maker.clone()),

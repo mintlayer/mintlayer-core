@@ -602,9 +602,24 @@ impl ApiServerInMemoryStorage {
     }
 
     fn get_order(&self, order_id: OrderId) -> Result<Option<Order>, ApiServerStorageError> {
+        self.get_order_at_or_below_height(order_id, None)
+    }
+
+    fn get_order_at_or_below_height(
+        &self,
+        order_id: OrderId,
+        max_height: Option<BlockHeight>,
+    ) -> Result<Option<Order>, ApiServerStorageError> {
         let order_result = self.orders_table.get(&order_id);
-        let order = order_result.and_then(|order| order.last_key_value().map(|(_, v)| v.clone()));
-        Ok(order)
+        let order = match order_result {
+            Some(order) => order,
+            None => return Ok(None),
+        };
+        let latest = match max_height {
+            Some(max_height) => order.range(..=max_height).next_back().map(|(_, v)| v.clone()),
+            None => order.last_key_value().map(|(_, v)| v.clone()),
+        };
+        Ok(latest)
     }
 
     fn get_orders_by_height(
@@ -1021,10 +1036,23 @@ impl ApiServerInMemoryStorage {
         &self,
         token_id: TokenId,
     ) -> Result<Option<FungibleTokenData>, ApiServerStorageError> {
-        Ok(self
-            .fungible_token_data
-            .get(&token_id)
-            .map(|by_height| by_height.values().last().cloned().expect("not empty")))
+        self.get_fungible_token_issuance_at_or_below_height(token_id, None)
+    }
+
+    fn get_fungible_token_issuance_at_or_below_height(
+        &self,
+        token_id: TokenId,
+        max_height: Option<BlockHeight>,
+    ) -> Result<Option<FungibleTokenData>, ApiServerStorageError> {
+        let by_height = match self.fungible_token_data.get(&token_id) {
+            Some(by_height) => by_height,
+            None => return Ok(None),
+        };
+        let latest = match max_height {
+            Some(max_height) => by_height.range(..=max_height).next_back().map(|(_, v)| v.clone()),
+            None => by_height.last_key_value().map(|(_, v)| v.clone()),
+        };
+        Ok(latest)
     }
 
     fn get_nft_token_issuance(

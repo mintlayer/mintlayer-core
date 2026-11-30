@@ -607,6 +607,15 @@ impl ApiServerStorageRead for ApiServerInMemoryStorageTransactionalRw<'_> {
         self.transaction.get_fungible_token_issuance(token_id)
     }
 
+    async fn get_fungible_token_issuance_at_or_below_height(
+        &self,
+        token_id: TokenId,
+        block_height: BlockHeight,
+    ) -> Result<Option<FungibleTokenData>, ApiServerStorageError> {
+        self.transaction
+            .get_fungible_token_issuance_at_or_below_height(token_id, Some(block_height))
+    }
+
     async fn get_nft_token_issuance(
         &self,
         token_id: TokenId,
@@ -655,6 +664,14 @@ impl ApiServerStorageRead for ApiServerInMemoryStorageTransactionalRw<'_> {
 
     async fn get_order(&self, order_id: OrderId) -> Result<Option<Order>, ApiServerStorageError> {
         self.transaction.get_order(order_id)
+    }
+
+    async fn get_order_at_or_below_height(
+        &self,
+        order_id: OrderId,
+        block_height: BlockHeight,
+    ) -> Result<Option<Order>, ApiServerStorageError> {
+        self.transaction.get_order_at_or_below_height(order_id, Some(block_height))
     }
 
     async fn get_all_orders(

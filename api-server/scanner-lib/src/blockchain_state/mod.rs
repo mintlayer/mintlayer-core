@@ -23,7 +23,8 @@ use futures::{TryStreamExt, stream::FuturesOrdered};
 use api_server_common::storage::storage_api::{
     ApiServerStorage, ApiServerStorageError, ApiServerStorageRead, ApiServerStorageWrite,
     ApiServerTransactionRw, CoinOrTokenStatistic, Delegation, FungibleTokenData, LockedUtxo, Order,
-    PoolDataWithExtraInfo, TransactionInfo, TxAdditionalInfo, Utxo, UtxoLock,
+    OrderAlreadyFrozenError, PoolDataWithExtraInfo, TransactionInfo, TxAdditionalInfo, Utxo,
+    UtxoLock,
     block_aux_data::{BlockAuxData, BlockWithExtraData},
 };
 use api_server_common::streaming::{STREAM_EVENTS_RETENTION_COUNT, StreamEvent, StreamEventId};
@@ -68,6 +69,8 @@ pub enum BlockchainStateError {
     StorageError(#[from] ApiServerStorageError),
     #[error("PoS accounting error: {0}")]
     PosAccountingError(#[from] PosError),
+    #[error("Order accounting error: {0}")]
+    OrderAccountingError(#[from] OrderAlreadyFrozenError),
     /// The trusted fee list supplied alongside a block batch does not align
     /// with the batch; scanning is aborted instead of indexing partial data.
     #[error("Trusted fee count mismatch: {fee_count} fee entries for {block_count} blocks")]
@@ -1285,7 +1288,10 @@ async fn calculate_tx_fee_and_collect_token_info<T: ApiServerStorageWrite>(
                     }
                     AccountCommand::ConcludeOrder(order_id)
                     | AccountCommand::FillOrder(order_id, _, _) => {
-                        let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                        let order = db_tx
+                            .get_order_at_or_below_height(*order_id, block_height)
+                            .await?
+                            .expect("must exist");
                         if let Some(id) = order.ask_currency.token_id() {
                             token_ids.insert(id);
                         }
@@ -1298,7 +1304,10 @@ async fn calculate_tx_fee_and_collect_token_info<T: ApiServerStorageWrite>(
                     OrderAccountCommand::FillOrder(order_id, _)
                     | OrderAccountCommand::FreezeOrder(order_id)
                     | OrderAccountCommand::ConcludeOrder(order_id) => {
-                        let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                        let order = db_tx
+                            .get_order_at_or_below_height(*order_id, block_height)
+                            .await?
+                            .expect("must exist");
                         if let Some(id) = order.ask_currency.token_id() {
                             token_ids.insert(id);
                         }
@@ -1444,12 +1453,16 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::FillOrder(order_id, _, _) => {
-                    if let Some(order) = db_tx.get_order(*order_id).await? {
+                    if let Some(order) =
+                        db_tx.get_order_at_or_below_height(*order_id, block_height).await?
+                    {
                         collect_order_tokens(&order, &mut transaction_tokens);
                     }
                 }
                 AccountCommand::ConcludeOrder(order_id) => {
-                    if let Some(order) = db_tx.get_order(*order_id).await? {
+                    if let Some(order) =
+                        db_tx.get_order_at_or_below_height(*order_id, block_height).await?
+                    {
                         collect_order_tokens(&order, &mut transaction_tokens);
                     }
                 }
@@ -1458,7 +1471,9 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
                 OrderAccountCommand::FillOrder(order_id, _)
                 | OrderAccountCommand::ConcludeOrder(order_id)
                 | OrderAccountCommand::FreezeOrder(order_id) => {
-                    if let Some(order) = db_tx.get_order(*order_id).await? {
+                    if let Some(order) =
+                        db_tx.get_order_at_or_below_height(*order_id, block_height).await?
+                    {
                         collect_order_tokens(&order, &mut transaction_tokens);
                     }
                 }
@@ -1691,7 +1706,7 @@ async fn tx_fees<T: ApiServerStorageRead>(
     let pos_accounting_adapter = PoSAccountingAdapterToCheckFees { pools };
     let tokens_view = StubTokensAccounting;
 
-    let orders_store = prefetch_orders(tx.inputs(), db_tx).await?;
+    let orders_store = prefetch_orders(tx.inputs(), db_tx, block_height).await?;
     let orders_db = orders_accounting::OrdersAccountingDB::new(&orders_store);
 
     let inputs_accumulator = ConstrainedValueAccumulator::from_inputs(
@@ -1756,6 +1771,7 @@ async fn prefetch_pool_data<T: ApiServerStorageRead>(
 async fn prefetch_orders<T: ApiServerStorageRead>(
     inputs: &[TxInput],
     db_tx: &T,
+    block_height: BlockHeight,
 ) -> Result<orders_accounting::InMemoryOrdersAccounting, ApiServerStorageError> {
     let mut orders_data = BTreeMap::<OrderId, OrderData>::new();
     let mut ask_balances = BTreeMap::<OrderId, Amount>::new();
@@ -1774,7 +1790,10 @@ async fn prefetch_orders<T: ApiServerStorageRead>(
                 OrderAccountCommand::FillOrder(order_id, _)
                 | OrderAccountCommand::FreezeOrder(order_id)
                 | OrderAccountCommand::ConcludeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must be present ");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must be present ");
                     let order_data = to_order_data(&order);
 
                     ask_balances.insert(*order_id, order.ask_balance);
@@ -1792,7 +1811,10 @@ async fn prefetch_orders<T: ApiServerStorageRead>(
                 | AccountCommand::ChangeTokenMetadataUri(_, _) => {}
                 AccountCommand::FillOrder(order_id, _, _)
                 | AccountCommand::ConcludeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must be present ");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must be present ");
                     let order_data = to_order_data(&order);
 
                     ask_balances.insert(*order_id, order.ask_balance);
@@ -2017,8 +2039,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
         match input {
             TxInput::AccountCommand(nonce, cmd) => match cmd {
                 AccountCommand::MintTokens(token_id, amount) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.mint_tokens(*amount, *nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2053,8 +2077,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     let total_burned =
                         calculate_tokens_burned_in_outputs(tx, token_id).expect("no overflow");
 
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.unmint_tokens(total_burned, *nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2078,8 +2104,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::FreezeToken(token_id, is_unfreezable) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.freeze(*is_unfreezable, *nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2103,8 +2131,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::UnfreezeToken(token_id) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.unfreeze(*nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2128,8 +2158,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::LockTokenSupply(token_id) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.lock(*nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2153,8 +2185,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::ChangeTokenAuthority(token_id, destination) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.change_authority(destination.clone(), *nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2178,8 +2212,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::ChangeTokenMetadataUri(token_id, metadata_uri) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.change_metadata_uri(metadata_uri.clone(), *nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2203,7 +2239,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::FillOrder(order_id, fill_amount_in_ask_currency, _) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must exist");
                     let order =
                         order.fill(&chain_config, block_height, *fill_amount_in_ask_currency);
 
@@ -2212,7 +2251,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     update_tokens_for_order(&order, &mut transaction_tokens);
                 }
                 AccountCommand::ConcludeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must exist");
                     let order = order.conclude();
 
                     db_tx.set_order_at_height(*order_id, &order, block_height).await?;
@@ -2222,7 +2264,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
             },
             TxInput::OrderAccountCommand(cmd) => match cmd {
                 OrderAccountCommand::FillOrder(order_id, fill_amount_in_ask_currency) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must exist");
                     let order =
                         order.fill(&chain_config, block_height, *fill_amount_in_ask_currency);
 
@@ -2230,15 +2275,21 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     update_tokens_for_order(&order, &mut transaction_tokens);
                 }
                 OrderAccountCommand::ConcludeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must exist");
                     let order = order.conclude();
 
                     db_tx.set_order_at_height(*order_id, &order, block_height).await?;
                     update_tokens_for_order(&order, &mut transaction_tokens);
                 }
                 OrderAccountCommand::FreezeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
-                    let order = order.freeze();
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must exist");
+                    let order = order.freeze()?;
 
                     db_tx.set_order_at_height(*order_id, &order, block_height).await?;
                     update_tokens_for_order(&order, &mut transaction_tokens);

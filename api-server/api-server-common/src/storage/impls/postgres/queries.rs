@@ -3506,13 +3506,26 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &self,
         token_id: TokenId,
     ) -> Result<Option<FungibleTokenData>, ApiServerStorageError> {
+        self.get_fungible_token_issuance_at_or_below_height(token_id, None).await
+    }
+
+    /// Returns the token issuance state as of `max_height`: the latest
+    /// `ml.fungible_token` history row with `block_height <= max_height`
+    /// (`None` means unbounded, i.e. the latest row).
+    pub async fn get_fungible_token_issuance_at_or_below_height(
+        &self,
+        token_id: TokenId,
+        max_height: Option<BlockHeight>,
+    ) -> Result<Option<FungibleTokenData>, ApiServerStorageError> {
+        let max_height = max_height.map(Self::block_height_to_postgres_friendly).transpose()?;
         let row = self
             .tx
             .query_opt(
                 "SELECT issuance FROM ml.fungible_token WHERE token_id = $1
+                    AND ($2::bigint IS NULL OR block_height <= $2)
                     ORDER BY block_height DESC
                     LIMIT 1;",
-                &[&token_id.encode()],
+                &[&token_id.encode(), &max_height],
             )
             .await
             .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
@@ -3942,19 +3955,32 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         order_id: OrderId,
         chain_config: &ChainConfig,
     ) -> Result<Option<Order>, ApiServerStorageError> {
+        self.get_order_at_or_below_height(order_id, None, chain_config).await
+    }
+
+    /// Returns the order state as of `max_height`: the latest `ml.orders` history
+    /// row with `block_height <= max_height` (`None` means unbounded, i.e. the
+    /// latest row).
+    pub async fn get_order_at_or_below_height(
+        &self,
+        order_id: OrderId,
+        max_height: Option<BlockHeight>,
+        chain_config: &ChainConfig,
+    ) -> Result<Option<Order>, ApiServerStorageError> {
         let order_id_addr = Address::new(chain_config, order_id)
             .map_err(|_| ApiServerStorageError::AddressableError)?;
+        let max_height = max_height.map(Self::block_height_to_postgres_friendly).transpose()?;
         let row = self
             .tx
             .query_opt(
                 r#"
                 SELECT order_id, initially_asked, ask_balance, ask_currency, initially_given, give_balance, give_currency, conclude_destination, next_nonce, creation_block_height, frozen
                 FROM ml.orders
-                WHERE order_id = $1
+                WHERE order_id = $1 AND ($2::bigint IS NULL OR block_height <= $2)
                 ORDER BY block_height DESC
                 LIMIT 1;
                 "#,
-                &[&order_id_addr.as_str()],
+                &[&order_id_addr.as_str(), &max_height],
             )
             .await
             .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;

@@ -490,6 +490,20 @@ impl ApiServerStorageRead for ApiServerPostgresTransactionalRo<'_> {
         Ok(res)
     }
 
+    async fn get_fungible_token_issuance_at_or_below_height(
+        &self,
+        token_id: TokenId,
+        block_height: BlockHeight,
+    ) -> Result<Option<FungibleTokenData>, ApiServerStorageError> {
+        let conn =
+            QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
+        let res = conn
+            .get_fungible_token_issuance_at_or_below_height(token_id, Some(block_height))
+            .await?;
+
+        Ok(res)
+    }
+
     async fn get_nft_token_issuance(
         &self,
         token_id: TokenId,
@@ -564,6 +578,20 @@ impl ApiServerStorageRead for ApiServerPostgresTransactionalRo<'_> {
         let conn =
             QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
         let res = conn.get_order(order_id, &self.chain_config).await?;
+
+        Ok(res)
+    }
+
+    async fn get_order_at_or_below_height(
+        &self,
+        order_id: OrderId,
+        block_height: BlockHeight,
+    ) -> Result<Option<Order>, ApiServerStorageError> {
+        let conn =
+            QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
+        let res = conn
+            .get_order_at_or_below_height(order_id, Some(block_height), &self.chain_config)
+            .await?;
 
         Ok(res)
     }
