@@ -35,9 +35,9 @@ use chainstate::{
 use common::{
     address::Address,
     chain::{
-        AccountCommand, AccountNonce, AccountSpending, Block, CoinUnit, DelegationId, Destination,
-        GenBlock, Genesis, OrderAccountCommand, OrderId, PoolId, SignedTransaction, Transaction,
-        TxInput, TxOutput, UtxoOutPoint,
+        AccountCommand, AccountNonce, AccountSpending, Block, DelegationId, Destination, GenBlock,
+        Genesis, OrderAccountCommand, OrderId, PoolId, SignedTransaction, Transaction, TxInput,
+        TxOutput, UtxoOutPoint,
         block::{ConsensusData, timestamp::BlockTimestamp},
         config::ChainConfig,
         make_delegation_id, make_order_id, make_token_id,
@@ -363,6 +363,7 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                 fee_count: trusted_fees.len(),
             });
         }
+        let (tx_fee_cap, block_fee_cap) = trusted_fee_caps(&self.chain_config);
         let mut db_tx = self.storage.transaction_rw().await?;
 
         // Note: a reorg happened iff the local best block is above the common ancestor with the
@@ -512,7 +513,7 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                 let trusted_fee =
                     match block_trusted_fees.as_ref().and_then(|fees| fees.get(idx).copied()) {
                         Some(fee) => {
-                            validate_trusted_fee(tx.transaction().get_id(), fee)?;
+                            validate_trusted_fee(tx_fee_cap, tx.transaction().get_id(), fee)?;
                             Some(fee)
                         }
                         None => None,
@@ -606,7 +607,7 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                     block_id,
                     context: "block fee projection",
                 })?;
-                validate_block_fees(block_id, &block_fees)?;
+                validate_block_fees(block_fee_cap, block_id, &block_fees)?;
 
                 update_tables_from_block(
                     Arc::clone(&self.chain_config),
@@ -683,49 +684,96 @@ fn next_block_height(base_height: BlockHeight, block_count: usize) -> BlockHeigh
 /// (inputs-minus-outputs is not cheaply re-derivable while scanning), so
 /// gross nonsense must be rejected before it is credited into the
 /// Staked/pool/delegation accounting. Fees are unsigned amounts, so a
-/// negative entry cannot deserialize; the caps sit a wide margin above every
-/// fee payable from coins that exist on the built-in chains (their whole
-/// supply stays under 4.1e17 atoms, while fees can only consume existing
-/// coins) and far below the u128 range where the accumulation would
-/// overflow. A rejection is logged loudly and returned as an error, so
-/// `supervise_sync` drops the batch and re-fetches it with escalating
-/// backoff instead of panicking mid-batch and wedging the indexer.
-const TRUSTED_TX_FEE_CAP: Amount = Amount::from_atoms(1_000_000_000 * CoinUnit::ATOMS_PER_COIN);
-const TRUSTED_BLOCK_FEE_CAP: Amount = Amount::from_atoms(1_000_000_000 * CoinUnit::ATOMS_PER_COIN);
+/// negative entry cannot deserialize. Because a fee can only consume coins
+/// that exist on the chain, the caps are derived from the chain config
+/// itself: twice the total supply (the coin amounts minted by the genesis
+/// outputs plus the emission schedule's final issuance), so every
+/// consensus-valid fee stays inside the cap on each built-in chain (the
+/// mainnet supply is ~6.0e19 atoms, the Babbage testnet genesis mints 4e24
+/// atoms) while the cap stays far below the u128 range where the
+/// accumulation would overflow. A chain whose emission schedule has a
+/// nonzero tail subsidy has no finite total supply, so no magnitude bound
+/// is derivable from its config; it falls back to `Amount::MAX`, where the
+/// typed accumulation-overflow errors remain as the only backstop. A
+/// rejection is logged loudly and returned as an error, so `supervise_sync`
+/// drops the batch and re-fetches it with escalating backoff instead of
+/// panicking mid-batch and wedging the indexer.
+fn trusted_fee_caps(chain_config: &ChainConfig) -> (Amount, Amount) {
+    let cap = match chain_total_supply(chain_config) {
+        Some(supply) => (supply * 2).unwrap_or(Amount::MAX),
+        None => Amount::MAX,
+    };
+    (cap, cap)
+}
+
+/// The total number of coin atoms that can ever exist on the chain: the
+/// coin amounts minted by the genesis outputs plus the emission schedule's
+/// final issuance. `None` if the emission schedule has a nonzero tail
+/// subsidy, i.e. the supply grows indefinitely.
+fn chain_total_supply(chain_config: &ChainConfig) -> Option<Amount> {
+    let genesis_mint =
+        chain_config
+            .genesis_block()
+            .utxos()
+            .iter()
+            .try_fold(Amount::ZERO, |sum, utxo| {
+                let minted = match utxo {
+                    TxOutput::Transfer(value, _)
+                    | TxOutput::LockThenTransfer(value, _, _)
+                    | TxOutput::Htlc(value, _)
+                    | TxOutput::Burn(value) => value.coin_amount(),
+                    TxOutput::CreateStakePool(_, pool_data) => Some(pool_data.pledge()),
+                    TxOutput::DelegateStaking(amount, _) => Some(*amount),
+                    TxOutput::ProduceBlockFromStake(_, _)
+                    | TxOutput::CreateDelegationId(_, _)
+                    | TxOutput::IssueFungibleToken(_)
+                    | TxOutput::IssueNft(_, _, _)
+                    | TxOutput::DataDeposit(_)
+                    | TxOutput::CreateOrder(_) => Some(Amount::ZERO),
+                };
+                sum + minted?
+            })?;
+    let final_supply = chain_config.final_supply()?.to_amount_atoms();
+    genesis_mint + final_supply
+}
 
 /// Rejects a per-transaction fee from the trusted-fee path that exceeds the
-/// sanity cap (see the cap documentation for the rationale).
-fn validate_trusted_fee(tx_id: Id<Transaction>, fee: Fee) -> Result<(), BlockchainStateError> {
-    if fee.0 > TRUSTED_TX_FEE_CAP {
+/// sanity cap derived from the chain config (see `trusted_fee_caps`).
+fn validate_trusted_fee(
+    cap: Amount,
+    tx_id: Id<Transaction>,
+    fee: Fee,
+) -> Result<(), BlockchainStateError> {
+    if fee.0 > cap {
         logging::log::error!(
             "Rejecting block batch: trusted fee {} of transaction {tx_id} exceeds the cap {}",
             fee.0.into_atoms(),
-            TRUSTED_TX_FEE_CAP.into_atoms(),
+            cap.into_atoms(),
         );
-        return Err(BlockchainStateError::TrustedFeeOutOfRange {
-            tx_id,
-            fee,
-            cap: TRUSTED_TX_FEE_CAP,
-        });
+        return Err(BlockchainStateError::TrustedFeeOutOfRange { tx_id, fee, cap });
     }
     Ok(())
 }
 
-/// Rejects a block whose accumulated fee exceeds the sanity cap (see the
-/// cap documentation for the rationale). Applied to the locally recomputed
-/// totals too: fees can only consume coins that exist, so a legitimate
-/// total can never reach the cap.
-fn validate_block_fees(block_id: Id<Block>, block_fees: &Fee) -> Result<(), BlockchainStateError> {
-    if block_fees.0 > TRUSTED_BLOCK_FEE_CAP {
+/// Rejects a block whose accumulated fee exceeds the sanity cap derived
+/// from the chain config (see `trusted_fee_caps`). Applied to the locally
+/// recomputed totals too: fees can only consume coins that exist, so a
+/// legitimate total can never reach the cap.
+fn validate_block_fees(
+    cap: Amount,
+    block_id: Id<Block>,
+    block_fees: &Fee,
+) -> Result<(), BlockchainStateError> {
+    if block_fees.0 > cap {
         logging::log::error!(
             "Rejecting block batch: total fee {} of block {block_id} exceeds the cap {}",
             block_fees.0.into_atoms(),
-            TRUSTED_BLOCK_FEE_CAP.into_atoms(),
+            cap.into_atoms(),
         );
         return Err(BlockchainStateError::TrustedBlockFeeOutOfRange {
             block_id,
             block_fees: *block_fees,
-            cap: TRUSTED_BLOCK_FEE_CAP,
+            cap,
         });
     }
     Ok(())
@@ -3995,7 +4043,13 @@ mod fee_alignment_tests {
     };
     use chainstate_test_framework::{TestFramework, TransactionBuilder};
     use common::chain::{
-        config::create_mainnet, output_value::OutputValue, signature::inputsig::InputWitness,
+        CoinUnit,
+        config::{
+            EmissionScheduleTabular, create_mainnet, create_testnet,
+            create_unit_test_config_builder,
+        },
+        output_value::OutputValue,
+        signature::inputsig::InputWitness,
     };
     use common::primitives::BlockHeight;
     use test_utils::random::{Seed, make_seedable_rng};
@@ -4081,7 +4135,8 @@ mod fee_alignment_tests {
     #[tokio::test]
     async fn trusted_fee_above_cap_is_rejected() {
         let (mut state, block) = state_with_genesis_spend_block(Seed::from_entropy()).await;
-        let absurd_fee = Fee((TRUSTED_TX_FEE_CAP + Amount::from_atoms(1)).unwrap());
+        let fee_cap = trusted_fee_caps(state.chain_config.as_ref()).0;
+        let absurd_fee = Fee((fee_cap + Amount::from_atoms(1)).unwrap());
 
         let err = state
             .scan_blocks_with_fees(
@@ -4095,7 +4150,7 @@ mod fee_alignment_tests {
             matches!(
                 &err,
                 BlockchainStateError::TrustedFeeOutOfRange { fee, cap, .. }
-                    if *fee == absurd_fee && *cap == TRUSTED_TX_FEE_CAP
+                    if *fee == absurd_fee && *cap == fee_cap
             ),
             "unexpected error: {err:?}"
         );
@@ -4146,8 +4201,9 @@ mod fee_alignment_tests {
             .with_transactions(txs)
             .build(&mut rng);
 
-        let under_cap = Fee(Amount::from_atoms(TRUSTED_TX_FEE_CAP.into_atoms() / 2 + 1));
-        assert!(under_cap.0 <= TRUSTED_TX_FEE_CAP);
+        let fee_cap = trusted_fee_caps(&chain_config).0;
+        let under_cap = Fee(Amount::from_atoms(fee_cap.into_atoms() / 2 + 1));
+        assert!(under_cap.0 <= fee_cap);
         let err = state
             .scan_blocks_with_fees(
                 BlockHeight::new(0),
@@ -4184,5 +4240,40 @@ mod fee_alignment_tests {
         let db_tx = state.storage().transaction_ro().await.unwrap();
         let (_, tx_info) = db_tx.get_transaction_with_block(tx_id).await.unwrap().unwrap();
         assert_eq!(tx_info.additional_info.fee, Amount::from_atoms(1_000));
+    }
+
+    /// The fee caps are derived from the chain config (twice the total
+    /// supply: genesis mint plus emission schedule), not hardcoded, so every
+    /// consensus-valid fee on a built-in chain stays inside the cap: even
+    /// the Babbage testnet whose genesis mints 4e24 atoms (far above the
+    /// whole mainnet supply), while a chain with a nonzero tail subsidy has
+    /// no finite supply and must not reject anything by magnitude.
+    #[test]
+    fn trusted_fee_caps_cover_the_whole_chain_supply() {
+        // Mainnet: the entire ~6.0e19-atom supply is under the cap.
+        let mainnet = create_mainnet();
+        let mainnet_supply = mainnet.final_supply().unwrap().to_amount_atoms();
+        assert!(trusted_fee_caps(&mainnet).0 > mainnet_supply);
+
+        // Testnet: the genesis mints 40 trillion coins = 4e24 atoms; the
+        // config-derived cap must cover the whole minted supply.
+        let testnet = create_testnet();
+        let testnet_genesis_mint =
+            Amount::from_atoms(40_000_000_000_000 * CoinUnit::ATOMS_PER_COIN);
+        assert!(trusted_fee_caps(&testnet).0 > testnet_genesis_mint);
+
+        // A chain with a nonzero tail subsidy has no finite total supply;
+        // its caps fall back to `Amount::MAX`, leaving only the typed
+        // accumulation-overflow errors as the backstop.
+        let tail_config = create_unit_test_config_builder()
+            .emission_schedule_tabular(EmissionScheduleTabular::new(
+                CoinUnit::from_coins(100),
+                CoinUnit::from_coins(1),
+                BTreeMap::from([(BlockHeight::new(100), CoinUnit::from_coins(1))]),
+            ))
+            .build();
+        assert!(tail_config.final_supply().is_none());
+        assert_eq!(trusted_fee_caps(&tail_config).0, Amount::MAX);
+        assert_eq!(trusted_fee_caps(&tail_config).1, Amount::MAX);
     }
 }
