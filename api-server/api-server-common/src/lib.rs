@@ -53,6 +53,15 @@ fn offending_arg_suffix(err: &clap::Error) -> String {
     }
 }
 
+/// The clap id of the database password option (the derive uses the field name of
+/// `PostgresConfig::postgres_password`).
+const POSTGRES_PASSWORD_ARG_ID: &str = "postgres_password";
+
+/// Options that must not be set on the command line: a secret in argv is visible to
+/// every local process through process listings. Their environment variables
+/// (wired in by `clap_utils::env_adder_hiding_env_values`) remain supported.
+const COMMAND_LINE_REJECTED_ARG_IDS: &[&str] = &[POSTGRES_PASSWORD_ARG_ID];
+
 /// Parses command line arguments, and on failure exits without echoing them: clap errors
 /// for value-bearing arguments can repeat raw `--flag=value` tokens, which may carry
 /// secrets. Only errors whose clap rendering is guaranteed to name flags or static text
@@ -68,28 +77,74 @@ fn offending_arg_suffix(err: &clap::Error) -> String {
 /// `clap_utils::env_adder_hiding_env_values`), otherwise clap renders
 /// `[env: NAME=value]` into the help text and this function prints the secret.
 pub fn parse_args_or_exit<T: clap::Parser>() -> T {
-    match T::try_parse() {
-        Ok(args) => args,
-        Err(err) => {
-            if err.use_stderr() {
-                if error_is_value_free(err.kind()) {
-                    let _ = err.print();
-                } else {
-                    // The error kind's rendering is a static category name and the
-                    // offending flag's id is value-free, so both are safe to include;
-                    // the value context (e.g. the rejected input) never is.
-                    let offending_arg = offending_arg_suffix(&err);
-                    eprintln!(
-                        "Invalid command line arguments ({:?}){offending_arg}; run with --help for usage",
-                        err.kind()
-                    );
-                }
+    let mut command = T::command();
+    match command.try_get_matches_from_mut(std::env::args_os()) {
+        Ok(matches) => {
+            if let Err(rejection) = reject_command_line_secrets(&command, &matches) {
+                eprintln!("{rejection}");
                 std::process::exit(2);
             }
+            match T::from_arg_matches(&matches) {
+                Ok(args) => args,
+                Err(err) => clap_error_or_exit(err),
+            }
+        }
+        Err(err) => clap_error_or_exit(err),
+    }
+}
+
+fn clap_error_or_exit(err: clap::Error) -> ! {
+    if err.use_stderr() {
+        if error_is_value_free(err.kind()) {
             let _ = err.print();
-            std::process::exit(0);
+        } else {
+            // The error kind's rendering is a static category name and the
+            // offending flag's id is value-free, so both are safe to include;
+            // the value context (e.g. the rejected input) never is.
+            let offending_arg = offending_arg_suffix(&err);
+            eprintln!(
+                "Invalid command line arguments ({:?}){offending_arg}; run with --help for usage",
+                err.kind()
+            );
+        }
+        std::process::exit(2);
+    }
+    let _ = err.print();
+    std::process::exit(0)
+}
+
+/// Rejects the command-line use of the options in `COMMAND_LINE_REJECTED_ARG_IDS`,
+/// whose values must be provided through their environment variables instead. The
+/// rejection message names only the option's flag and its environment variable,
+/// never the rejected value.
+fn reject_command_line_secrets(
+    command: &clap::Command,
+    matches: &clap::ArgMatches,
+) -> Result<(), String> {
+    for arg_id in COMMAND_LINE_REJECTED_ARG_IDS {
+        if matches.value_source(arg_id) == Some(clap::parser::ValueSource::CommandLine) {
+            let arg = command.get_arguments().find(|arg| arg.get_id() == *arg_id);
+            let flag = arg
+                .and_then(|arg| arg.get_long())
+                .map(|long| format!("--{long}"))
+                .unwrap_or_else(|| arg_id.to_string());
+            let env_var =
+                arg.and_then(|arg| arg.get_env()).map(|env| env.to_string_lossy().into_owned());
+            return Err(match env_var {
+                Some(env_var) => format!(
+                    "The {flag} command line option is not supported: a password given on the \
+                     command line is visible to every local process. Set the {env_var} \
+                     environment variable instead."
+                ),
+                None => format!(
+                    "The {flag} command line option is not supported: a password given on the \
+                     command line is visible to every local process. Set the password with this \
+                     option's environment variable instead."
+                ),
+            });
         }
     }
+    Ok(())
 }
 
 /// Whether the clap rendering of this error kind is guaranteed to name flags or static
@@ -274,7 +329,12 @@ pub struct PostgresConfig {
     pub postgres_user: String,
 
     /// Postgres password
-    #[clap(long)]
+    ///
+    /// Not accepted on the command line: a password in argv is visible to every
+    /// local process through process listings. Set the daemon-specific
+    /// environment variable instead; passing the option on the command line
+    /// makes the daemon exit with an error.
+    #[clap(long, hide = true)]
     pub postgres_password: Option<String>,
 
     /// Postgres database
@@ -331,6 +391,7 @@ impl Default for PostgresConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[test]
     fn default_matches_clap_defaults() {
@@ -351,5 +412,56 @@ mod tests {
         assert!(dump.contains("postgres_host: \"dbhost\""));
         assert!(dump.contains("postgres_password: Some(\"<redacted>\")"));
         assert!(!dump.contains("dbsecret"));
+    }
+
+    #[test]
+    fn postgres_password_option_is_hidden_from_help() {
+        let help = PostgresConfig::command().render_help().to_string();
+        assert!(!help.contains("--postgres-password"));
+    }
+
+    #[test]
+    fn cli_postgres_password_is_rejected_but_other_sources_are_accepted() {
+        // Mimics the daemon wiring: the environment variable is bound by the
+        // daemons' `mut_args` wrapper, keyed on the option's long name.
+        #[derive(clap::Parser)]
+        #[clap(mut_args(|mut arg: clap::Arg| {
+            if arg.get_long() == Some("postgres-password") {
+                arg = arg.env("ML_API_TEST_DAEMON_POSTGRES_PASSWORD");
+            }
+            arg
+        }))]
+        struct TestDaemonArgs {
+            #[clap(flatten)]
+            postgres_config: PostgresConfig,
+        }
+
+        let mut command = TestDaemonArgs::command();
+
+        // Command-line use is rejected, and the rejection names the flag and the
+        // environment variable but never the rejected value.
+        let matches = command
+            .try_get_matches_from_mut(["daemon", "--postgres-password", "dbsecret"])
+            .unwrap();
+        let rejection =
+            reject_command_line_secrets(&command, &matches).expect_err("must be rejected");
+        assert!(rejection.contains("--postgres-password"));
+        assert!(rejection.contains("ML_API_TEST_DAEMON_POSTGRES_PASSWORD"));
+        assert!(!rejection.contains("dbsecret"));
+
+        // The environment variable remains bound, so its value (which clap accepts
+        // from the environment, a non-command-line source) stays available.
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == POSTGRES_PASSWORD_ARG_ID)
+            .expect("postgres password option must exist");
+        assert_eq!(
+            arg.get_env().map(|env| env.to_string_lossy().into_owned()).as_deref(),
+            Some("ML_API_TEST_DAEMON_POSTGRES_PASSWORD")
+        );
+
+        // A value from any other source (unset here) is accepted.
+        let matches = command.try_get_matches_from_mut(["daemon"]).unwrap();
+        reject_command_line_secrets(&command, &matches).expect("must be accepted");
     }
 }

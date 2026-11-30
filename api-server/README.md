@@ -135,7 +135,7 @@ api-blockchain-scanner-daemon --network testnet
 
 And this should immediately work. The blockchain scanner daemon will communicate with the default network RPC network port of the node (13030 for testnet, 3030 for mainnet), and it will also communicate with the database and write the data it finds in the blockchain.
 
-If you need to configure extra options, such as postgres username and password, just add `--help` to the commands above, and the options will be shown.
+If you need to configure extra options, such as the postgres username, just add `--help` to the commands above, and the options will be shown. The postgres password is not accepted as a command line option, because a password given on the command line is visible to every local process through process listings; instead, set the environment variable of the daemon being run: `ML_API_SCANNER_DAEMON_POSTGRES_PASSWORD` for the blockchain scanner daemon, or `ML_API_WEB_SRV_POSTGRES_PASSWORD` for the API web server.
 
 ### How to run the API web server
 
