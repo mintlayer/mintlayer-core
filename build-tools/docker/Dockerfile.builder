@@ -31,4 +31,7 @@ RUN apt-get update && \
 COPY --from=source /src/ /usr/src/
 
 ARG NUM_JOBS=1
-RUN cargo build --release -j${NUM_JOBS}
+# --locked pins the dependency graph to Cargo.lock, so published images are
+# reproducible and a stale lockfile fails the build instead of silently
+# pulling newer crates.
+RUN cargo build --release --locked -j${NUM_JOBS}
