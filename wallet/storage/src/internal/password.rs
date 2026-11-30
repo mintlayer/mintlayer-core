@@ -41,8 +41,9 @@ pub fn password_to_sym_key(password: &String) -> crate::Result<(SymmetricKey, Kd
 
     let mut rng = make_true_rng();
     let config = KdfConfig::Argon2id {
-        // TODO: hardcoded values
-        config: Argon2Config::new(16384, 4, 4),
+        // 64 MiB of Argon2id memory. The parameters are stored per wallet file, so raising
+        // them here only affects newly created wallets and existing files keep opening.
+        config: Argon2Config::new(65536, 4, 4),
         hash_length: const_nz_usize!(key_size(SymmetricKeyKind::XChacha20Poly1305)),
         salt_length: const_nz_usize!(32),
     };
@@ -103,11 +104,23 @@ pub fn challenge_to_sym_key(
 
 #[cfg(test)]
 mod test {
+    use crypto::kdf::KdfChallenge;
     use randomness::RngExt;
     use rstest::rstest;
     use test_utils::random::{Seed, make_seedable_rng};
 
     use super::{challenge_to_sym_key, password_to_sym_key};
+
+    /// Newly created wallets must use the raised KDF memory cost. The parameters are
+    /// stored per wallet file, so existing files keep opening with their own values.
+    #[test]
+    fn new_wallets_use_the_raised_default_kdf_memory_cost() {
+        let password = "some password".to_string();
+        let (_key, kdf_challenge) = password_to_sym_key(&password).unwrap();
+
+        let KdfChallenge::Argon2id { config, .. } = kdf_challenge;
+        assert_eq!(config.m_cost_memory_size, 65536);
+    }
 
     #[rstest]
     #[trace]
