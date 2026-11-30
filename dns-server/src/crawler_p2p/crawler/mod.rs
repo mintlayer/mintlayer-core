@@ -64,6 +64,14 @@ make_config_setting!(
     Duration::from_secs(60 * 60 * 24)
 );
 
+/// How many unsolicited address-list-response log lines a peer may produce per
+/// second: the first lines of a burst (up to the bucket size below) are logged,
+/// the rest is demoted to the debug level, so that a hostile peer cannot flood
+/// the crawler log with one line per unsolicited message.
+const MAX_UNSOLICITED_ADDR_LIST_RESPONSE_LOGS_PER_SECOND: f64 = 1.0 / 60.0;
+const UNSOLICITED_ADDR_LIST_RESPONSE_LOG_INITIAL_SIZE: u32 = 2;
+const UNSOLICITED_ADDR_LIST_RESPONSE_LOG_BUCKET_SIZE: u32 = 2;
+
 #[derive(Default, Clone)]
 pub struct CrawlerConfig {
     pub ban_threshold: BanThreshold,
@@ -104,6 +112,9 @@ pub struct Crawler {
 struct Peer {
     address: SocketAddress,
     address_rate_limiter: RateLimiter,
+    /// Rate limiter of the unsolicited address-list-response log lines (see
+    /// [`handle_address_list_response`]).
+    unsolicited_addr_list_log_rate_limiter: RateLimiter,
     ban_score: u32,
     expecting_address_list_response: bool,
 }
@@ -382,7 +393,16 @@ impl Crawler {
                 self.add_new_address(address);
             }
         } else {
-            log::info!("Ignoring unsolicited address list response from peer {sender}");
+            // Note: this is a misbehavior signal a hostile peer can produce in a
+            // tight loop, so the log line is rate limited per peer (the suppressed
+            // lines are demoted to the debug level) to keep it from flooding the log.
+            if peer.unsolicited_addr_list_log_rate_limiter.accept(self.now) {
+                log::info!("Ignoring unsolicited address list response from peer {sender}");
+            } else {
+                log::debug!(
+                    "Ignoring unsolicited address list response from peer {sender} (rate limited)"
+                );
+            }
         }
     }
 
@@ -445,9 +465,17 @@ impl Crawler {
             ADDR_RATE_BUCKET_SIZE,
         );
 
+        let unsolicited_addr_list_log_rate_limiter = RateLimiter::new(
+            self.now,
+            MAX_UNSOLICITED_ADDR_LIST_RESPONSE_LOGS_PER_SECOND,
+            UNSOLICITED_ADDR_LIST_RESPONSE_LOG_INITIAL_SIZE,
+            UNSOLICITED_ADDR_LIST_RESPONSE_LOG_BUCKET_SIZE,
+        );
+
         let peer = Peer {
             address,
             address_rate_limiter,
+            unsolicited_addr_list_log_rate_limiter,
             ban_score: 0,
             expecting_address_list_response: false,
         };
