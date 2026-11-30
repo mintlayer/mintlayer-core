@@ -268,9 +268,13 @@ impl ApiServerInMemoryStorage {
             .address_transactions_table
             .get(address)
             .map_or_else(Vec::new, |transactions| {
+                // the table is keyed by ascending block height; iterate in
+                // reverse so the retained rows are the newest ones, matching
+                // the trait contract and the Postgres row order
                 transactions
                     .values()
-                    .flat_map(|txs| txs.iter())
+                    .rev()
+                    .flat_map(|txs| txs.iter().rev())
                     .cloned()
                     .take(max_rows as usize)
                     .collect()

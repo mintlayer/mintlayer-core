@@ -3031,10 +3031,13 @@ where
     let destination = Destination::PublicKey(pk);
     let address = Address::<Destination>::new(&chain_config, destination.clone()).unwrap();
 
-    // ROWS transactions of one address, one per height
+    // ROWS transactions of one address, one per height; the per-height ids are
+    // kept so the capped history read below can be pinned to the newest heights
+    let mut transaction_id_by_height = BTreeMap::new();
     for height in 1..=ROWS {
+        let transaction_id = Id::<Transaction>::random_using(&mut rng);
         let mut transaction_ids = BTreeSet::new();
-        transaction_ids.insert(Id::<Transaction>::random_using(&mut rng));
+        transaction_ids.insert(transaction_id);
         db_tx
             .set_address_transactions_at_height(
                 address.as_str(),
@@ -3043,6 +3046,7 @@ where
             )
             .await
             .unwrap();
+        transaction_id_by_height.insert(BlockHeight::new(height as u64), transaction_id);
     }
 
     // ROWS spendable UTXOs of the address
@@ -3089,6 +3093,23 @@ where
     // each capped read returns at most `max_rows` rows
     let history = db_tx.get_address_transactions(address.as_str(), MAX_ROWS).await.unwrap();
     assert_eq!(history.len() as u32, MAX_ROWS);
+    // the retained history rows are the newest ones, newest blocks first, on
+    // both backends (here heights 3..=7)
+    let expected_heights: Vec<BlockHeight> = ((ROWS - MAX_ROWS + 1)..=ROWS)
+        .rev()
+        .map(|height| BlockHeight::new(height as u64))
+        .collect();
+    let history_heights: Vec<BlockHeight> = history
+        .iter()
+        .map(|transaction_id| {
+            transaction_id_by_height
+                .iter()
+                .find(|(_, id)| *id == transaction_id)
+                .map(|(height, _)| *height)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(history_heights, expected_heights);
     let utxos = db_tx.get_address_available_utxos(address.as_str(), MAX_ROWS).await.unwrap();
     assert_eq!(utxos.len() as u32, MAX_ROWS);
     let all_utxos = db_tx.get_address_all_utxos(address.as_str(), MAX_ROWS).await.unwrap();
