@@ -254,10 +254,9 @@ async fn fetch_and_sync_to_next_group<T: NodeInterface>(
                 "next group block height is lower than the current group block height".to_owned(),
             )
         })?;
-    let block_to_fetch = usize::try_from(blocks_to_fetch_distance.to_int())
-        .map_err(|_| {
-            ControllerError::SyncError("block distance does not fit into usize".to_owned())
-        })?;
+    let block_to_fetch = usize::try_from(blocks_to_fetch_distance.to_int()).map_err(|_| {
+        ControllerError::SyncError("block distance does not fit into usize".to_owned())
+    })?;
     fetch_and_sync(&*current, block_to_fetch, rpc_client, wallet, wallet_events).await?;
 
     // once the current group accounts are synced up to the next group join them

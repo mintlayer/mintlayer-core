@@ -695,7 +695,10 @@ async fn sync_rejects_common_ancestor_above_wallet_block(#[case] seed: Seed) {
         Err(ControllerError::SyncError(msg)) => msg,
         _ => panic!("expected a sync error"),
     };
-    assert!(err.contains("invalid common ancestor"), "unexpected error: {err}");
+    assert!(
+        err.contains("invalid common ancestor"),
+        "unexpected error: {err}"
+    );
 
     // The wallet state was not touched by the malicious response
     assert_eq!(wallet.get_block_height(), BlockHeight::zero());
