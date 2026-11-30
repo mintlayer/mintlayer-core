@@ -302,6 +302,7 @@ where
                 common_services: peer.common_services,
                 direction: peer.direction,
                 protocol_version: peer.protocol_version,
+                address: peer.peer_address,
                 block_sync_msg_receiver,
                 transaction_sync_msg_receiver,
             },

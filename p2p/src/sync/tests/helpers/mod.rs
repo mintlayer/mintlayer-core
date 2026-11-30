@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::BTreeSet, panic, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, net::SocketAddr, panic, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use tokio::{
@@ -211,6 +211,7 @@ impl TestNode {
                 common_services: (*self.p2p_config.node_type).into(),
                 direction: ConnectionDirection::Outbound,
                 protocol_version: common_protocol_version,
+                address: SocketAddress::new(SocketAddr::from(([127, 0, 0, 1], 1))),
                 block_sync_msg_receiver,
                 transaction_sync_msg_receiver,
             })

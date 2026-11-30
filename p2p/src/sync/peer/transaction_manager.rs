@@ -46,6 +46,7 @@ use crate::{
         peer_common::{KnownTransactions, handle_message_processing_result},
     },
     types::peer_id::PeerId,
+    types::socket_address::SocketAddress,
 };
 
 use super::requested_transactions::RequestedTransactions;
@@ -102,6 +103,12 @@ pub struct PeerTransactionSyncManager<T: NetworkingService> {
     /// Note that we don't preserve the original order of the announcements, for the same reason.
     transactions_to_announce: BTreeSet<Id<Transaction>>,
 
+    /// Address of the remote endpoint of this connection, as reported by the networking
+    /// backend at connect time. Forwarded to the mempool with every submitted transaction:
+    /// inbound connections from one IP address then share a single orphan-pool
+    /// reservation instead of getting a fresh per-peer quota each.
+    remote_address: SocketAddress,
+
     /// SyncManager's observer for use by tests.
     observer: Option<BoxedObserver>,
 }
@@ -126,6 +133,7 @@ where
         local_notification_sender: PeerTransactionSyncManagerLocalNotificationSender,
         time_getter: TimeGetter,
         monotonic_time_getter: MonotonicTimeGetter,
+        remote_address: SocketAddress,
         observer: Option<BoxedObserver>,
     ) -> Self {
         let known_transactions = KnownTransactions::new();
@@ -146,6 +154,7 @@ where
             known_transactions,
             requested_transactions: RequestedTransactions::new(time_getter),
             transactions_to_announce: BTreeSet::new(),
+            remote_address,
             observer,
         }
     }
@@ -371,7 +380,16 @@ where
         }
 
         if let Some(transaction) = tx {
-            let origin = mempool::tx_origin::RemoteTxOrigin::new(self.id());
+            // Inbound connections are grouped by their remote address in the mempool so
+            // that reconnects from one address cannot multiply a peer's resource
+            // reservations; outbound peers keep their per-peer identity.
+            let origin = match self.direction {
+                ConnectionDirection::Inbound => mempool::tx_origin::RemoteTxOrigin::inbound(
+                    self.id(),
+                    self.remote_address.as_bannable(),
+                ),
+                ConnectionDirection::Outbound => mempool::tx_origin::RemoteTxOrigin::new(self.id()),
+            };
             // Outbound peers carry the node's main transaction feed, so their submitted
             // orphans get the larger outbound per-peer capacity in the mempool.
             let options = TxOptions::default_for(origin.into())

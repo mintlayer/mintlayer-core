@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::tx_origin::LocalTxOrigin;
+use crate::tx_origin::{LocalTxOrigin, RemoteTxOrigin};
 use common::primitives::id::hash_encoded;
 
 use super::*;
