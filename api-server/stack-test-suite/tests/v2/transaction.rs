@@ -101,6 +101,105 @@ async fn pending_transaction_is_served_from_the_mempool(#[case] seed: Seed) {
     shutdown_task(task).await;
 }
 
+/// A pending transaction that mints a token without transferring it by any
+/// output (the token has no output presence and no issuance record in the
+/// storage) must be rendered by the endpoints serving the mempool: the atoms
+/// amounts of the responses are authoritative, so the decimals of a token
+/// whose issuance is not indexed are rendered as zero instead of failing the
+/// rendering.
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test]
+async fn pending_mint_only_transaction_is_served_from_the_mempool(#[case] seed: Seed) {
+    use common::chain::{AccountCommand, AccountNonce, tokens::TokenId};
+    use common::primitives::H256;
+
+    let (task, _response, _rpc, addr) = spawn_webserver_with_mempool("/").await;
+    let mut rng = make_seedable_rng(seed);
+
+    let token_id = TokenId::new(H256::random_using(&mut rng));
+    let tx = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_command(
+                AccountNonce::new(0),
+                AccountCommand::MintTokens(token_id, Amount::from_atoms(1000)),
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .build();
+
+    // Submit the transaction through the POST endpoint; it stays pending in the
+    // mempool of the node behind the web server.
+    let tx_id = submit_transaction(addr, tx).await;
+
+    // The pending transaction is rendered by the mempool listing endpoint.
+    let response = reqwest::get(format!(
+        "http://{}:{}/api/v2/mempool/transactions",
+        addr.ip(),
+        addr.port()
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+
+    let body = response.text().await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let listed = body.as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].get("id").unwrap().as_str().unwrap(), tx_id);
+
+    let mint_input = &listed[0]["inputs"][0]["input"];
+    assert_eq!(
+        mint_input.get("command").unwrap().as_str().unwrap(),
+        "MintTokens"
+    );
+    assert_eq!(
+        mint_input.get("token_id").unwrap().as_str().unwrap(),
+        Address::new(&create_unit_test_config(), token_id)
+            .expect("addressable")
+            .to_string()
+    );
+    // The decimals of the minted token are unknown, so the amount is rendered
+    // with zero decimals: the decimal rendering matches the atoms.
+    assert_eq!(
+        mint_input["amount"].get("atoms").unwrap().as_str().unwrap(),
+        "1000"
+    );
+    assert_eq!(
+        mint_input["amount"].get("decimal").unwrap().as_str().unwrap(),
+        "1000"
+    );
+
+    // The pending transaction is rendered by the transaction endpoint as well.
+    let response = reqwest::get(format!(
+        "http://{}:{}/api/v2/transaction/{tx_id}",
+        addr.ip(),
+        addr.port()
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+
+    let body = response.text().await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let mint_input = &body["inputs"][0]["input"];
+    assert_eq!(
+        mint_input.get("command").unwrap().as_str().unwrap(),
+        "MintTokens"
+    );
+    assert_eq!(
+        mint_input["amount"].get("atoms").unwrap().as_str().unwrap(),
+        "1000"
+    );
+    assert_eq!(
+        mint_input["amount"].get("decimal").unwrap().as_str().unwrap(),
+        "1000"
+    );
+
+    shutdown_task(task).await;
+}
+
 #[rstest]
 #[trace]
 #[case(Seed::from_entropy())]

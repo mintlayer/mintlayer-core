@@ -37,6 +37,23 @@ async fn invalid_height() {
 }
 
 #[tokio::test]
+async fn height_over_bigint_range() {
+    // u64::MAX parses as a valid BlockHeight but cannot be stored in a postgres
+    // bigint column; the endpoint must reject it as a client error instead of
+    // letting the storage conversion fail (or abort) server-side.
+    let (task, response) = spawn_webserver("/api/v2/chain/18446744073709551615").await;
+
+    assert_eq!(response.status(), 400);
+
+    let body = response.text().await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+    assert_eq!(body["error"].as_str().unwrap(), "Invalid block height");
+
+    shutdown_task(task).await;
+}
+
+#[tokio::test]
 async fn height_zero() {
     let (task, response) = spawn_webserver("/api/v2/chain/0").await;
 

@@ -9547,6 +9547,7 @@ dependencies = [
  "base64 0.21.7",
  "bitflags 2.10.0",
  "bytes",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -9554,6 +9555,7 @@ dependencies = [
  "pin-project-lite",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]

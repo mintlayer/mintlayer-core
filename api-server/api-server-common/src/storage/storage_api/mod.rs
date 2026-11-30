@@ -75,6 +75,8 @@ pub enum ApiServerStorageError {
     AddressableError,
     #[error("Block timestamp too high: {0}")]
     TimestampTooHigh(BlockTimestamp),
+    #[error("Block height too high: {0}")]
+    BlockHeightTooHigh(BlockHeight),
     #[error("Tx global index too high: {0}")]
     TxGlobalIndexTooHigh(u64),
     #[error("Id creation error: {0}")]
@@ -268,6 +270,13 @@ impl PoolDataWithExtraInfo {
     }
 }
 
+/// Freezing an already frozen order means the indexed state diverged from the
+/// chain (the consensus rules only allow one freeze), so callers surface it as
+/// an error instead of panicking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("Attempt to freeze an already frozen order")]
+pub struct OrderAlreadyFrozenError;
+
 #[derive(Debug, Eq, PartialEq, Clone, Encode, Decode)]
 pub struct Order {
     pub creation_block_height: BlockHeight,
@@ -338,9 +347,11 @@ impl Order {
         }
     }
 
-    pub fn freeze(self) -> Self {
-        assert!(!self.is_frozen);
-        Self {
+    pub fn freeze(self) -> Result<Self, OrderAlreadyFrozenError> {
+        if self.is_frozen {
+            return Err(OrderAlreadyFrozenError);
+        }
+        Ok(Self {
             creation_block_height: self.creation_block_height,
             conclude_destination: self.conclude_destination,
             give_currency: self.give_currency,
@@ -351,7 +362,7 @@ impl Order {
             ask_balance: self.ask_balance,
             is_frozen: true,
             next_nonce: self.next_nonce,
-        }
+        })
     }
 }
 
@@ -647,9 +658,14 @@ pub trait ApiServerStorageRead: Sync {
         coin_or_token_id: CoinOrTokenId,
     ) -> Result<Option<Amount>, ApiServerStorageError>;
 
+    /// Returns at most `max_rows` transaction ids of the address, newest blocks
+    /// first, so one read cannot make the backend materialize and transfer the
+    /// complete history of a hot address. The web listing reads `max_rows + 1`
+    /// and reports the overflow as a `truncated` response flag.
     async fn get_address_transactions(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<Id<Transaction>>, ApiServerStorageError>;
 
     /// Returns a page of transaction IDs that reference this `token_id`, limited to `len` entries
@@ -710,9 +726,14 @@ pub trait ApiServerStorageRead: Sync {
         delegation_id: DelegationId,
     ) -> Result<Option<Delegation>, ApiServerStorageError>;
 
+    /// Returns at most `max_rows` delegations of the pool (the ones with the
+    /// smallest delegation ids), so one read cannot make the backend materialize
+    /// and transfer the complete delegation set of a hot pool. The web listing
+    /// reads `max_rows + 1` and reports the overflow as a `truncated` flag.
     async fn get_pool_delegations(
         &self,
         pool_id: PoolId,
+        max_rows: u32,
     ) -> Result<BTreeMap<DelegationId, Delegation>, ApiServerStorageError>;
 
     async fn get_main_chain_block_id(
@@ -826,25 +847,49 @@ pub trait ApiServerStorageRead: Sync {
         Ok(result)
     }
 
+    /// Each listing returns at most `max_rows` UTXOs of the address (a
+    /// deterministic subset in outpoint order), so one read cannot make the
+    /// backend materialize and transfer the complete UTXO set of a hot address.
+    /// The web listings read `max_rows + 1` and report the overflow as a
+    /// `truncated` response flag.
     async fn get_address_available_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError>;
 
     async fn get_address_all_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError>;
 
+    /// Returns the locked UTXOs whose lock expires at `block_height` or whose
+    /// time lock crossed between the two median times.
+    ///
+    /// Retention note: expired rows are kept (never purged at expiry) by
+    /// design. The row is the replay source for the unlock transition: a
+    /// reorg that disconnects blocks above the expiry height rolls the
+    /// balance moves and the unlocked UTXO rows back, and reconnecting the
+    /// expiry block re-drives them from this query. Deleting expired rows
+    /// would permanently lose the unlock (the balance would stay locked and
+    /// the UTXO unservable), so rows are only removed by the reorg cleanup
+    /// above the lock's creation height.
     async fn get_locked_utxos_until_now(
         &self,
         block_height: BlockHeight,
         time_range: (BlockTimestamp, BlockTimestamp),
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError>;
 
+    /// Returns at most `max_rows` delegations whose spend destination is
+    /// `address` (a deterministic subset in delegation-id order), so one read
+    /// cannot make the backend materialize and transfer the complete delegation
+    /// set of a hot address. The web listing reads `max_rows + 1` and reports
+    /// the overflow as a `truncated` response flag.
     async fn get_delegations_from_address(
         &self,
         address: &Destination,
+        max_rows: u32,
     ) -> Result<Vec<(DelegationId, Delegation)>, ApiServerStorageError>;
 
     async fn get_fungible_tokens_by_authority(
@@ -855,6 +900,15 @@ pub trait ApiServerStorageRead: Sync {
     async fn get_fungible_token_issuance(
         &self,
         token_id: TokenId,
+    ) -> Result<Option<FungibleTokenData>, ApiServerStorageError>;
+
+    /// Point-in-time variant of [`Self::get_fungible_token_issuance`]: returns the token
+    /// issuance state as of `block_height`, i.e. the latest history row with
+    /// `block_height <= block_height`.
+    async fn get_fungible_token_issuance_at_or_below_height(
+        &self,
+        token_id: TokenId,
+        block_height: BlockHeight,
     ) -> Result<Option<FungibleTokenData>, ApiServerStorageError>;
 
     async fn get_nft_token_issuance(
@@ -892,6 +946,14 @@ pub trait ApiServerStorageRead: Sync {
     ) -> Result<BTreeMap<CoinOrTokenStatistic, Amount>, ApiServerStorageError>;
 
     async fn get_order(&self, order_id: OrderId) -> Result<Option<Order>, ApiServerStorageError>;
+
+    /// Point-in-time variant of [`Self::get_order`]: returns the order state as of
+    /// `block_height`, i.e. the latest history row with `block_height <= block_height`.
+    async fn get_order_at_or_below_height(
+        &self,
+        order_id: OrderId,
+        block_height: BlockHeight,
+    ) -> Result<Option<Order>, ApiServerStorageError>;
 
     async fn get_all_orders(
         &self,
@@ -1039,6 +1101,26 @@ pub trait ApiServerStorageWrite: ApiServerStorageRead {
         block_aux_data: &BlockAuxData,
     ) -> Result<(), ApiServerStorageError>;
 
+    /// Deletes the transactions owned by the main-chain blocks above
+    /// `block_height`; part of the reorg rollback.
+    ///
+    /// Note: the disconnected blocks are identified through their main-chain
+    /// heights, which `del_main_chain_blocks_above_height` clears, so this must
+    /// be called before it (see `disconnect_tables_above_height`).
+    async fn del_transactions_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError>;
+
+    /// Deletes the aux data of the main-chain blocks above `block_height`;
+    /// part of the reorg rollback.
+    ///
+    /// Note: the same ordering constraint as `del_transactions_above_height`.
+    async fn del_block_aux_data_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError>;
+
     async fn del_main_chain_blocks_above_height(
         &mut self,
         block_height: BlockHeight,
@@ -1082,6 +1164,10 @@ pub trait ApiServerStorageWrite: ApiServerStorageRead {
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError>;
 
+    /// Deletes the locked UTXOs created above `block_height` (the reorg
+    /// cleanup). Rows at or below `block_height` are retained even when their
+    /// lock has already expired: see `get_locked_utxos_until_now` for the
+    /// retention semantics.
     async fn del_locked_utxo_above_height(
         &mut self,
         block_height: BlockHeight,
@@ -1107,6 +1193,20 @@ pub trait ApiServerStorageWrite: ApiServerStorageRead {
         block_height: BlockHeight,
         issuance: NftIssuance,
         owner: &Destination,
+    ) -> Result<(), ApiServerStorageError>;
+
+    /// Sets the owner of an already-issued NFT at `block_height`, inserting a
+    /// new versioned issuance row (or updating the row at this height) that
+    /// carries the latest issuance payload and the given owner. The scan
+    /// tracks the current owner with this write in transaction/output order;
+    /// address balance writes do not derive it implicitly.
+    /// An unknown `token_id` is ignored, mirroring the reads that serve `None`
+    /// for unissued tokens.
+    async fn set_nft_token_owner(
+        &mut self,
+        token_id: TokenId,
+        block_height: BlockHeight,
+        owner: Option<&Destination>,
     ) -> Result<(), ApiServerStorageError>;
 
     async fn del_token_issuance_above_height(

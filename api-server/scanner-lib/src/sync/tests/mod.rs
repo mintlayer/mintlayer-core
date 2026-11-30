@@ -36,7 +36,7 @@ use api_server_common::storage::{
 use chainstate::{BlockSource, ChainInfo};
 use chainstate_test_framework::{TestFramework, TransactionBuilder};
 use common::{
-    address::Address,
+    address::{Address, pubkeyhash::PublicKeyHash},
     chain::{
         AccountCommand, AccountNonce, AccountOutPoint, AccountSpending, BlockTxFees, CoinUnit,
         Destination, OrderAccountCommand, OrderData, OrderId, OutPointSourceId, PoolId,
@@ -61,7 +61,7 @@ use common::{
         },
         stakelock::StakePoolData,
         timelock::OutputTimeLock,
-        tokens::{IsTokenUnfreezable, TokenIssuance},
+        tokens::{IsTokenUnfreezable, NftIssuance, TokenId, TokenIssuance},
     },
     primitives::{Amount, CoinOrTokenId, H256, Idable, per_thousand::PerThousand},
 };
@@ -1384,7 +1384,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
     let balance = db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
     assert_eq!(balance, Some(Amount::from_atoms(already_unlocked_coins)));
     // check there are only 2 available utxos
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), already_unlocked_utxos);
     drop(db_tx);
 
@@ -1413,7 +1413,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
         Some(Amount::from_atoms(1 + 2 + already_unlocked_coins))
     );
     // check all of the UTXOs are available
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), 2 + already_unlocked_utxos);
     drop(db_tx);
 
@@ -1494,7 +1494,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
         Some(Amount::from_atoms(3 + 4 + already_unlocked_coins))
     );
     // check all of the UTXOs are available
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), 2 + already_unlocked_utxos);
     drop(db_tx);
 
@@ -1572,7 +1572,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
 
     assert_eq!(balance, Some(Amount::from_atoms(already_unlocked_coins)));
     // check there are no utxos as all are spent
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), already_unlocked_utxos);
     drop(db_tx);
 
@@ -1595,7 +1595,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
         Some(Amount::from_atoms(3 + 4 + already_unlocked_coins))
     );
     // check all of the UTXOs are available
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), 2 + already_unlocked_utxos);
     drop(db_tx);
 
@@ -1622,7 +1622,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
         Some(Amount::from_atoms(1 + 2 + already_unlocked_coins))
     );
     // check all of the UTXOs are available
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), 2 + already_unlocked_utxos);
     drop(db_tx);
 
@@ -1647,7 +1647,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
     let balance = db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
     assert_eq!(balance, Some(Amount::from_atoms(already_unlocked_coins)));
     // check there are no available UTXOs as all are locked
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), already_unlocked_utxos);
     drop(db_tx);
 }
@@ -1789,6 +1789,126 @@ async fn reorg_statistics(#[case] seed: Seed) {
     );
 }
 
+/// The exact list of the transaction ids the storage currently serves in its
+/// listing, newest first.
+async fn served_transaction_ids(
+    local_state: &BlockchainState<TransactionalApiServerInMemoryStorage>,
+) -> Vec<Id<Transaction>> {
+    local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_transactions_with_block_info(u32::MAX, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|tx| tx.tx_info.tx.transaction().get_id())
+        .collect()
+}
+
+/// A reorged-out transaction must stop being served (this is what maps the
+/// web-server transaction endpoint to its not-found path), and a fresh full
+/// scan of the same chain must serve exactly the same listing as the original
+/// scan: the two arms are compared per transaction and position-wise, not
+/// merely as sets.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn reorged_out_transaction_is_not_served(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let mut tf = TestFramework::builder(&mut rng).build();
+
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+    let target_block_time = chain_config.target_block_spacing();
+
+    let transaction = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(
+                OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+                0,
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(1)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_id = transaction.transaction().get_id();
+
+    let common_height = local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_best_block()
+        .await
+        .unwrap()
+        .block_height();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block = tf
+        .make_block_builder()
+        .with_parent(chain_config.genesis_block_id())
+        .with_transactions(vec![transaction])
+        .build(&mut rng);
+
+    tf.process_block(block.clone(), BlockSource::Local).unwrap();
+    local_state.scan_blocks(common_height, vec![block.clone()]).await.unwrap();
+
+    // The input arm: the exact transaction listing served right after the scan.
+    let served_before_reorg = served_transaction_ids(&local_state).await;
+    assert_eq!(served_before_reorg, vec![tx_id]);
+
+    // Reorg the block away.
+    local_state.scan_blocks(common_height, vec![]).await.unwrap();
+
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        // The reorged-out transaction is not served anymore.
+        assert_eq!(db_tx.get_transaction_with_block(tx_id).await.unwrap(), None);
+        assert_eq!(db_tx.get_transaction(tx_id).await.unwrap(), None);
+        // And it disappeared from the listings.
+        assert!(db_tx.get_transactions_with_block_info(10, 0).await.unwrap().is_empty());
+        assert!(
+            db_tx
+                .get_transactions_with_block_info_before_tx_global_index(10, u64::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // A fresh full scan of the same chain: the same block is connected again.
+    local_state.scan_blocks(common_height, vec![block]).await.unwrap();
+
+    // The output arm must reproduce the input arm exactly, element by element.
+    let served_after_rescan = served_transaction_ids(&local_state).await;
+    assert_eq!(served_after_rescan, served_before_reorg);
+    assert_eq!(served_after_rescan, vec![tx_id]);
+
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let (_, tx_info) = db_tx.get_transaction_with_block(tx_id).await.unwrap().unwrap();
+        assert_eq!(tx_info.tx.transaction().get_id(), tx_id);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_block(
     rng: &mut impl CryptoRng,
@@ -1856,7 +1976,7 @@ async fn sync_and_compare(
         .unwrap()
         .unwrap_or_default();
 
-    let scanner_delegations = tx.get_pool_delegations(pool_id).await.unwrap();
+    let scanner_delegations = tx.get_pool_delegations(pool_id, u32::MAX).await.unwrap();
 
     assert_eq!(node_delegations.len(), scanner_delegations.len());
 
@@ -2007,7 +2127,7 @@ async fn check_all_destinations_are_tracked(#[case] seed: Seed) {
 
         assert_eq!(locked_amount, Some(Amount::from_atoms(1)));
 
-        let utxos = db_tx.get_address_all_utxos(address.as_str()).await.unwrap();
+        let utxos = db_tx.get_address_all_utxos(address.as_str(), u32::MAX).await.unwrap();
         // check we have 2 utxos one locked and one unlocked
         assert_eq!(utxos.len(), 2);
     }
@@ -2532,7 +2652,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     // Check Spend Address Transactions
     let spend_address = Address::new(&chain_config, spend_dest).unwrap();
     let spend_txs = db_tx
-        .get_address_transactions(spend_address.as_str())
+        .get_address_transactions(spend_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2542,7 +2662,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     // Check Refund Address Transactions
     let refund_address = Address::new(&chain_config, refund_dest).unwrap();
     let refund_txs = db_tx
-        .get_address_transactions(refund_address.as_str())
+        .get_address_transactions(refund_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2555,7 +2675,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     ]);
 
     let utxos = db_tx
-        .get_address_available_utxos(spend_address.as_str())
+        .get_address_available_utxos(spend_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2563,7 +2683,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
         .collect::<BTreeSet<_>>();
     assert_eq!(utxos, expected_utxso);
     let utxos = db_tx
-        .get_address_available_utxos(refund_address.as_str())
+        .get_address_available_utxos(refund_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2710,7 +2830,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     expected_spend_address_txs.insert(tx_spend_id);
 
     let spend_txs = db_tx
-        .get_address_transactions(spend_address.as_str())
+        .get_address_transactions(spend_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2729,7 +2849,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     // Should see Refund Tx (because it refunded the input using the key)
     expected_refund_address_txs.insert(tx_refund_id);
     let refund_txs = db_tx
-        .get_address_transactions(refund_address.as_str())
+        .get_address_transactions(refund_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2741,9 +2861,15 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
         "Refund address has spend tx"
     );
 
-    let utxos = db_tx.get_address_available_utxos(spend_address.as_str()).await.unwrap();
+    let utxos = db_tx
+        .get_address_available_utxos(spend_address.as_str(), u32::MAX)
+        .await
+        .unwrap();
     assert!(utxos.is_empty());
-    let utxos = db_tx.get_address_available_utxos(refund_address.as_str()).await.unwrap();
+    let utxos = db_tx
+        .get_address_available_utxos(refund_address.as_str(), u32::MAX)
+        .await
+        .unwrap();
     assert!(utxos.is_empty());
 }
 
@@ -2767,4 +2893,473 @@ fn create_command_tx(
             Destination::AnyoneCanSpend,
         ))
         .build()
+}
+
+/// Builds a signed single-input transfer of an NFT UTXO (output 0 of the
+/// given source) to `destination`.
+fn signed_nft_transfer(
+    spent_source: OutPointSourceId,
+    spent_output: &TxOutput,
+    token_id: TokenId,
+    destination: Destination,
+    signing_sk: &PrivateKey,
+    signing_destination: Destination,
+    rng: &mut impl CryptoRng,
+) -> SignedTransaction {
+    let tx = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(spent_source, 0),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::TokenV1(token_id, Amount::from_atoms(1)),
+            destination,
+        ))
+        .build();
+    let witness = InputWitness::Standard(
+        StandardInputSignature::produce_uniparty_signature_for_input(
+            signing_sk,
+            SigHashType::all(),
+            signing_destination,
+            &tx,
+            &[SighashInputCommitment::Utxo(Cow::Borrowed(spent_output))],
+            0,
+            rng,
+        )
+        .unwrap(),
+    );
+    SignedTransaction::new(tx.take_transaction(), vec![witness]).unwrap()
+}
+
+/// Generates a pubkey-hash destination whose address string sorts before
+/// `before`, so the balance-flush aggregation order (address strings) is
+/// deterministic in tests that assert on the flush-independent behavior.
+fn pubkey_destination_sorting_before(
+    rng: &mut impl CryptoRng,
+    chain_config: &ChainConfig,
+    before: &[Address<Destination>],
+) -> (PrivateKey, Address<Destination>) {
+    loop {
+        let (sk, pk) = PrivateKey::new_from_rng(rng, KeyKind::Secp256k1Schnorr);
+        let destination = Destination::PublicKeyHash(PublicKeyHash::from(&pk));
+        let address = Address::new(chain_config, destination).unwrap();
+        if before.iter().all(|other| address.as_str() < other.as_str()) {
+            return (sk, address);
+        }
+    }
+}
+
+async fn scanner_state(
+    tf: &TestFramework,
+) -> BlockchainState<TransactionalApiServerInMemoryStorage> {
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+    local_state
+}
+
+async fn scanned_nft_owner(
+    local_state: &BlockchainState<TransactionalApiServerInMemoryStorage>,
+    token_id: TokenId,
+) -> Option<Destination> {
+    local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_nft_token_issuance(token_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .owner
+}
+
+/// The NFT owner must follow the transaction/output order, not the
+/// address-sorted aggregation flush: a same-block transfer through two
+/// addresses (issuance -> A -> B in one block) must serve B as the final
+/// owner. Both transfer addresses deliberately sort before the issuer's so
+/// that the old flush-derived owner (the last flushed balance write) would
+/// have ended up NULL instead.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn nft_owner_tracks_same_block_transfer(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let mut tf = TestFramework::builder(&mut rng).build();
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+    let mut local_state = scanner_state(&tf).await;
+
+    let target_block_time = chain_config.target_block_spacing();
+
+    let (issuer_sk, issuer_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let issuer_address = Address::new(
+        &chain_config,
+        Destination::PublicKeyHash(PublicKeyHash::from(&issuer_pk)),
+    )
+    .unwrap();
+    let (a_sk, a_address) = pubkey_destination_sorting_before(
+        &mut rng,
+        &chain_config,
+        std::slice::from_ref(&issuer_address),
+    );
+    let (_b_sk, b_address) = pubkey_destination_sorting_before(
+        &mut rng,
+        &chain_config,
+        &[issuer_address.clone(), a_address.clone()],
+    );
+
+    // Block 1: issue the NFT to the issuer (the genesis premine funds the
+    // issuance fee).
+    let issue_input = TxInput::from_utxo(
+        OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+        0,
+    );
+    let token_id = make_token_id(
+        &chain_config,
+        tf.next_block_height(),
+        std::slice::from_ref(&issue_input),
+    )
+    .unwrap();
+    let nft = test_utils::token_utils::random_nft_issuance(&chain_config, &mut rng);
+    let issue_tx = TransactionBuilder::new()
+        .add_input(issue_input, InputWitness::NoSignature(None))
+        .add_output(TxOutput::IssueNft(
+            token_id,
+            Box::new(NftIssuance::V0(nft)),
+            issuer_address.as_object().clone(),
+        ))
+        .build();
+    let issue_tx_id = issue_tx.transaction().get_id();
+    let issue_output = issue_tx.transaction().outputs()[0].clone();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block1 = tf
+        .make_block_builder()
+        .with_parent(chain_config.genesis_block_id())
+        .with_transactions(vec![issue_tx])
+        .build(&mut rng);
+    let block1_id = block1.get_id();
+    tf.process_block(block1.clone(), BlockSource::Local).unwrap();
+    local_state.scan_blocks(BlockHeight::new(0), vec![block1]).await.unwrap();
+
+    assert_eq!(
+        scanned_nft_owner(&local_state, token_id).await,
+        Some(issuer_address.as_object().clone())
+    );
+
+    // Block 2: two transfers inside one block: issuer -> A -> B. The whole
+    // point: the block's final NFT owner must be B, no matter how the
+    // address balances happen to aggregate.
+    let transfer_to_a = signed_nft_transfer(
+        OutPointSourceId::Transaction(issue_tx_id),
+        &issue_output,
+        token_id,
+        a_address.as_object().clone(),
+        &issuer_sk,
+        issuer_address.as_object().clone(),
+        &mut rng,
+    );
+    let transfer_to_a_output = transfer_to_a.transaction().outputs()[0].clone();
+    let transfer_a_to_b = signed_nft_transfer(
+        OutPointSourceId::Transaction(transfer_to_a.transaction().get_id()),
+        &transfer_to_a_output,
+        token_id,
+        b_address.as_object().clone(),
+        &a_sk,
+        a_address.as_object().clone(),
+        &mut rng,
+    );
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block2 = tf
+        .make_block_builder()
+        .with_parent(block1_id.into())
+        .with_transactions(vec![transfer_to_a, transfer_a_to_b])
+        .build(&mut rng);
+    tf.process_block(block2.clone(), BlockSource::Local).unwrap();
+    local_state.scan_blocks(BlockHeight::new(1), vec![block2]).await.unwrap();
+
+    assert_eq!(
+        scanned_nft_owner(&local_state, token_id).await,
+        Some(b_address.as_object().clone())
+    );
+
+    // The final holder's token balance backs the ownership claim.
+    let db_tx = local_state.storage().transaction_ro().await.unwrap();
+    let balance = db_tx
+        .get_address_balance(b_address.as_str(), CoinOrTokenId::TokenId(token_id))
+        .await
+        .unwrap();
+    assert_eq!(balance, Some(Amount::from_atoms(1)));
+}
+
+/// An NFT received under a block-count lock keeps its owner through the
+/// unlock: the expiry moves the locked balance to the available one, and
+/// neither write may reset the owner recorded at the output site (the old
+/// flush-derived owner always ended up NULL here because the locked-balance
+/// write ran after the available-balance write).
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn nft_owner_survives_timelock_expiry(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let mut tf = TestFramework::builder(&mut rng).build();
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+    let mut local_state = scanner_state(&tf).await;
+
+    let target_block_time = chain_config.target_block_spacing();
+
+    let (issuer_sk, issuer_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let issuer_destination = Destination::PublicKeyHash(PublicKeyHash::from(&issuer_pk));
+    let (_recipient_sk, recipient_pk) =
+        PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let recipient_address = Address::new(
+        &chain_config,
+        Destination::PublicKeyHash(PublicKeyHash::from(&recipient_pk)),
+    )
+    .unwrap();
+
+    // Block 1: issue the NFT and immediately hand it to the recipient under
+    // a two-block lock.
+    let issue_input = TxInput::from_utxo(
+        OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+        0,
+    );
+    let token_id = make_token_id(
+        &chain_config,
+        tf.next_block_height(),
+        std::slice::from_ref(&issue_input),
+    )
+    .unwrap();
+    let nft = test_utils::token_utils::random_nft_issuance(&chain_config, &mut rng);
+    let issue_tx = TransactionBuilder::new()
+        .add_input(issue_input, InputWitness::NoSignature(None))
+        .add_output(TxOutput::IssueNft(
+            token_id,
+            Box::new(NftIssuance::V0(nft)),
+            issuer_destination.clone(),
+        ))
+        .build();
+    let issue_output = issue_tx.transaction().outputs()[0].clone();
+    let lock_tx = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(
+                OutPointSourceId::Transaction(issue_tx.transaction().get_id()),
+                0,
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::LockThenTransfer(
+            OutputValue::TokenV1(token_id, Amount::from_atoms(1)),
+            recipient_address.as_object().clone(),
+            OutputTimeLock::ForBlockCount(2),
+        ))
+        .build();
+    let lock_tx = {
+        let witness = InputWitness::Standard(
+            StandardInputSignature::produce_uniparty_signature_for_input(
+                &issuer_sk,
+                SigHashType::all(),
+                issuer_destination.clone(),
+                &lock_tx,
+                &[SighashInputCommitment::Utxo(Cow::Borrowed(&issue_output))],
+                0,
+                &mut rng,
+            )
+            .unwrap(),
+        );
+        SignedTransaction::new(lock_tx.take_transaction(), vec![witness]).unwrap()
+    };
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block1 = tf
+        .make_block_builder()
+        .with_parent(chain_config.genesis_block_id())
+        .with_transactions(vec![issue_tx, lock_tx])
+        .build(&mut rng);
+    tf.process_block(block1.clone(), BlockSource::Local).unwrap();
+    local_state.scan_blocks(BlockHeight::new(0), vec![block1]).await.unwrap();
+
+    // The recipient owns the NFT even while it is locked.
+    assert_eq!(
+        scanned_nft_owner(&local_state, token_id).await,
+        Some(recipient_address.as_object().clone())
+    );
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let locked = db_tx
+            .get_address_locked_balance(
+                recipient_address.as_str(),
+                CoinOrTokenId::TokenId(token_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked, Some(Amount::from_atoms(1)));
+    }
+
+    // Blocks 2 and 3: the lock (creation height 1 + 2) expires at height 3.
+    let mut prev_block_id = tf.best_block_id();
+    for height in 2..=3 {
+        tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+        let block = tf.make_block_builder().with_parent(prev_block_id).build(&mut rng);
+        prev_block_id = block.get_id().into();
+        tf.process_block(block.clone(), BlockSource::Local).unwrap();
+        local_state
+            .scan_blocks(BlockHeight::new(height - 1), vec![block])
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        scanned_nft_owner(&local_state, token_id).await,
+        Some(recipient_address.as_object().clone())
+    );
+    let db_tx = local_state.storage().transaction_ro().await.unwrap();
+    let balance = db_tx
+        .get_address_balance(recipient_address.as_str(), CoinOrTokenId::TokenId(token_id))
+        .await
+        .unwrap();
+    assert_eq!(balance, Some(Amount::from_atoms(1)));
+    let locked = db_tx
+        .get_address_locked_balance(recipient_address.as_str(), CoinOrTokenId::TokenId(token_id))
+        .await
+        .unwrap();
+    assert_eq!(locked, Some(Amount::ZERO));
+    // The unlocked NFT UTXO is now spendable by the owner.
+    let utxos = db_tx
+        .get_address_available_utxos(recipient_address.as_str(), u32::MAX)
+        .await
+        .unwrap();
+    assert_eq!(utxos.len(), 1);
+}
+
+/// Expired locked UTXO rows are retained (never purged at expiry) because
+/// they are the replay source for the unlock transition: this test reorgs
+/// across the expiry height and proves the retained row re-drives the
+/// unlock on reconnect. Purging the row at expiry would permanently lose the
+/// unlock here (the balance would stay locked and the UTXO unservable).
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn reorg_across_lock_expiry_replays_from_retained_locked_row(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let mut tf = TestFramework::builder(&mut rng).build();
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+    let mut local_state = scanner_state(&tf).await;
+
+    let target_block_time = chain_config.target_block_spacing();
+
+    let (_sk, pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let destination = Destination::PublicKeyHash(PublicKeyHash::from(&pk));
+    let address = Address::new(&chain_config, destination.clone()).unwrap();
+
+    // Block 1 (height 1): a coin locked for one block, so it expires when
+    // height 2 connects.
+    let tx = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(
+                OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+                0,
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::LockThenTransfer(
+            OutputValue::Coin(Amount::from_atoms(1_000)),
+            destination,
+            OutputTimeLock::ForBlockCount(1),
+        ))
+        .build();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block1 = tf
+        .make_block_builder()
+        .with_parent(chain_config.genesis_block_id())
+        .with_transactions(vec![tx])
+        .build(&mut rng);
+    let block1_id = block1.get_id();
+    tf.process_block(block1.clone(), BlockSource::Local).unwrap();
+    local_state.scan_blocks(BlockHeight::new(0), vec![block1]).await.unwrap();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block2 = tf.make_block_builder().with_parent(block1_id.into()).build(&mut rng);
+    tf.process_block(block2.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(1), vec![block2.clone()])
+        .await
+        .unwrap();
+
+    // The expiry applied: the balance is available and the expired row is
+    // retained in the locked-utxo table.
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let balance =
+            db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
+        assert_eq!(balance, Some(Amount::from_atoms(1_000)));
+        let locked = db_tx
+            .get_address_locked_balance(address.as_str(), CoinOrTokenId::Coin)
+            .await
+            .unwrap();
+        assert_eq!(locked, Some(Amount::ZERO));
+        let genesis_timestamp = chain_config.genesis_block().timestamp();
+        let expired_rows = db_tx
+            .get_locked_utxos_until_now(BlockHeight::new(2), (genesis_timestamp, genesis_timestamp))
+            .await
+            .unwrap();
+        assert_eq!(
+            expired_rows.len(),
+            1,
+            "the expired locked row must be retained as the replay source"
+        );
+    }
+
+    // Reorg the expiry block away: the lock is in force again.
+    local_state.scan_blocks(BlockHeight::new(1), vec![]).await.unwrap();
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let balance =
+            db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
+        assert_eq!(balance, None, "the unlocked balance is rolled back");
+        let locked = db_tx
+            .get_address_locked_balance(address.as_str(), CoinOrTokenId::Coin)
+            .await
+            .unwrap();
+        assert_eq!(locked, Some(Amount::from_atoms(1_000)));
+        assert!(
+            db_tx
+                .get_address_available_utxos(address.as_str(), u32::MAX)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the UTXO is locked again"
+        );
+    }
+
+    // Reconnect the expiry block: the retained locked row re-drives the
+    // unlock, restoring the balance and the spendable UTXO.
+    local_state.scan_blocks(BlockHeight::new(1), vec![block2]).await.unwrap();
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let balance =
+            db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
+        assert_eq!(balance, Some(Amount::from_atoms(1_000)));
+        let locked = db_tx
+            .get_address_locked_balance(address.as_str(), CoinOrTokenId::Coin)
+            .await
+            .unwrap();
+        assert_eq!(locked, Some(Amount::ZERO));
+        let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
+        assert_eq!(utxos.len(), 1);
+    }
 }

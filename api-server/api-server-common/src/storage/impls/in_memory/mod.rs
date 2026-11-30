@@ -262,12 +262,22 @@ impl ApiServerInMemoryStorage {
     fn get_address_transactions(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<Id<Transaction>>, ApiServerStorageError> {
         Ok(self
             .address_transactions_table
             .get(address)
             .map_or_else(Vec::new, |transactions| {
-                transactions.values().flat_map(|txs| txs.iter()).cloned().collect()
+                // the table is keyed by ascending block height; iterate in
+                // reverse so the retained rows are the newest ones, matching
+                // the trait contract and the Postgres row order
+                transactions
+                    .values()
+                    .rev()
+                    .flat_map(|txs| txs.iter().rev())
+                    .cloned()
+                    .take(max_rows as usize)
+                    .collect()
             }))
     }
 
@@ -352,10 +362,19 @@ impl ApiServerInMemoryStorage {
         len: u32,
         tx_global_index: u64,
     ) -> Result<Vec<TransactionWithBlockInfo>, ApiServerStorageError> {
+        // Main-chain membership guard: the transactions of the reorged-out
+        // blocks must not appear in the listing.
+        let main_chain_blocks: BTreeSet<Id<Block>> =
+            self.main_chain_blocks_table.values().copied().collect();
         Ok(self
             .ordered_transaction_table
             .range(..tx_global_index)
             .rev()
+            .filter(|(_, tx_id)| {
+                self.transaction_table
+                    .get(*tx_id)
+                    .is_some_and(|(owning_block, _)| main_chain_blocks.contains(owning_block))
+            })
             .take(len as usize)
             .map(|(tx_global_index, tx_id)| {
                 let (block_id, tx_info) = self.transaction_table.get(tx_id).expect("must exist");
@@ -383,6 +402,13 @@ impl ApiServerInMemoryStorage {
             Some(tx) => tx,
             None => return Ok(None),
         };
+        // Only the transactions owned by a main-chain block are served; the
+        // rows of the reorged-out blocks are deleted by
+        // `del_transactions_above_height`, and this check guards what that
+        // cleanup may have missed.
+        if !self.is_main_chain_block(block_id) {
+            return Ok(None);
+        }
 
         Ok(Some((
             self.block_aux_data_table.get(block_id).cloned(),
@@ -400,7 +426,17 @@ impl ApiServerInMemoryStorage {
             Some(tx) => tx,
             None => return Ok(None),
         };
+        // The same main-chain membership guard as `get_transaction_with_block`.
+        if !self.is_main_chain_block(&tx.0) {
+            return Ok(None);
+        }
         Ok(Some(tx.clone()))
+    }
+
+    /// Whether `block_id` is on the main chain; the in-memory counterpart of
+    /// the postgres reads' `ml.blocks.block_height IS NOT NULL` filter.
+    fn is_main_chain_block(&self, block_id: &Id<Block>) -> bool {
+        self.main_chain_blocks_table.values().any(|id| id == block_id)
     }
 
     fn get_storage_version(&self) -> Result<u32, ApiServerStorageError> {
@@ -553,8 +589,13 @@ impl ApiServerInMemoryStorage {
     fn get_pool_delegations(
         &self,
         pool_id: PoolId,
+        max_rows: u32,
     ) -> Result<BTreeMap<DelegationId, Delegation>, ApiServerStorageError> {
-        self.get_pool_delegations_at_or_below_height(pool_id, None)
+        Ok(self
+            .get_pool_delegations_at_or_below_height(pool_id, None)?
+            .into_iter()
+            .take(max_rows as usize)
+            .collect())
     }
 
     fn get_pool_delegations_at_or_below_height(
@@ -576,9 +617,24 @@ impl ApiServerInMemoryStorage {
     }
 
     fn get_order(&self, order_id: OrderId) -> Result<Option<Order>, ApiServerStorageError> {
+        self.get_order_at_or_below_height(order_id, None)
+    }
+
+    fn get_order_at_or_below_height(
+        &self,
+        order_id: OrderId,
+        max_height: Option<BlockHeight>,
+    ) -> Result<Option<Order>, ApiServerStorageError> {
         let order_result = self.orders_table.get(&order_id);
-        let order = order_result.and_then(|order| order.last_key_value().map(|(_, v)| v.clone()));
-        Ok(order)
+        let order = match order_result {
+            Some(order) => order,
+            None => return Ok(None),
+        };
+        let latest = match max_height {
+            Some(max_height) => order.range(..=max_height).next_back().map(|(_, v)| v.clone()),
+            None => order.last_key_value().map(|(_, v)| v.clone()),
+        };
+        Ok(latest)
     }
 
     fn get_orders_by_height(
@@ -887,6 +943,7 @@ impl ApiServerInMemoryStorage {
     fn get_address_available_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
         let result = self.address_utxos.get(address).map_or(vec![], |outpoints| {
             outpoints
@@ -903,6 +960,7 @@ impl ApiServerInMemoryStorage {
                             .clone(),
                     ))
                 })
+                .take(max_rows as usize)
                 .collect()
         });
         Ok(result)
@@ -911,6 +969,7 @@ impl ApiServerInMemoryStorage {
     fn get_address_all_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
         let result = self
             .address_utxos
@@ -935,6 +994,7 @@ impl ApiServerInMemoryStorage {
                     ))
                 }
             })
+            .take(max_rows as usize)
             .collect();
         Ok(result)
     }
@@ -962,6 +1022,7 @@ impl ApiServerInMemoryStorage {
     fn get_delegations_from_address(
         &self,
         address: &Destination,
+        max_rows: u32,
     ) -> Result<Vec<(DelegationId, Delegation)>, ApiServerStorageError> {
         Ok(self
             .delegation_table
@@ -971,6 +1032,7 @@ impl ApiServerInMemoryStorage {
                 (last.spend_destination() == address)
                     .then_some((delegation_id.to_owned(), last.clone()))
             })
+            .take(max_rows as usize)
             .collect())
     }
 
@@ -995,10 +1057,23 @@ impl ApiServerInMemoryStorage {
         &self,
         token_id: TokenId,
     ) -> Result<Option<FungibleTokenData>, ApiServerStorageError> {
-        Ok(self
-            .fungible_token_data
-            .get(&token_id)
-            .map(|by_height| by_height.values().last().cloned().expect("not empty")))
+        self.get_fungible_token_issuance_at_or_below_height(token_id, None)
+    }
+
+    fn get_fungible_token_issuance_at_or_below_height(
+        &self,
+        token_id: TokenId,
+        max_height: Option<BlockHeight>,
+    ) -> Result<Option<FungibleTokenData>, ApiServerStorageError> {
+        let by_height = match self.fungible_token_data.get(&token_id) {
+            Some(by_height) => by_height,
+            None => return Ok(None),
+        };
+        let latest = match max_height {
+            Some(max_height) => by_height.range(..=max_height).next_back().map(|(_, v)| v.clone()),
+            None => by_height.last_key_value().map(|(_, v)| v.clone()),
+        };
+        Ok(latest)
     }
 
     fn get_nft_token_issuance(
@@ -1217,33 +1292,25 @@ impl ApiServerInMemoryStorage {
             .and_modify(|e| *e = amount)
             .or_insert(amount);
 
-        self.update_nft_owner(coin_or_token_id, amount, address, block_height);
-
         Ok(())
     }
 
-    // The NFT owner is updated in both cases when it is spent as an input and transferred or
-    // created as an output. When the amount is 0 we set the owner to None as in the case of a Burn
-    fn update_nft_owner(
+    fn set_nft_token_owner(
         &mut self,
-        coin_or_token_id: CoinOrTokenId,
-        amount: Amount,
-        address: &Address<Destination>,
+        token_id: TokenId,
         block_height: BlockHeight,
-    ) {
-        let CoinOrTokenId::TokenId(token_id) = coin_or_token_id else {
-            return;
-        };
-
+        owner: Option<&Destination>,
+    ) -> Result<(), ApiServerStorageError> {
         if let Some(by_height) = self.nft_token_issuances.get_mut(&token_id) {
             let last = by_height.values().last().expect("not empty");
-            let owner = (amount > Amount::ZERO).then_some(address.as_object().clone());
             let new = NftWithOwner {
                 nft: last.nft.clone(),
-                owner,
+                owner: owner.cloned(),
             };
             by_height.insert(block_height, new);
         };
+
+        Ok(())
     }
 
     fn set_address_locked_balance_at_height(
@@ -1260,8 +1327,6 @@ impl ApiServerInMemoryStorage {
             .and_modify(|e| *e = amount)
             .or_insert(amount);
 
-        self.update_nft_owner(coin_or_token_id, amount, address, block_height);
-
         Ok(())
     }
 
@@ -1271,10 +1336,23 @@ impl ApiServerInMemoryStorage {
         transaction_ids: BTreeSet<Id<Transaction>>,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        self.address_transactions_table
+        // The postgres backend merges the new ids into the stored rows (INSERT
+        // ... ON CONFLICT DO NOTHING), and several transactions of one block can
+        // touch the same address, so a replace here would drop all but the last
+        // transaction set for the height. The ids are kept sorted so the
+        // newest-first read order matches the postgres query (ORDER BY
+        // block_height DESC, transaction_id DESC).
+        let rows = self
+            .address_transactions_table
             .entry(address.to_string())
             .or_default()
-            .insert(block_height, transaction_ids.into_iter().collect());
+            .entry(block_height)
+            .or_default();
+        for transaction_id in transaction_ids {
+            if let Err(position) = rows.binary_search(&transaction_id) {
+                rows.insert(position, transaction_id);
+            }
+        }
 
         Ok(())
     }
@@ -1376,10 +1454,53 @@ impl ApiServerInMemoryStorage {
         Ok(())
     }
 
+    /// The block ids of the main-chain blocks above `block_height`; the
+    /// in-memory counterpart of the postgres deletes' `block_height > $1`
+    /// subquery (which must run before the heights are cleared).
+    fn main_chain_block_ids_above_height(&self, block_height: BlockHeight) -> Vec<Id<Block>> {
+        self.main_chain_blocks_table
+            .range((Excluded(block_height), Unbounded))
+            .map(|(_, block_id)| *block_id)
+            .collect()
+    }
+
+    fn del_transactions_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError> {
+        let disconnected_blocks = self.main_chain_block_ids_above_height(block_height);
+
+        self.transaction_table
+            .retain(|_, (owning_block, _)| !disconnected_blocks.contains(owning_block));
+        self.ordered_transaction_table
+            .retain(|_, tx_id| self.transaction_table.contains_key(tx_id));
+
+        Ok(())
+    }
+
+    fn del_block_aux_data_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError> {
+        for block_id in self.main_chain_block_ids_above_height(block_height) {
+            self.block_aux_data_table.remove(&block_id);
+        }
+
+        Ok(())
+    }
+
     fn del_main_chain_blocks_above_height(
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
+        // The disconnected blocks are only marked as disconnected (the block
+        // rows stay); their transactions and aux data are deleted by
+        // `del_transactions_above_height` and `del_block_aux_data_above_height`,
+        // which `disconnect_tables_above_height` calls before this while the
+        // heights are still identifiable. The aux removal below is kept for the
+        // standalone callers (it is a no-op after the dedicated call) so that
+        // `get_block` keeps reporting no height for a disconnected block, like
+        // the postgres backend does through the reset `ml.blocks.block_height`.
         self.main_chain_blocks_table.retain(|k, id| {
             if k <= &block_height {
                 true

@@ -56,6 +56,12 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
       32 are served at a time).
 
 ### Changed
+  - dns-server: the crawler logs at most a couple of unsolicited address-list-response
+    messages per peer (and demotes the rest to the debug level), so a hostile peer can
+    no longer flood the crawler log with one line per message.
+  - node: failed RPC authentication attempts (unauthorized or malformed requests) are
+    logged at the debug level instead of the error level, so a hostile client cannot
+    flood the log with one line per request.
   - Consensus:
     - the mainnet activation height of the consensus tightening rules (kernel
       utxo and PoS data pool id mismatch, zero-amount token transfers, and

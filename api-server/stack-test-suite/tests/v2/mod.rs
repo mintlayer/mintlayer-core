@@ -22,6 +22,7 @@ mod block;
 mod block_header;
 mod block_reward;
 mod block_transaction_ids;
+mod browser_origin;
 mod chain_at_height;
 mod chain_tip;
 mod feerate;

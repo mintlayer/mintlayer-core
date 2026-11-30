@@ -940,7 +940,7 @@ async fn check_pool(
         .unwrap()
         .unwrap_or_default();
 
-    let scanner_delegations = tx.get_pool_delegations(pool_id).await.unwrap();
+    let scanner_delegations = tx.get_pool_delegations(pool_id, u32::MAX).await.unwrap();
 
     // check all delegations from the node are contained in the scanner
     for (id, share) in &node_delegations {

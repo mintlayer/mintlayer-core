@@ -112,7 +112,10 @@ impl<B> ValidateRequest<B> for RpcAuth {
         match res {
             Ok(true) => Ok(()),
             Ok(false) => {
-                log::error!("Unauthorized RPC request {:?}", request.uri());
+                // Note: these lines are logged at the debug level, since an
+                // unauthenticated request does not change any state and a hostile
+                // client must not be able to flood the log with one line per request.
+                log::debug!("Unauthorized RPC request {:?}", request.uri());
                 let status = http::StatusCode::UNAUTHORIZED;
                 let err_obj = types::ErrorObject::owned(
                     status.as_u16().into(),
@@ -131,7 +134,7 @@ impl<B> ValidateRequest<B> for RpcAuth {
                     .expect("must be valid"))
             }
             Err(e) => {
-                log::error!("Invalid RPC request {:?}: {e}", request.uri());
+                log::debug!("Invalid RPC request {:?}: {e}", request.uri());
                 Err(Response::builder()
                     .status(http::StatusCode::BAD_REQUEST)
                     .body(e.to_string().into())

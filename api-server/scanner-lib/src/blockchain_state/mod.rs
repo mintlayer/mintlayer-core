@@ -23,7 +23,8 @@ use futures::{TryStreamExt, stream::FuturesOrdered};
 use api_server_common::storage::storage_api::{
     ApiServerStorage, ApiServerStorageError, ApiServerStorageRead, ApiServerStorageWrite,
     ApiServerTransactionRw, CoinOrTokenStatistic, Delegation, FungibleTokenData, LockedUtxo, Order,
-    PoolDataWithExtraInfo, TransactionInfo, TxAdditionalInfo, Utxo, UtxoLock,
+    OrderAlreadyFrozenError, PoolDataWithExtraInfo, TransactionInfo, TxAdditionalInfo, Utxo,
+    UtxoLock,
     block_aux_data::{BlockAuxData, BlockWithExtraData},
 };
 use api_server_common::streaming::{STREAM_EVENTS_RETENTION_COUNT, StreamEvent, StreamEventId};
@@ -68,12 +69,55 @@ pub enum BlockchainStateError {
     StorageError(#[from] ApiServerStorageError),
     #[error("PoS accounting error: {0}")]
     PosAccountingError(#[from] PosError),
+    #[error("Order accounting error: {0}")]
+    OrderAccountingError(#[from] OrderAlreadyFrozenError),
     /// The trusted fee list supplied alongside a block batch does not align
     /// with the batch; scanning is aborted instead of indexing partial data.
     #[error("Trusted fee count mismatch: {fee_count} fee entries for {block_count} blocks")]
     TrustedFeeCountMismatch {
         block_count: usize,
         fee_count: usize,
+    },
+    /// A trusted fee taken from the node's `block_tx_fees` RPC exceeds the
+    /// sanity cap. The batch is rejected before the value can be credited
+    /// into pool/delegation accounting.
+    #[error(
+        "Trusted fee {} of transaction {tx_id} exceeds the {} cap; the batch is rejected",
+        fee.0.into_atoms(),
+        cap.into_atoms()
+    )]
+    TrustedFeeOutOfRange {
+        tx_id: Id<Transaction>,
+        fee: Fee,
+        cap: Amount,
+    },
+    /// The total fee of a block exceeds the sanity cap; the batch is
+    /// rejected before the reward distribution consumes it.
+    #[error(
+        "Total fee {} of block {block_id} exceeds the {} cap; the batch is rejected",
+        block_fees.0.into_atoms(),
+        cap.into_atoms()
+    )]
+    TrustedBlockFeeOutOfRange {
+        block_id: Id<Block>,
+        block_fees: Fee,
+        cap: Amount,
+    },
+    /// Fee arithmetic overflowed while connecting a block. Reported as an
+    /// error instead of panicking, so a bad batch is skipped and re-fetched
+    /// instead of wedging the sync loop.
+    #[error("Fee arithmetic overflow while connecting block {block_id}: {context}")]
+    FeeArithmeticOverflow {
+        block_id: Id<Block>,
+        context: &'static str,
+    },
+    /// The block reward distribution failed (an accounting invariant broke).
+    /// Reported as an error instead of panicking so a bad batch is skipped
+    /// and re-fetched instead of wedging the sync loop.
+    #[error("Reward distribution failed for block {block_id}: {error}")]
+    RewardDistributionError {
+        block_id: Id<Block>,
+        error: tx_verifier::transaction_verifier::RewardDistributionError,
     },
 }
 
@@ -319,6 +363,7 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                 fee_count: trusted_fees.len(),
             });
         }
+        let (tx_fee_cap, block_fee_cap) = trusted_fee_caps(&self.chain_config);
         let mut db_tx = self.storage.transaction_rw().await?;
 
         // Note: a reorg happened iff the local best block is above the common ancestor with the
@@ -434,6 +479,7 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
 
             logging::log::info!("Connected block: ({}, {:x})", block_height, block.get_id());
 
+            let block_id = block.get_id();
             let mut total_fees = AccumulatedFee::new();
             let mut transactions = Vec::with_capacity(block.transactions().len());
             let mut tx_additional_infos = Vec::with_capacity(block.transactions().len());
@@ -465,7 +511,13 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
             count_txs(block.transactions().len());
             for (idx, tx) in block.transactions().iter().enumerate() {
                 let trusted_fee =
-                    block_trusted_fees.as_ref().and_then(|fees| fees.get(idx).copied());
+                    match block_trusted_fees.as_ref().and_then(|fees| fees.get(idx).copied()) {
+                        Some(fee) => {
+                            validate_trusted_fee(tx_fee_cap, tx.transaction().get_id(), fee)?;
+                            Some(fee)
+                        }
+                        None => None,
+                    };
                 let (tx_fee, tx_additional_info) = {
                     let _t = TimingGuard::stage(Stage::FeeCalc);
                     calculate_tx_fee_and_collect_token_info(
@@ -479,7 +531,12 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                     .await?
                 };
 
-                total_fees = total_fees.combine(tx_fee).expect("no overflow");
+                total_fees = total_fees.combine(tx_fee).map_err(|_| {
+                    BlockchainStateError::FeeArithmeticOverflow {
+                        block_id,
+                        context: "per-block fee accumulation",
+                    }
+                })?;
                 tx_additional_infos.push(tx_additional_info.clone());
 
                 {
@@ -505,7 +562,6 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                 transactions.push(tx_info);
             }
 
-            let block_id = block.get_id();
             let block_with_extras = BlockWithExtraData {
                 block: WithId::take(block.clone()),
                 tx_additional_infos,
@@ -547,7 +603,11 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
 
                 let block_fees = total_fees
                     .map_into_block_fees(&self.chain_config, block_height)
-                    .expect("no overflow");
+                    .map_err(|_| BlockchainStateError::FeeArithmeticOverflow {
+                    block_id,
+                    context: "block fee projection",
+                })?;
+                validate_block_fees(block_fee_cap, block_id, &block_fees)?;
 
                 update_tables_from_block(
                     Arc::clone(&self.chain_config),
@@ -619,6 +679,106 @@ fn next_block_height(base_height: BlockHeight, block_count: usize) -> BlockHeigh
     BlockHeight::new(base_height.into_int() + block_count as u64)
 }
 
+/// (experimental step 9) The trusted-fee path takes per-transaction fees
+/// verbatim from the node's `block_tx_fees` RPC instead of recomputing them
+/// (inputs-minus-outputs is not cheaply re-derivable while scanning), so
+/// gross nonsense must be rejected before it is credited into the
+/// Staked/pool/delegation accounting. Fees are unsigned amounts, so a
+/// negative entry cannot deserialize. Because a fee can only consume coins
+/// that exist on the chain, the caps are derived from the chain config
+/// itself: twice the total supply (the coin amounts minted by the genesis
+/// outputs plus the emission schedule's final issuance), so every
+/// consensus-valid fee stays inside the cap on each built-in chain (the
+/// mainnet supply is ~6.0e19 atoms, the Babbage testnet genesis mints 4e24
+/// atoms) while the cap stays far below the u128 range where the
+/// accumulation would overflow. A chain whose emission schedule has a
+/// nonzero tail subsidy has no finite total supply, so no magnitude bound
+/// is derivable from its config; it falls back to `Amount::MAX`, where the
+/// typed accumulation-overflow errors remain as the only backstop. A
+/// rejection is logged loudly and returned as an error, so `supervise_sync`
+/// drops the batch and re-fetches it with escalating backoff instead of
+/// panicking mid-batch and wedging the indexer.
+fn trusted_fee_caps(chain_config: &ChainConfig) -> (Amount, Amount) {
+    let cap = match chain_total_supply(chain_config) {
+        Some(supply) => (supply * 2).unwrap_or(Amount::MAX),
+        None => Amount::MAX,
+    };
+    (cap, cap)
+}
+
+/// The total number of coin atoms that can ever exist on the chain: the
+/// coin amounts minted by the genesis outputs plus the emission schedule's
+/// final issuance. `None` if the emission schedule has a nonzero tail
+/// subsidy, i.e. the supply grows indefinitely.
+fn chain_total_supply(chain_config: &ChainConfig) -> Option<Amount> {
+    let genesis_mint =
+        chain_config
+            .genesis_block()
+            .utxos()
+            .iter()
+            .try_fold(Amount::ZERO, |sum, utxo| {
+                let minted = match utxo {
+                    TxOutput::Transfer(value, _)
+                    | TxOutput::LockThenTransfer(value, _, _)
+                    | TxOutput::Htlc(value, _)
+                    | TxOutput::Burn(value) => value.coin_amount(),
+                    TxOutput::CreateStakePool(_, pool_data) => Some(pool_data.pledge()),
+                    TxOutput::DelegateStaking(amount, _) => Some(*amount),
+                    TxOutput::ProduceBlockFromStake(_, _)
+                    | TxOutput::CreateDelegationId(_, _)
+                    | TxOutput::IssueFungibleToken(_)
+                    | TxOutput::IssueNft(_, _, _)
+                    | TxOutput::DataDeposit(_)
+                    | TxOutput::CreateOrder(_) => Some(Amount::ZERO),
+                };
+                sum + minted?
+            })?;
+    let final_supply = chain_config.final_supply()?.to_amount_atoms();
+    genesis_mint + final_supply
+}
+
+/// Rejects a per-transaction fee from the trusted-fee path that exceeds the
+/// sanity cap derived from the chain config (see `trusted_fee_caps`).
+fn validate_trusted_fee(
+    cap: Amount,
+    tx_id: Id<Transaction>,
+    fee: Fee,
+) -> Result<(), BlockchainStateError> {
+    if fee.0 > cap {
+        logging::log::error!(
+            "Rejecting block batch: trusted fee {} of transaction {tx_id} exceeds the cap {}",
+            fee.0.into_atoms(),
+            cap.into_atoms(),
+        );
+        return Err(BlockchainStateError::TrustedFeeOutOfRange { tx_id, fee, cap });
+    }
+    Ok(())
+}
+
+/// Rejects a block whose accumulated fee exceeds the sanity cap derived
+/// from the chain config (see `trusted_fee_caps`). Applied to the locally
+/// recomputed totals too: fees can only consume coins that exist, so a
+/// legitimate total can never reach the cap.
+fn validate_block_fees(
+    cap: Amount,
+    block_id: Id<Block>,
+    block_fees: &Fee,
+) -> Result<(), BlockchainStateError> {
+    if block_fees.0 > cap {
+        logging::log::error!(
+            "Rejecting block batch: total fee {} of block {block_id} exceeds the cap {}",
+            block_fees.0.into_atoms(),
+            cap.into_atoms(),
+        );
+        return Err(BlockchainStateError::TrustedBlockFeeOutOfRange {
+            block_id,
+            block_fees: *block_fees,
+            cap,
+        });
+    }
+    Ok(())
+}
+
 /// Collect the ids of the main chain blocks above `common_block_height`, up to and including
 /// `best_block_height`.
 ///
@@ -640,7 +800,18 @@ async fn capture_main_chain_block_ids<T: ApiServerStorageRead>(
     Ok(block_ids)
 }
 
-// Find locked UTXOs that are unlocked at this height or time and update address balances
+// Find the locked UTXOs whose lock expires at this height or whose time lock
+// has just crossed, move their balances to the available ones and re-index
+// them as spendable UTXOs.
+//
+// Note: the locked UTXO rows are intentionally retained after expiry (not
+// purged during the flush): the row is the replay source for this transition.
+// A reorg that disconnects blocks above the expiry height rolls the balance
+// moves and the unlocked UTXO rows back, and reconnecting the expiry block
+// re-drives them from `get_locked_utxos_until_now`; deleting the row would
+// permanently lose the unlock (the balance would stay locked and the UTXO
+// unservable). Expired rows are only removed by the reorg cleanup above the
+// lock's creation height.
 mod perf_timing;
 
 use perf_timing::{
@@ -997,6 +1168,15 @@ async fn disconnect_tables_above_height<T: ApiServerStorageWrite>(
 
     db_tx.del_coin_or_token_decimals_above_height(block_height).await?;
 
+    // The transactions and the aux data of the disconnected blocks are found
+    // through the main-chain heights, which
+    // `del_main_chain_blocks_above_height` clears; their deletion must happen
+    // first, otherwise the reorged-out rows would be served forever as
+    // confirmed ones.
+    db_tx.del_transactions_above_height(block_height).await?;
+
+    db_tx.del_block_aux_data_above_height(block_height).await?;
+
     db_tx.del_main_chain_blocks_above_height(block_height).await?;
 
     db_tx.del_statistics_above_height(block_height).await?;
@@ -1276,7 +1456,10 @@ async fn calculate_tx_fee_and_collect_token_info<T: ApiServerStorageWrite>(
                     }
                     AccountCommand::ConcludeOrder(order_id)
                     | AccountCommand::FillOrder(order_id, _, _) => {
-                        let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                        let order = db_tx
+                            .get_order_at_or_below_height(*order_id, block_height)
+                            .await?
+                            .expect("must exist");
                         if let Some(id) = order.ask_currency.token_id() {
                             token_ids.insert(id);
                         }
@@ -1289,7 +1472,10 @@ async fn calculate_tx_fee_and_collect_token_info<T: ApiServerStorageWrite>(
                     OrderAccountCommand::FillOrder(order_id, _)
                     | OrderAccountCommand::FreezeOrder(order_id)
                     | OrderAccountCommand::ConcludeOrder(order_id) => {
-                        let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                        let order = db_tx
+                            .get_order_at_or_below_height(*order_id, block_height)
+                            .await?
+                            .expect("must exist");
                         if let Some(id) = order.ask_currency.token_id() {
                             token_ids.insert(id);
                         }
@@ -1316,12 +1502,11 @@ async fn calculate_tx_fee_and_collect_token_info<T: ApiServerStorageWrite>(
         .collect();
     let token_decimals: BTreeMap<TokenId, u8> = token_tasks.try_collect().await?;
 
+    let tx_fee = fee.clone().map_into_block_fees(chain_config, block_height).map_err(|error| {
+        ApiServerStorageError::LowLevelStorageError(format!("fee arithmetic overflow: {error}"))
+    })?;
     let tx_aditional_infos = TxAdditionalInfo {
-        fee: fee
-            .clone()
-            .map_into_block_fees(chain_config, block_height)
-            .expect("no overflow")
-            .0,
+        fee: tx_fee.0,
         input_utxos,
         token_decimals,
     };
@@ -1435,12 +1620,16 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::FillOrder(order_id, _, _) => {
-                    if let Some(order) = db_tx.get_order(*order_id).await? {
+                    if let Some(order) =
+                        db_tx.get_order_at_or_below_height(*order_id, block_height).await?
+                    {
                         collect_order_tokens(&order, &mut transaction_tokens);
                     }
                 }
                 AccountCommand::ConcludeOrder(order_id) => {
-                    if let Some(order) = db_tx.get_order(*order_id).await? {
+                    if let Some(order) =
+                        db_tx.get_order_at_or_below_height(*order_id, block_height).await?
+                    {
                         collect_order_tokens(&order, &mut transaction_tokens);
                     }
                 }
@@ -1449,7 +1638,9 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
                 OrderAccountCommand::FillOrder(order_id, _)
                 | OrderAccountCommand::ConcludeOrder(order_id)
                 | OrderAccountCommand::FreezeOrder(order_id) => {
-                    if let Some(order) = db_tx.get_order(*order_id).await? {
+                    if let Some(order) =
+                        db_tx.get_order_at_or_below_height(*order_id, block_height).await?
+                    {
                         collect_order_tokens(&order, &mut transaction_tokens);
                     }
                 }
@@ -1682,7 +1873,7 @@ async fn tx_fees<T: ApiServerStorageRead>(
     let pos_accounting_adapter = PoSAccountingAdapterToCheckFees { pools };
     let tokens_view = StubTokensAccounting;
 
-    let orders_store = prefetch_orders(tx.inputs(), db_tx).await?;
+    let orders_store = prefetch_orders(tx.inputs(), db_tx, block_height).await?;
     let orders_db = orders_accounting::OrdersAccountingDB::new(&orders_store);
 
     let inputs_accumulator = ConstrainedValueAccumulator::from_inputs(
@@ -1747,6 +1938,7 @@ async fn prefetch_pool_data<T: ApiServerStorageRead>(
 async fn prefetch_orders<T: ApiServerStorageRead>(
     inputs: &[TxInput],
     db_tx: &T,
+    block_height: BlockHeight,
 ) -> Result<orders_accounting::InMemoryOrdersAccounting, ApiServerStorageError> {
     let mut orders_data = BTreeMap::<OrderId, OrderData>::new();
     let mut ask_balances = BTreeMap::<OrderId, Amount>::new();
@@ -1765,7 +1957,10 @@ async fn prefetch_orders<T: ApiServerStorageRead>(
                 OrderAccountCommand::FillOrder(order_id, _)
                 | OrderAccountCommand::FreezeOrder(order_id)
                 | OrderAccountCommand::ConcludeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must be present ");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must be present ");
                     let order_data = to_order_data(&order);
 
                     ask_balances.insert(*order_id, order.ask_balance);
@@ -1783,7 +1978,10 @@ async fn prefetch_orders<T: ApiServerStorageRead>(
                 | AccountCommand::ChangeTokenMetadataUri(_, _) => {}
                 AccountCommand::FillOrder(order_id, _, _)
                 | AccountCommand::ConcludeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must be present ");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must be present ");
                     let order_data = to_order_data(&order);
 
                     ask_balances.insert(*order_id, order.ask_balance);
@@ -1822,7 +2020,7 @@ async fn update_tables_from_consensus_data<T: ApiServerStorageWrite>(
     total_tx_fees: Fee,
     utxo_cache: &BTreeMap<UtxoOutPoint, Utxo>,
     acc: &mut BalanceAccumulator,
-) -> Result<(), ApiServerStorageError> {
+) -> Result<(), BlockchainStateError> {
     match block.consensus_data() {
         ConsensusData::None | ConsensusData::PoW(_) => {}
         ConsensusData::PoS(pos_data) => {
@@ -1852,8 +2050,12 @@ async fn update_tables_from_consensus_data<T: ApiServerStorageWrite>(
 
             let block_subsidy = chain_config.as_ref().block_subsidy_at_height(&block_height);
 
-            let total_reward = (block_subsidy + total_tx_fees.0)
-                .expect("Block subsidy and fees should not overflow");
+            let total_reward = (block_subsidy + total_tx_fees.0).ok_or(
+                BlockchainStateError::FeeArithmeticOverflow {
+                    block_id: block.get_id(),
+                    context: "block subsidy plus total fees",
+                },
+            )?;
 
             let pool_id = *pos_data.stake_pool_id();
             // Read the state as of this block's height. Connecting a block must never
@@ -1863,9 +2065,12 @@ async fn update_tables_from_consensus_data<T: ApiServerStorageWrite>(
             // The producing pool must exist as of this block on a valid chain.
             let pool_data = db_tx
                 .get_pool_data_at_or_below_height(pool_id, block_height)
-                .await
-                .expect("Unable to get pool data")
-                .expect("Pool should exist");
+                .await?
+                .ok_or_else(|| {
+                    ApiServerStorageError::LowLevelStorageError(format!(
+                        "pool data for {pool_id} should exist"
+                    ))
+                })?;
 
             let delegation_shares =
                 db_tx.get_pool_delegations_at_or_below_height(pool_id, block_height).await?;
@@ -1886,7 +2091,10 @@ async fn update_tables_from_consensus_data<T: ApiServerStorageWrite>(
                 total_reward,
                 reward_distribution_version,
             )
-            .expect("no error");
+            .map_err(|error| BlockchainStateError::RewardDistributionError {
+                block_id: block.get_id(),
+                error,
+            })?;
             increase_statistic_amount(
                 acc,
                 CoinOrTokenStatistic::Staked,
@@ -1916,14 +2124,24 @@ async fn update_tables_from_consensus_data<T: ApiServerStorageWrite>(
                 .iter()
                 .map(|x| x.1)
                 .sum::<Option<Amount>>()
-                .expect("no overflow");
+                .ok_or(BlockchainStateError::FeeArithmeticOverflow {
+                    block_id: block.get_id(),
+                    context: "delegation rewards sum",
+                })?;
 
-            let new_pool_data =
-                adapter.get_pool_data(pool_id).expect("no error").expect("must exist");
+            let new_pool_data = adapter.get_pool_data(pool_id)?.ok_or_else(|| {
+                ApiServerStorageError::LowLevelStorageError(format!(
+                    "pool data for {pool_id} must exist after reward distribution"
+                ))
+            })?;
             let new_pool_data = PoolDataWithExtraInfo {
                 pool_data: new_pool_data,
-                delegations_balance: (pool_data.delegations_balance + delegation_rewards)
-                    .expect("no overflow"),
+                delegations_balance: (pool_data.delegations_balance + delegation_rewards).ok_or(
+                    BlockchainStateError::FeeArithmeticOverflow {
+                        block_id: block.get_id(),
+                        context: "pool delegations balance update",
+                    },
+                )?,
             };
             db_tx.set_pool_data_at_height(pool_id, &new_pool_data, block_height).await?;
         }
@@ -2008,8 +2226,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
         match input {
             TxInput::AccountCommand(nonce, cmd) => match cmd {
                 AccountCommand::MintTokens(token_id, amount) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.mint_tokens(*amount, *nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2044,8 +2264,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     let total_burned =
                         calculate_tokens_burned_in_outputs(tx, token_id).expect("no overflow");
 
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.unmint_tokens(total_burned, *nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2069,8 +2291,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::FreezeToken(token_id, is_unfreezable) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.freeze(*is_unfreezable, *nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2094,8 +2318,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::UnfreezeToken(token_id) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.unfreeze(*nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2119,8 +2345,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::LockTokenSupply(token_id) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.lock(*nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2144,8 +2372,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::ChangeTokenAuthority(token_id, destination) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.change_authority(destination.clone(), *nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2169,8 +2399,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::ChangeTokenMetadataUri(token_id, metadata_uri) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .expect("must exist");
 
                     let issuance = issuance.change_metadata_uri(metadata_uri.clone(), *nonce);
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
@@ -2194,7 +2426,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::FillOrder(order_id, fill_amount_in_ask_currency, _) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must exist");
                     let order =
                         order.fill(&chain_config, block_height, *fill_amount_in_ask_currency);
 
@@ -2203,7 +2438,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     update_tokens_for_order(&order, &mut transaction_tokens);
                 }
                 AccountCommand::ConcludeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must exist");
                     let order = order.conclude();
 
                     db_tx.set_order_at_height(*order_id, &order, block_height).await?;
@@ -2213,7 +2451,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
             },
             TxInput::OrderAccountCommand(cmd) => match cmd {
                 OrderAccountCommand::FillOrder(order_id, fill_amount_in_ask_currency) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must exist");
                     let order =
                         order.fill(&chain_config, block_height, *fill_amount_in_ask_currency);
 
@@ -2221,15 +2462,21 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     update_tokens_for_order(&order, &mut transaction_tokens);
                 }
                 OrderAccountCommand::ConcludeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must exist");
                     let order = order.conclude();
 
                     db_tx.set_order_at_height(*order_id, &order, block_height).await?;
                     update_tokens_for_order(&order, &mut transaction_tokens);
                 }
                 OrderAccountCommand::FreezeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
-                    let order = order.freeze();
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .expect("must exist");
+                    let order = order.freeze()?;
 
                     db_tx.set_order_at_height(*order_id, &order, block_height).await?;
                     update_tokens_for_order(&order, &mut transaction_tokens);
@@ -2380,6 +2627,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                 block_height,
                             )
                             .await;
+                            // The spent NFT leaves the spending transaction's
+                            // inputs; the outputs of the same transaction may
+                            // pay it forward below, restoring the owner.
+                            db_tx.set_nft_token_owner(token_id, block_height, None).await?;
                             transaction_tokens.insert(token_id);
                         }
                         TxOutput::Htlc(output_value, htlc) => {
@@ -2412,6 +2663,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                 OutputValue::TokenV0(_) => {}
                                 OutputValue::TokenV1(token_id, _) => {
                                     transaction_tokens.insert(token_id);
+                                    // See the spent-NFT comment above: the
+                                    // same transaction's outputs may restore
+                                    // the owner below.
+                                    db_tx.set_nft_token_owner(token_id, block_height, None).await?;
                                 }
                                 OutputValue::Coin(_) => {}
                             }
@@ -2438,6 +2693,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                     )
                                     .await;
                                     transaction_tokens.insert(token_id);
+                                    // See the spent-NFT comment above: the
+                                    // same transaction's outputs may restore
+                                    // the owner below.
+                                    db_tx.set_nft_token_owner(token_id, block_height, None).await?;
                                 }
                                 OutputValue::Coin(amount) => {
                                     decrease_address_amount(
@@ -2771,6 +3030,16 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                         )
                         .await;
                         transaction_tokens.insert(*token_id);
+                        // The recipient is the current owner of the NFT;
+                        // written directly in output order so a same-block
+                        // transfer always serves the final owner (the balance
+                        // flush is aggregated by address and must not derive
+                        // it).
+                        if amount > &Amount::ZERO {
+                            db_tx
+                                .set_nft_token_owner(*token_id, block_height, Some(destination))
+                                .await?;
+                        }
                         Some(token_decimals(*token_id, &BTreeMap::new(), db_tx).await?.1)
                     }
                     OutputValue::Coin(amount) => {
@@ -2844,6 +3113,14 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                     OutputValue::TokenV0(_) => None,
                     OutputValue::TokenV1(token_id, amount) => {
                         transaction_tokens.insert(*token_id);
+                        // The recipient owns the NFT regardless of the lock;
+                        // see the Transfer arm comment for why this is a
+                        // direct write instead of a balance flush side effect.
+                        if amount > &Amount::ZERO {
+                            db_tx
+                                .set_nft_token_owner(*token_id, block_height, Some(destination))
+                                .await?;
+                        }
                         if already_unlocked {
                             increase_address_amount(
                                 acc,
@@ -3228,7 +3505,7 @@ mod backfill_tests {
             .expect("encoding");
         {
             let tx = catching_up.storage().transaction_ro().await.unwrap();
-            let history = tx.get_address_transactions(anyone.as_str()).await.unwrap();
+            let history = tx.get_address_transactions(anyone.as_str(), u32::MAX).await.unwrap();
             assert!(
                 history.is_empty(),
                 "history rows must be deferred in catch-up mode"
@@ -3260,8 +3537,8 @@ mod backfill_tests {
             let full_tx = full.storage().transaction_ro().await.unwrap();
             let cu_tx = catching_up.storage().transaction_ro().await.unwrap();
             (
-                full_tx.get_address_transactions(anyone.as_str()).await.unwrap(),
-                cu_tx.get_address_transactions(anyone.as_str()).await.unwrap(),
+                full_tx.get_address_transactions(anyone.as_str(), u32::MAX).await.unwrap(),
+                cu_tx.get_address_transactions(anyone.as_str(), u32::MAX).await.unwrap(),
             )
         };
         assert_eq!(full_history, catchup_history);
@@ -3760,9 +4037,22 @@ mod median_window_tests {
 mod fee_alignment_tests {
     use super::*;
     use crate::sync::local_state::LocalBlockchainState;
-    use api_server_common::storage::impls::in_memory::transactional::TransactionalApiServerInMemoryStorage;
-    use common::chain::config::create_mainnet;
+    use api_server_common::storage::{
+        impls::in_memory::transactional::TransactionalApiServerInMemoryStorage,
+        storage_api::Transactional,
+    };
+    use chainstate_test_framework::{TestFramework, TransactionBuilder};
+    use common::chain::{
+        CoinUnit,
+        config::{
+            EmissionScheduleTabular, create_mainnet, create_testnet,
+            create_unit_test_config_builder,
+        },
+        output_value::OutputValue,
+        signature::inputsig::InputWitness,
+    };
     use common::primitives::BlockHeight;
+    use test_utils::random::{Seed, make_seedable_rng};
 
     type TestStorage = TransactionalApiServerInMemoryStorage;
 
@@ -3791,5 +4081,199 @@ mod fee_alignment_tests {
             ),
             "unexpected error: {err:?}"
         );
+    }
+
+    /// A scanner state over a one-transaction block built by the test
+    /// framework, ready for `scan_blocks_with_fees` calls.
+    async fn state_with_genesis_spend_block(seed: Seed) -> (BlockchainState<TestStorage>, Block) {
+        let mut rng = make_seedable_rng(seed);
+        let mut tf = TestFramework::builder(&mut rng).build();
+        let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+        let storage = TestStorage::new(&chain_config);
+        let mut state = BlockchainState::new(Arc::clone(&chain_config), storage);
+        state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+        let tx = TransactionBuilder::new()
+            .add_input(
+                TxInput::from_utxo(
+                    OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+                    0,
+                ),
+                InputWitness::NoSignature(None),
+            )
+            .add_output(TxOutput::Transfer(
+                OutputValue::Coin(Amount::from_atoms(100)),
+                Destination::AnyoneCanSpend,
+            ))
+            .build();
+        tf.progress_time_seconds_since_epoch(chain_config.target_block_spacing().as_secs());
+        let block = tf
+            .make_block_builder()
+            .with_parent(chain_config.genesis_block_id())
+            .with_transactions(vec![tx])
+            .build(&mut rng);
+
+        (state, block)
+    }
+
+    async fn best_block_height(state: &BlockchainState<TestStorage>) -> BlockHeight {
+        state
+            .storage()
+            .transaction_ro()
+            .await
+            .unwrap()
+            .get_best_block()
+            .await
+            .unwrap()
+            .block_height()
+    }
+
+    /// A trusted fee above the sanity cap must be rejected with a typed
+    /// error, leaving the batch rolled back (so `supervise_sync` re-fetches
+    /// it) instead of crediting it into the reward accounting and panicking
+    /// on the resulting overflow.
+    #[tokio::test]
+    async fn trusted_fee_above_cap_is_rejected() {
+        let (mut state, block) = state_with_genesis_spend_block(Seed::from_entropy()).await;
+        let fee_cap = trusted_fee_caps(state.chain_config.as_ref()).0;
+        let absurd_fee = Fee((fee_cap + Amount::from_atoms(1)).unwrap());
+
+        let err = state
+            .scan_blocks_with_fees(
+                BlockHeight::new(0),
+                vec![block.clone()],
+                vec![Some(vec![absurd_fee])],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                BlockchainStateError::TrustedFeeOutOfRange { fee, cap, .. }
+                    if *fee == absurd_fee && *cap == fee_cap
+            ),
+            "unexpected error: {err:?}"
+        );
+        // The batch was rolled back; the scan stays at the common ancestor.
+        assert_eq!(best_block_height(&state).await, BlockHeight::new(0));
+
+        // The re-fetch with locally recomputed fees succeeds.
+        state
+            .scan_blocks_with_fees(BlockHeight::new(0), vec![block], vec![None])
+            .await
+            .unwrap();
+        assert_eq!(best_block_height(&state).await, BlockHeight::new(1));
+    }
+
+    /// Per-transaction fees below the cap that sum above the per-block cap
+    /// are rejected before the reward distribution consumes the total.
+    #[tokio::test]
+    async fn block_fee_above_cap_is_rejected() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+        let mut tf = TestFramework::builder(&mut rng).build();
+        let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+        let storage = TestStorage::new(&chain_config);
+        let mut state = BlockchainState::new(Arc::clone(&chain_config), storage);
+        state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+        // Two transactions, each spending the same genesis output; the
+        // scanner trusts the supplied fees, so the sum is what matters.
+        let make_tx = || {
+            TransactionBuilder::new()
+                .add_input(
+                    TxInput::from_utxo(
+                        OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+                        0,
+                    ),
+                    InputWitness::NoSignature(None),
+                )
+                .add_output(TxOutput::Transfer(
+                    OutputValue::Coin(Amount::from_atoms(100)),
+                    Destination::AnyoneCanSpend,
+                ))
+                .build()
+        };
+        let txs = vec![make_tx(), make_tx()];
+        tf.progress_time_seconds_since_epoch(chain_config.target_block_spacing().as_secs());
+        let block = tf
+            .make_block_builder()
+            .with_parent(chain_config.genesis_block_id())
+            .with_transactions(txs)
+            .build(&mut rng);
+
+        let fee_cap = trusted_fee_caps(&chain_config).0;
+        let under_cap = Fee(Amount::from_atoms(fee_cap.into_atoms() / 2 + 1));
+        assert!(under_cap.0 <= fee_cap);
+        let err = state
+            .scan_blocks_with_fees(
+                BlockHeight::new(0),
+                vec![block],
+                vec![Some(vec![under_cap, under_cap])],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BlockchainStateError::TrustedBlockFeeOutOfRange { .. }),
+            "unexpected error: {err:?}"
+        );
+        // Note: the in-memory test backend persists the writes that happened
+        // before the rejection (its transactions have no drop-abort), unlike
+        // the postgres backend where dropping the transaction rolls the whole
+        // batch back; the rejection itself is what this test pins down.
+    }
+
+    /// A sane trusted fee is accepted and indexed exactly as supplied.
+    #[tokio::test]
+    async fn sane_trusted_fee_is_accepted() {
+        let (mut state, block) = state_with_genesis_spend_block(Seed::from_entropy()).await;
+        let tx_id = block.transactions()[0].transaction().get_id();
+
+        state
+            .scan_blocks_with_fees(
+                BlockHeight::new(0),
+                vec![block],
+                vec![Some(vec![Fee(Amount::from_atoms(1_000))])],
+            )
+            .await
+            .unwrap();
+
+        let db_tx = state.storage().transaction_ro().await.unwrap();
+        let (_, tx_info) = db_tx.get_transaction_with_block(tx_id).await.unwrap().unwrap();
+        assert_eq!(tx_info.additional_info.fee, Amount::from_atoms(1_000));
+    }
+
+    /// The fee caps are derived from the chain config (twice the total
+    /// supply: genesis mint plus emission schedule), not hardcoded, so every
+    /// consensus-valid fee on a built-in chain stays inside the cap: even
+    /// the Babbage testnet whose genesis mints 4e24 atoms (far above the
+    /// whole mainnet supply), while a chain with a nonzero tail subsidy has
+    /// no finite supply and must not reject anything by magnitude.
+    #[test]
+    fn trusted_fee_caps_cover_the_whole_chain_supply() {
+        // Mainnet: the entire ~6.0e19-atom supply is under the cap.
+        let mainnet = create_mainnet();
+        let mainnet_supply = mainnet.final_supply().unwrap().to_amount_atoms();
+        assert!(trusted_fee_caps(&mainnet).0 > mainnet_supply);
+
+        // Testnet: the genesis mints 40 trillion coins = 4e24 atoms; the
+        // config-derived cap must cover the whole minted supply.
+        let testnet = create_testnet();
+        let testnet_genesis_mint =
+            Amount::from_atoms(40_000_000_000_000 * CoinUnit::ATOMS_PER_COIN);
+        assert!(trusted_fee_caps(&testnet).0 > testnet_genesis_mint);
+
+        // A chain with a nonzero tail subsidy has no finite total supply;
+        // its caps fall back to `Amount::MAX`, leaving only the typed
+        // accumulation-overflow errors as the backstop.
+        let tail_config = create_unit_test_config_builder()
+            .emission_schedule_tabular(EmissionScheduleTabular::new(
+                CoinUnit::from_coins(100),
+                CoinUnit::from_coins(1),
+                BTreeMap::from([(BlockHeight::new(100), CoinUnit::from_coins(1))]),
+            ))
+            .build();
+        assert!(tail_config.final_supply().is_none());
+        assert_eq!(trusted_fee_caps(&tail_config).0, Amount::MAX);
+        assert_eq!(trusted_fee_caps(&tail_config).1, Amount::MAX);
     }
 }

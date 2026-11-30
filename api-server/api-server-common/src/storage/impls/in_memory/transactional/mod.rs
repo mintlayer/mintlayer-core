@@ -48,7 +48,12 @@ impl ApiServerTransactionRo for ApiServerInMemoryStorageTransactionalRo<'_> {
 
 pub struct ApiServerInMemoryStorageTransactionalRw<'t> {
     transaction: RwLockWriteGuard<'t, ApiServerInMemoryStorage>,
-    initial_data_before_tx: ApiServerInMemoryStorage,
+    // The state as it was when the transaction started. Kept so that a dropped
+    // transaction can be rolled back, matching the atomicity of the postgres
+    // backend, where a transaction that is neither committed nor rolled back
+    // leaves no writes behind. Taken out on commit (the writes are already in
+    // place) and after an explicit rollback, so that `Drop` does not undo them.
+    initial_data_before_tx: Option<ApiServerInMemoryStorage>,
 }
 
 impl<'t> ApiServerInMemoryStorageTransactionalRw<'t> {
@@ -57,20 +62,38 @@ impl<'t> ApiServerInMemoryStorageTransactionalRw<'t> {
         let initial_data_before_tx = transaction.clone();
         Self {
             transaction,
-            initial_data_before_tx,
+            initial_data_before_tx: Some(initial_data_before_tx),
         }
+    }
+
+    fn restore_initial_data(&mut self) {
+        if let Some(initial_data_before_tx) = self.initial_data_before_tx.as_mut() {
+            std::mem::swap(&mut *self.transaction, initial_data_before_tx);
+        }
+    }
+}
+
+impl Drop for ApiServerInMemoryStorageTransactionalRw<'_> {
+    fn drop(&mut self) {
+        // An uncommitted transaction is rolled back on drop, restoring the data
+        // that was there when the transaction started.
+        self.restore_initial_data();
     }
 }
 
 #[async_trait::async_trait]
 impl ApiServerTransactionRw for ApiServerInMemoryStorageTransactionalRw<'_> {
-    async fn commit(self) -> Result<(), crate::storage::storage_api::ApiServerStorageError> {
+    async fn commit(mut self) -> Result<(), crate::storage::storage_api::ApiServerStorageError> {
+        // The writes were applied directly through the write guard, so there is
+        // nothing to apply; taking out the snapshot keeps `Drop` from restoring it.
+        self.initial_data_before_tx = None;
         Ok(())
     }
 
     async fn rollback(mut self) -> Result<(), crate::storage::storage_api::ApiServerStorageError> {
         // We restore the original data that was there when the transaction started
-        std::mem::swap(&mut *self.transaction, &mut self.initial_data_before_tx);
+        self.restore_initial_data();
+        self.initial_data_before_tx = None;
         Ok(())
     }
 }

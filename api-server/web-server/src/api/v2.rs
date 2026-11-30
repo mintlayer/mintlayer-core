@@ -43,8 +43,8 @@ use common::{
     Uint256,
     address::Address,
     chain::{
-        Block, ChainConfig, Destination, OutPointSourceId, SignedTransaction, Transaction,
-        TxOutput, UtxoOutPoint,
+        AccountCommand, Block, ChainConfig, Destination, OutPointSourceId, SignedTransaction,
+        Transaction, TxInput, TxOutput, UtxoOutPoint,
         block::timestamp::BlockTimestamp,
         make_token_id,
         tokens::{IsTokenFreezable, IsTokenFrozen, IsTokenUnfreezable, TokenId},
@@ -72,6 +72,49 @@ use super::json_helpers::{nft_with_owner_to_json, to_json_string};
 pub const API_VERSION: &str = "2.0.0";
 
 const TX_BODY_LIMIT: usize = 10240;
+
+/// The hard row cap of the unpaginated listings (the address transaction history,
+/// the address UTXO listings and the delegations listings). The paginated listings
+/// are instead bounded by the shared page cap (see `get_offset_and_items`). Without
+/// a cap, such a request pays for materializing and rendering the complete history
+/// of the queried entity, which lets any unauthenticated client turn one request
+/// into an arbitrarily large response. The cap is enforced by the storage reads
+/// themselves (they stop at [`UNPAGINATED_LISTING_MAX_ROWS_READ`] rows) and the
+/// web layer truncates the result and reports the truncation.
+const UNPAGINATED_LISTING_MAX_ROWS: usize = 1_000;
+
+/// Caps the rows of an unpaginated listing at [`UNPAGINATED_LISTING_MAX_ROWS`];
+/// the returned flag reports whether the cap truncated the result, so the caller
+/// can surface it to the client (see `capped_listing_response`).
+fn cap_listing_rows<Row>(rows: &mut Vec<Row>) -> bool {
+    let truncated = rows.len() > UNPAGINATED_LISTING_MAX_ROWS;
+    rows.truncate(UNPAGINATED_LISTING_MAX_ROWS);
+    truncated
+}
+
+/// The row budget the capped listings read from the storage: one row more than
+/// [`UNPAGINATED_LISTING_MAX_ROWS`], so `cap_listing_rows` can tell a truncated
+/// listing from a complete one. The cap is enforced by the storage reads
+/// themselves (a `max_rows` parameter on the backing queries), so a request can
+/// no longer make the backend materialize and transfer the complete history.
+const UNPAGINATED_LISTING_MAX_ROWS_READ: u32 = UNPAGINATED_LISTING_MAX_ROWS as u32 + 1;
+
+/// Renders the response of an unpaginated listing: the plain row array, or, when
+/// the hard row cap truncated the result, an object that carries the capped rows
+/// plus a `truncated` flag, so a partial listing is never silently presented as
+/// complete. The flag follows the additive `truncated` field of the order book
+/// listing (which responds with an object anyway); the array shape is kept for the
+/// common non-truncated case for backward compatibility.
+fn capped_listing_response(items: Vec<serde_json::Value>, truncated: bool) -> serde_json::Value {
+    if truncated {
+        json!({
+            "items": items,
+            "truncated": true,
+        })
+    } else {
+        serde_json::Value::Array(items)
+    }
+}
 
 /// The maximum number of the concurrently served requests to the mempool-proxying
 /// endpoints, whose cost is proportional to the size of the mempool of the node
@@ -304,6 +347,14 @@ pub async fn chain_at_height<T: ApiServerStorage>(
         ApiServerWebServerError::ClientError(ApiServerWebServerClientError::InvalidBlockHeight)
     })?;
 
+    // Heights beyond the storage layer's bigint range are a bad request, not an
+    // internal storage error.
+    if i64::try_from(block_height.into_int()).is_err() {
+        return Err(ApiServerWebServerError::ClientError(
+            ApiServerWebServerClientError::InvalidBlockHeight,
+        ));
+    }
+
     let block_id = state
         .db
         .transaction_ro()
@@ -467,7 +518,11 @@ pub async fn submit_transaction<T: ApiServerStorage>(
     let tx_id = tx.transaction().get_id();
 
     state.rpc.submit_tx(tx).await.map_err(|e| {
-        ApiServerWebServerError::ServerError(ApiServerWebServerServerError::RpcError(e.to_string()))
+        // Note: the node's error text can disclose internal details (its state, its
+        // configuration, the exact mempool rejection reasons), so it is kept in the
+        // server log and the client gets a generic error instead.
+        logging::log::error!("transaction submission failed: {e}");
+        ApiServerWebServerError::ClientError(ApiServerWebServerClientError::TransactionSubmitFailed)
     })?;
 
     Ok(Json(
@@ -519,10 +574,11 @@ impl FromStr for TxOrdering {
 /// entries carry no utxo details; the number of the input entries still matches the
 /// number of the transaction inputs.
 ///
-/// The decimals of the tokens transferred by the outputs are resolved from the
-/// api-server storage or, if the issuance of the token is part of the pending listing
-/// itself, from the issuing transaction; tokens whose decimals cannot be known are
-/// rendered with zero decimals.
+/// The decimals of the tokens transferred by the outputs or referenced by the
+/// inputs (like a token minted by the transaction without being transferred by
+/// any output) are resolved from the api-server storage or, if the issuance of
+/// the token is part of the pending listing itself, from the issuing transaction;
+/// tokens whose decimals cannot be known are rendered with zero decimals.
 async fn pending_tx_additional_info<S: ApiServerStorageRead>(
     db_tx: &S,
     tx: &SignedTransaction,
@@ -603,9 +659,36 @@ fn pending_issuance_decimals(
     decimals
 }
 
-/// The ids of the version 1 tokens transferred by the outputs of the transaction.
+/// The ids of the version 1 tokens referenced by the transaction: the ones
+/// transferred by the outputs and the ones referenced by the account command
+/// inputs, like a token minted by the transaction without being transferred
+/// by any of its outputs.
 fn tx_token_ids(tx: &SignedTransaction) -> BTreeSet<TokenId> {
-    common::chain::output_values_holder::collect_token_v1_ids_from_output_values_holder(tx)
+    let mut token_ids =
+        common::chain::output_values_holder::collect_token_v1_ids_from_output_values_holder(tx);
+    for input in tx.transaction().inputs() {
+        if let TxInput::AccountCommand(_, cmd) = input {
+            match cmd {
+                AccountCommand::MintTokens(token_id, _)
+                | AccountCommand::UnmintTokens(token_id)
+                | AccountCommand::FreezeToken(token_id, _)
+                | AccountCommand::UnfreezeToken(token_id)
+                | AccountCommand::LockTokenSupply(token_id)
+                | AccountCommand::ChangeTokenAuthority(token_id, _)
+                | AccountCommand::ChangeTokenMetadataUri(token_id, _) => {
+                    token_ids.insert(*token_id);
+                }
+                // The tokens of an order-referencing command are those of the
+                // referenced order, which may not be indexed yet (it can be
+                // created by a transaction still pending in the same mempool),
+                // and the rendered responses of these commands carry no decimal
+                // amounts, so unlike the confirmed-path collection in the
+                // scanner, the orders are not looked up here.
+                AccountCommand::ConcludeOrder(_) | AccountCommand::FillOrder(..) => {}
+            }
+        }
+    }
+    token_ids
 }
 
 pub async fn mempool_transactions<
@@ -933,12 +1016,13 @@ pub async fn transaction<
                 .ok_or(ApiServerWebServerError::NotFound(
                     ApiServerWebServerNotFoundError::TransactionNotFound,
                 ))?;
-            // If the transaction transfers tokens whose issuance is pending as
-            // well, the decimals are taken from the mempool listing, like in
-            // the listing endpoint; otherwise the storage is the only source.
-            // The listing (bounded by the query permits) is only fetched if
-            // some of the transferred tokens is not indexed yet, i.e. it may
-            // be an issuance pending in the mempool itself, so that the cost
+            // If the transaction transfers or references (e.g. mints) tokens
+            // whose issuance is pending as well, the decimals are taken from
+            // the mempool listing, like in the listing endpoint; otherwise the
+            // storage is the only source. The listing (bounded by the query
+            // permits) is only fetched if some of the referenced tokens is not
+            // indexed yet, i.e. it may be an issuance pending in the mempool
+            // itself, so that the cost
             // of the request does not scale with the size of the mempool for
             // the transactions transferring the already known tokens.
             //
@@ -1194,8 +1278,10 @@ pub async fn address<T: ApiServerStorage>(
         ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
     })?;
 
-    let transaction_history =
-        tx.get_address_transactions(&address.to_string()).await.map_err(|e| {
+    let mut transaction_history = tx
+        .get_address_transactions(&address.to_string(), UNPAGINATED_LISTING_MAX_ROWS_READ)
+        .await
+        .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
@@ -1205,6 +1291,11 @@ pub async fn address<T: ApiServerStorage>(
         !transaction_history.is_empty(),
         ApiServerWebServerError::NotFound(ApiServerWebServerNotFoundError::AddressNotFound,)
     );
+
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // additive `truncated` flag tells the client that the history is partial.
+    let history_truncated = cap_listing_rows(&mut transaction_history);
 
     let address_balances = tx.get_address_balances(&address.to_string()).await.map_err(|e| {
         logging::log::error!("internal error: {e}");
@@ -1240,12 +1331,17 @@ pub async fn address<T: ApiServerStorage>(
         }
     }
 
-    Ok(Json(json!({
+    let mut response = json!({
         "coin_balance": amount_to_json(coin_balance.amount, coin_balance.decimals),
         "locked_coin_balance": amount_to_json(locked_coin_balance, state.chain_config.coin_decimals()),
         "transaction_history": transaction_history,
         "tokens": tokens
-    })))
+    });
+    if history_truncated {
+        response["truncated"] = json!(true);
+    }
+
+    Ok(Json(response))
 }
 
 pub async fn address_utxos<T: ApiServerStorage>(
@@ -1265,28 +1361,32 @@ pub async fn address_utxos<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?
-        .get_address_available_utxos(&address.to_string())
+        .get_address_available_utxos(&address.to_string(), UNPAGINATED_LISTING_MAX_ROWS_READ)
         .await
         .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    Ok(Json(
-        utxos
-            .into_iter()
-            .map(|utxo| {
-                json!({
-                    "outpoint": utxo_outpoint_to_json(&utxo.0),
-                    "utxo": txoutput_to_json(
-                        &utxo.1.output,
-                        &state.chain_config,
-                        &TokenDecimals::Single(utxo.1.token_decimals),
-                    ),
-                })
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // response is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let mut utxos: Vec<_> = utxos
+        .into_iter()
+        .map(|utxo| {
+            json!({
+                "outpoint": utxo_outpoint_to_json(&utxo.0),
+                "utxo": txoutput_to_json(
+                    &utxo.1.output,
+                    &state.chain_config,
+                    &TokenDecimals::Single(utxo.1.token_decimals),
+                ),
             })
-            .collect::<Vec<_>>(),
-    ))
+        })
+        .collect();
+    let truncated = cap_listing_rows(&mut utxos);
+
+    Ok(Json(capped_listing_response(utxos, truncated)))
 }
 
 pub async fn all_address_utxos<T: ApiServerStorage>(
@@ -1306,28 +1406,32 @@ pub async fn all_address_utxos<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?
-        .get_address_all_utxos(&address.to_string())
+        .get_address_all_utxos(&address.to_string(), UNPAGINATED_LISTING_MAX_ROWS_READ)
         .await
         .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    Ok(Json(
-        utxos
-            .into_iter()
-            .map(|utxo| {
-                json!({
-                    "outpoint": utxo_outpoint_to_json(&utxo.0),
-                    "utxo": txoutput_to_json(
-                        &utxo.1.output,
-                        &state.chain_config,
-                        &TokenDecimals::Single(utxo.1.token_decimals),
-                    ),
-                })
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // response is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let mut utxos: Vec<_> = utxos
+        .into_iter()
+        .map(|utxo| {
+            json!({
+                "outpoint": utxo_outpoint_to_json(&utxo.0),
+                "utxo": txoutput_to_json(
+                    &utxo.1.output,
+                    &state.chain_config,
+                    &TokenDecimals::Single(utxo.1.token_decimals),
+                ),
             })
-            .collect::<Vec<_>>(),
-    ))
+        })
+        .collect();
+    let truncated = cap_listing_rows(&mut utxos);
+
+    Ok(Json(capped_listing_response(utxos, truncated)))
 }
 
 pub async fn address_delegations<T: ApiServerStorage>(
@@ -1347,15 +1451,21 @@ pub async fn address_delegations<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?
-        .get_delegations_from_address(&address.into_object())
+        .get_delegations_from_address(&address.into_object(), UNPAGINATED_LISTING_MAX_ROWS_READ)
         .await
         .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    Ok(Json(
-        delegations.into_iter().map(|(delegation_id, delegation)|
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // response is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let mut delegations: Vec<_> = delegations.into_iter().collect();
+    let truncated = cap_listing_rows(&mut delegations);
+    let delegations = delegations
+        .into_iter()
+        .map(|(delegation_id, delegation)|
             json!({
                 "delegation_id": Address::new(&state.chain_config, delegation_id)
                     .expect("no error in encoding")
@@ -1372,8 +1482,9 @@ pub async fn address_delegations<T: ApiServerStorage>(
                 .as_str(),
                 "balance": amount_to_json(*delegation.balance(), state.chain_config.coin_decimals()),
             })
-        ).collect::<Vec<_>>(),
-    ))
+        ).collect::<Vec<_>>();
+
+    Ok(Json(capped_listing_response(delegations, truncated)))
 }
 
 pub async fn address_token_authority<T: ApiServerStorage>(
@@ -1713,15 +1824,21 @@ pub async fn pool_delegations<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?
-        .get_pool_delegations(pool_id)
+        .get_pool_delegations(pool_id, UNPAGINATED_LISTING_MAX_ROWS_READ)
         .await
         .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    Ok(Json(
-        delegations.into_iter().map(|(delegation_id, delegation)|
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // response is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let mut delegations: Vec<_> = delegations.into_iter().collect();
+    let truncated = cap_listing_rows(&mut delegations);
+    let delegations = delegations
+        .into_iter()
+        .map(|(delegation_id, delegation)|
             json!({
                 "delegation_id": Address::new(&state.chain_config, delegation_id)
                     .expect("no error in encoding")
@@ -1736,8 +1853,9 @@ pub async fn pool_delegations<T: ApiServerStorage>(
                 "balance": amount_to_json(*delegation.balance(), state.chain_config.coin_decimals()),
                 "creation_block_height": delegation.creation_block_height(),
             })
-        ).collect::<Vec<_>>(),
-    ))
+        ).collect::<Vec<_>>();
+
+    Ok(Json(capped_listing_response(delegations, truncated)))
 }
 
 pub async fn delegation<T: ApiServerStorage>(
@@ -2875,6 +2993,66 @@ mod tests {
         assert!(
             obj.contains_key("fee"),
             "tx_to_json must emit the `fee` key: {obj:?}"
+        );
+    }
+
+    /// A transaction that mints a token without transferring it by any output
+    /// references the token from the account command input alone: the pending
+    /// rendering must resolve the decimals of such a token too, like it does
+    /// for the tokens transferred by the outputs.
+    #[test]
+    fn tx_token_ids_include_the_tokens_of_the_account_command_inputs() {
+        use common::chain::{AccountCommand, AccountNonce, tokens::TokenId};
+
+        let minted_token_id = TokenId::new(H256::zero());
+        let tx = TransactionBuilder::new()
+            .add_input(
+                TxInput::from_command(
+                    AccountNonce::new(0),
+                    AccountCommand::MintTokens(minted_token_id, Amount::from_atoms(1000)),
+                ),
+                InputWitness::NoSignature(None),
+            )
+            .build();
+
+        let token_ids = tx_token_ids(&tx);
+
+        assert_eq!(token_ids.iter().collect::<Vec<_>>(), vec![&minted_token_id]);
+    }
+
+    /// The hard row cap of the unpaginated listings truncates the result and reports
+    /// it, while a result that fits is passed through unchanged.
+    #[test]
+    fn unpaginated_listing_rows_are_capped_and_the_truncation_is_reported() {
+        let mut rows: Vec<usize> = (0..UNPAGINATED_LISTING_MAX_ROWS + 1).collect();
+        assert!(cap_listing_rows(&mut rows));
+        assert_eq!(rows.len(), UNPAGINATED_LISTING_MAX_ROWS);
+        assert_eq!(rows[0], 0);
+        assert_eq!(
+            rows[UNPAGINATED_LISTING_MAX_ROWS - 1],
+            UNPAGINATED_LISTING_MAX_ROWS - 1
+        );
+
+        let mut rows: Vec<usize> = (0..UNPAGINATED_LISTING_MAX_ROWS).collect();
+        assert!(!cap_listing_rows(&mut rows));
+        assert_eq!(rows.len(), UNPAGINATED_LISTING_MAX_ROWS);
+    }
+
+    /// The capped array-shaped listings keep the plain array response in the common
+    /// (non-truncated) case, and wrap the rows with the `truncated` flag only when
+    /// the cap was hit.
+    #[test]
+    fn capped_listing_response_carries_the_truncated_flag_only_when_truncated() {
+        let response = capped_listing_response(vec![json!(1), json!(2)], false);
+        assert_eq!(response, serde_json::Value::Array(vec![json!(1), json!(2)]));
+
+        let response = capped_listing_response(vec![json!(1), json!(2)], true);
+        assert_eq!(
+            response,
+            json!({
+                "items": [1, 2],
+                "truncated": true,
+            })
         );
     }
 }
