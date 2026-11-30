@@ -752,7 +752,18 @@ async fn capture_main_chain_block_ids<T: ApiServerStorageRead>(
     Ok(block_ids)
 }
 
-// Find locked UTXOs that are unlocked at this height or time and update address balances
+// Find the locked UTXOs whose lock expires at this height or whose time lock
+// has just crossed, move their balances to the available ones and re-index
+// them as spendable UTXOs.
+//
+// Note: the locked UTXO rows are intentionally retained after expiry (not
+// purged during the flush): the row is the replay source for this transition.
+// A reorg that disconnects blocks above the expiry height rolls the balance
+// moves and the unlocked UTXO rows back, and reconnecting the expiry block
+// re-drives them from `get_locked_utxos_until_now`; deleting the row would
+// permanently lose the unlock (the balance would stay locked and the UTXO
+// unservable). Expired rows are only removed by the reorg cleanup above the
+// lock's creation height.
 mod perf_timing;
 
 use perf_timing::{

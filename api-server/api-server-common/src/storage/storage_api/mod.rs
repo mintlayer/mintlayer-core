@@ -847,6 +847,17 @@ pub trait ApiServerStorageRead: Sync {
         address: &str,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError>;
 
+    /// Returns the locked UTXOs whose lock expires at `block_height` or whose
+    /// time lock crossed between the two median times.
+    ///
+    /// Retention note: expired rows are kept (never purged at expiry) by
+    /// design. The row is the replay source for the unlock transition: a
+    /// reorg that disconnects blocks above the expiry height rolls the
+    /// balance moves and the unlocked UTXO rows back, and reconnecting the
+    /// expiry block re-drives them from this query. Deleting expired rows
+    /// would permanently lose the unlock (the balance would stay locked and
+    /// the UTXO unservable), so rows are only removed by the reorg cleanup
+    /// above the lock's creation height.
     async fn get_locked_utxos_until_now(
         &self,
         block_height: BlockHeight,
@@ -1130,6 +1141,10 @@ pub trait ApiServerStorageWrite: ApiServerStorageRead {
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError>;
 
+    /// Deletes the locked UTXOs created above `block_height` (the reorg
+    /// cleanup). Rows at or below `block_height` are retained even when their
+    /// lock has already expired: see `get_locked_utxos_until_now` for the
+    /// retention semantics.
     async fn del_locked_utxo_above_height(
         &mut self,
         block_height: BlockHeight,

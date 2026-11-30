@@ -3234,3 +3234,119 @@ async fn nft_owner_survives_timelock_expiry(#[case] seed: Seed) {
     let utxos = db_tx.get_address_available_utxos(recipient_address.as_str()).await.unwrap();
     assert_eq!(utxos.len(), 1);
 }
+
+/// Expired locked UTXO rows are retained (never purged at expiry) because
+/// they are the replay source for the unlock transition: this test reorgs
+/// across the expiry height and proves the retained row re-drives the
+/// unlock on reconnect. Purging the row at expiry would permanently lose the
+/// unlock here (the balance would stay locked and the UTXO unservable).
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn reorg_across_lock_expiry_replays_from_retained_locked_row(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let mut tf = TestFramework::builder(&mut rng).build();
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+    let mut local_state = scanner_state(&tf).await;
+
+    let target_block_time = chain_config.target_block_spacing();
+
+    let (_sk, pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let destination = Destination::PublicKeyHash(PublicKeyHash::from(&pk));
+    let address = Address::new(&chain_config, destination.clone()).unwrap();
+
+    // Block 1 (height 1): a coin locked for one block, so it expires when
+    // height 2 connects.
+    let tx = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(
+                OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+                0,
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::LockThenTransfer(
+            OutputValue::Coin(Amount::from_atoms(1_000)),
+            destination,
+            OutputTimeLock::ForBlockCount(1),
+        ))
+        .build();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block1 = tf
+        .make_block_builder()
+        .with_parent(chain_config.genesis_block_id())
+        .with_transactions(vec![tx])
+        .build(&mut rng);
+    let block1_id = block1.get_id();
+    tf.process_block(block1.clone(), BlockSource::Local).unwrap();
+    local_state.scan_blocks(BlockHeight::new(0), vec![block1]).await.unwrap();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block2 = tf.make_block_builder().with_parent(block1_id.into()).build(&mut rng);
+    tf.process_block(block2.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(1), vec![block2.clone()])
+        .await
+        .unwrap();
+
+    // The expiry applied: the balance is available and the expired row is
+    // retained in the locked-utxo table.
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let balance =
+            db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
+        assert_eq!(balance, Some(Amount::from_atoms(1_000)));
+        let locked = db_tx
+            .get_address_locked_balance(address.as_str(), CoinOrTokenId::Coin)
+            .await
+            .unwrap();
+        assert_eq!(locked, Some(Amount::ZERO));
+        let genesis_timestamp = chain_config.genesis_block().timestamp();
+        let expired_rows = db_tx
+            .get_locked_utxos_until_now(BlockHeight::new(2), (genesis_timestamp, genesis_timestamp))
+            .await
+            .unwrap();
+        assert_eq!(
+            expired_rows.len(),
+            1,
+            "the expired locked row must be retained as the replay source"
+        );
+    }
+
+    // Reorg the expiry block away: the lock is in force again.
+    local_state.scan_blocks(BlockHeight::new(1), vec![]).await.unwrap();
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let balance =
+            db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
+        assert_eq!(balance, None, "the unlocked balance is rolled back");
+        let locked = db_tx
+            .get_address_locked_balance(address.as_str(), CoinOrTokenId::Coin)
+            .await
+            .unwrap();
+        assert_eq!(locked, Some(Amount::from_atoms(1_000)));
+        assert!(
+            db_tx.get_address_available_utxos(address.as_str()).await.unwrap().is_empty(),
+            "the UTXO is locked again"
+        );
+    }
+
+    // Reconnect the expiry block: the retained locked row re-drives the
+    // unlock, restoring the balance and the spendable UTXO.
+    local_state.scan_blocks(BlockHeight::new(1), vec![block2]).await.unwrap();
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let balance =
+            db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
+        assert_eq!(balance, Some(Amount::from_atoms(1_000)));
+        let locked = db_tx
+            .get_address_locked_balance(address.as_str(), CoinOrTokenId::Coin)
+            .await
+            .unwrap();
+        assert_eq!(locked, Some(Amount::ZERO));
+        let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+        assert_eq!(utxos.len(), 1);
+    }
+}
