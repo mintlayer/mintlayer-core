@@ -148,6 +148,9 @@ impl NodeInterfaceError for WalletHandlesClientError {
                 | BlockProductionError::TimestampOverflow(_, _)
                 | BlockProductionError::ChainstateError(_)
                 | BlockProductionError::WrongHeightRange(_, _)
+                | BlockProductionError::HeightRangeTooLarge(_, _)
+                | BlockProductionError::SecondsToCheckTooLarge(_)
+                | BlockProductionError::UnexpectedHeight(_)
                 | BlockProductionError::NoBlockForHeight(_)
                 | BlockProductionError::InconsistentDbMissingBlockIndex(_)
                 | BlockProductionError::UnexpectedConsensusTypeNone

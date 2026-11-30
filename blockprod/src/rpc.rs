@@ -82,7 +82,8 @@ trait BlockProductionRpc {
     /// Collect the search data needed by the `timestamp_searcher` module.
     ///
     /// See `timestamp_searcher::collect_timestamp_search_data` for the details about
-    /// the parameters.
+    /// the parameters. The height range length and `seconds_to_check_for_height` are
+    /// capped; the call fails with an error if the caps are exceeded.
     #[method(name = "collect_timestamp_search_data_e2e")]
     async fn collect_timestamp_search_data(
         &self,

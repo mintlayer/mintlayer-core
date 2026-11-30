@@ -20,7 +20,12 @@ use test_utils::random::{Seed, make_seedable_rng};
 use logging::log;
 use randomness::{CryptoRng, RngExt as _};
 
-use crate::{TimestampSearchData, detail::timestamp_searcher::SearchDataForHeight};
+use crate::{
+    BlockProductionError, TimestampSearchData,
+    detail::timestamp_searcher::{
+        MAX_SECONDS_TO_CHECK_FOR_HEIGHT, MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE, SearchDataForHeight,
+    },
+};
 
 mod collect_search_data {
     use std::num::NonZeroU64;
@@ -37,6 +42,7 @@ mod collect_search_data {
             self, CoinUnit, ConsensusUpgrade, Destination, NetUpgrades, OutPointSourceId,
             PoSChainConfigBuilder, PoSConsensusVersion, PoolId, TxOutput, UtxoOutPoint,
             config::ChainType, make_delegation_id, output_value::OutputValue,
+            timelock::OutputTimeLock,
         },
         primitives::{Amount, BlockCount, BlockHeight, H256, Idable},
     };
@@ -76,7 +82,8 @@ mod collect_search_data {
             make_block_builder(&mut tf).build_and_process(&mut rng).unwrap();
         }
 
-        let (pool_id, pool_pledge) = create_pool(&mut tf, &mut rng, &mut utxo_for_spending);
+        let (pool_id, pool_pledge, _pool_stake_outpoint) =
+            create_pool(&mut tf, &mut rng, &mut utxo_for_spending);
         let pool_creation_height = tf.best_block_index().block_height();
 
         for _ in 0..3 {
@@ -109,7 +116,6 @@ mod collect_search_data {
             )
             .unwrap();
             let expected_data = TimestampSearchData::new(
-                BlockHeight::one(),
                 vec![],
                 tf.chain_config().final_supply().unwrap().to_amount_atoms(),
                 true,
@@ -127,7 +133,6 @@ mod collect_search_data {
             )
             .unwrap();
             let expected_data = TimestampSearchData::new(
-                BlockHeight::one(),
                 vec![],
                 tf.chain_config().final_supply().unwrap().to_amount_atoms(),
                 false,
@@ -158,7 +163,6 @@ mod collect_search_data {
                         ));
                     }
                     TimestampSearchData::new(
-                        min_height,
                         data,
                         tf.chain_config().final_supply().unwrap().to_amount_atoms(),
                         check_all_timestamps,
@@ -237,7 +241,6 @@ mod collect_search_data {
                         ));
                     }
                     TimestampSearchData::new(
-                        min_height,
                         data,
                         tf.chain_config().final_supply().unwrap().to_amount_atoms(),
                         check_all_timestamps,
@@ -310,6 +313,189 @@ mod collect_search_data {
         }
     }
 
+    // Ensure that the search over a pool that was decommissioned in the middle of the requested
+    // range succeeds, skipping the heights where the pool has no balance.
+    #[rstest]
+    #[trace]
+    #[case(Seed::from_entropy())]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_decommissioned_pool(#[case] seed: Seed) {
+        let mut rng = make_seedable_rng(seed);
+
+        let consensus_version = if rng.random_bool(0.5) {
+            PoSConsensusVersion::V0
+        } else {
+            PoSConsensusVersion::V1
+        };
+        let mut tf = make_test_framework(consensus_version, &mut rng);
+
+        let mut utxo_for_spending = UtxoForSpending::new(
+            UtxoOutPoint::new(
+                OutPointSourceId::BlockReward(tf.genesis().get_id().into()),
+                0,
+            ),
+            INITIAL_MINT_AMOUNT,
+        );
+
+        for _ in 0..3 {
+            make_block_builder(&mut tf).build_and_process(&mut rng).unwrap();
+        }
+
+        let (pool_id, pool_pledge, stake_outpoint) =
+            create_pool(&mut tf, &mut rng, &mut utxo_for_spending);
+        let pool_creation_height = tf.best_block_index().block_height();
+
+        for _ in 0..2 {
+            make_block_builder(&mut tf).build_and_process(&mut rng).unwrap();
+        }
+
+        // The pool had no delegations nor rewards, so its staker balance is the pledge.
+        decommission_pool(&mut tf, &mut rng, &stake_outpoint, pool_pledge);
+        let decommission_height = tf.best_block_index().block_height();
+
+        for _ in 0..2 {
+            make_block_builder(&mut tf).build_and_process(&mut rng).unwrap();
+        }
+
+        let seconds_to_check = 1000;
+        let max_height = tf.best_block_index().block_height().next_height();
+
+        let make_expected_data =
+            |tf: &TestFramework,
+             min_height: BlockHeight,
+             max_height: BlockHeight,
+             check_all_timestamps: bool,
+             // The height that must use seconds_to_check_for_height as the timestamp window;
+             // with check_all_timestamps it's only the last requested height.
+             seconds_to_check_height: Option<BlockHeight>| {
+                let mut data = Vec::new();
+                for height in min_height.iter_up_to_including(max_height) {
+                    let timestamp_diff = if check_all_timestamps {
+                        if Some(height) == seconds_to_check_height {
+                            Some(seconds_to_check)
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(seconds_to_check)
+                    };
+                    data.push(make_expected_data_for_height(
+                        tf,
+                        height,
+                        NonZeroPoolBalances::new(pool_pledge, pool_pledge).unwrap(),
+                        timestamp_diff,
+                        consensus_version,
+                    ));
+                }
+                TimestampSearchData::new(
+                    data,
+                    tf.chain_config().final_supply().unwrap().to_amount_atoms(),
+                    check_all_timestamps,
+                )
+            };
+
+        // The search data must cover exactly the heights from the one after the pool creation
+        // up to and including the decommission height; the heights above the decommission
+        // height must be skipped.
+        // check_all_timestamps_between_blocks = true
+        let search_data = TimestampSearchData::obtain(
+            &tf.chainstate,
+            &pool_id,
+            BlockHeight::one(),
+            Some(max_height),
+            seconds_to_check,
+            true,
+        )
+        .unwrap();
+        let expected_data = make_expected_data(
+            &tf,
+            pool_creation_height.next_height(),
+            decommission_height,
+            true,
+            Some(max_height),
+        );
+        assert_eq!(search_data, expected_data);
+
+        // Do the same with None as max_height.
+        let search_data = TimestampSearchData::obtain(
+            &tf.chainstate,
+            &pool_id,
+            BlockHeight::one(),
+            None,
+            seconds_to_check,
+            true,
+        )
+        .unwrap();
+        assert_eq!(search_data, expected_data);
+
+        // check_all_timestamps_between_blocks = false
+        let search_data = TimestampSearchData::obtain(
+            &tf.chainstate,
+            &pool_id,
+            BlockHeight::one(),
+            Some(max_height),
+            seconds_to_check,
+            false,
+        )
+        .unwrap();
+        let expected_data = make_expected_data(
+            &tf,
+            pool_creation_height.next_height(),
+            decommission_height,
+            false,
+            None,
+        );
+        assert_eq!(search_data, expected_data);
+    }
+
+    #[rstest]
+    #[trace]
+    #[case(Seed::from_entropy())]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_oversized_requests_rejected(#[case] seed: Seed) {
+        let mut rng = make_seedable_rng(seed);
+
+        let tf = make_test_framework(PoSConsensusVersion::V1, &mut rng);
+
+        // An arbitrary pool id; the validation must happen before any pool data is read.
+        let pool_id = PoolId::from_utxo(&UtxoOutPoint::new(
+            OutPointSourceId::BlockReward(tf.genesis().get_id().into()),
+            0,
+        ));
+
+        // The length of the height range is capped.
+        let max_height = BlockHeight::new(MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE + 1);
+        let err = TimestampSearchData::obtain(
+            &tf.chainstate,
+            &pool_id,
+            BlockHeight::one(),
+            Some(max_height),
+            1000,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BlockProductionError::HeightRangeTooLarge(BlockHeight::one(), max_height)
+        );
+
+        // seconds_to_check_for_height is capped.
+        let seconds_to_check = MAX_SECONDS_TO_CHECK_FOR_HEIGHT + 1;
+        let err = TimestampSearchData::obtain(
+            &tf.chainstate,
+            &pool_id,
+            BlockHeight::one(),
+            Some(BlockHeight::new(10)),
+            seconds_to_check,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BlockProductionError::SecondsToCheckTooLarge(seconds_to_check)
+        );
+    }
+
     const INITIAL_MINT_AMOUNT: Amount = Amount::from_atoms(100_000_000 * CoinUnit::ATOMS_PER_COIN);
     const MATURITY_BLOCK_COUNT: BlockCount = BlockCount::new(100);
 
@@ -359,6 +545,7 @@ mod collect_search_data {
         .unwrap();
 
         SearchDataForHeight {
+            block_height,
             sealed_epoch_randomness,
             epoch_index,
             target_required,
@@ -421,7 +608,7 @@ mod collect_search_data {
         tf: &mut TestFramework,
         rng: &mut impl CryptoRng,
         utxo_for_spending: &mut UtxoForSpending,
-    ) -> (PoolId, Amount) {
+    ) -> (PoolId, Amount, UtxoOutPoint) {
         let (_, vrf_pk) = VRFPrivateKey::new_from_rng(rng, VRFKeyKind::Schnorrkel);
         let min_stake_pool_pledge =
             tf.chainstate.get_chain_config().min_stake_pool_pledge().into_atoms();
@@ -436,9 +623,29 @@ mod collect_search_data {
             .add_output(TxOutput::CreateStakePool(pool_id, Box::new(pool_data)));
 
         let tx = utxo_for_spending.add_input_and_build_tx(tx_builder, pledge, Amount::ZERO, rng);
+        let stake_outpoint =
+            UtxoOutPoint::new(OutPointSourceId::Transaction(tx.transaction().get_id()), 0);
         make_block_builder(tf).add_transaction(tx).build_and_process(rng).unwrap();
 
-        (pool_id, pledge)
+        (pool_id, pledge, stake_outpoint)
+    }
+
+    fn decommission_pool(
+        tf: &mut TestFramework,
+        rng: &mut impl CryptoRng,
+        stake_outpoint: &UtxoOutPoint,
+        staker_balance: Amount,
+    ) {
+        let tx = TransactionBuilder::new()
+            .add_input(stake_outpoint.clone().into(), empty_witness(rng))
+            .add_output(TxOutput::LockThenTransfer(
+                OutputValue::Coin(staker_balance),
+                Destination::AnyoneCanSpend,
+                OutputTimeLock::ForBlockCount(MATURITY_BLOCK_COUNT.to_int()),
+            ))
+            .build();
+
+        make_block_builder(tf).add_transaction(tx).build_and_process(rng).unwrap();
     }
 
     fn delegate(
@@ -528,6 +735,9 @@ mod search {
             let total_balance = staker_balance + rng.random::<u32>() as u128;
 
             data.push(SearchDataForHeight {
+                block_height: start_height
+                    .checked_add(i as u64)
+                    .expect("No overflow is possible with such small values"),
                 sealed_epoch_randomness: PoSRandomness::new(H256::random_using(&mut rng)),
                 epoch_index: i as u64,
                 target_required: Uint256::from_u64(rng.random()).into(),
@@ -549,14 +759,12 @@ mod search {
         let final_supply = Amount::from_atoms(rng.random_range(u32::MAX as u64..u64::MAX) as u128);
 
         let search_data1 = TimestampSearchData {
-            start_height,
             data: data.clone(),
             final_supply,
             assume_distinct_timestamps: true,
         };
 
         let search_data2 = TimestampSearchData {
-            start_height,
             data,
             final_supply,
             assume_distinct_timestamps: false,

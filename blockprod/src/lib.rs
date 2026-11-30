@@ -96,6 +96,15 @@ pub enum BlockProductionError {
     #[error("Wrong height range: {0}, {1}")]
     WrongHeightRange(BlockHeight, BlockHeight),
 
+    #[error("Timestamp search height range is too large: {0}..={1}")]
+    HeightRangeTooLarge(BlockHeight, BlockHeight),
+
+    #[error("Too many seconds to check for height: {0}")]
+    SecondsToCheckTooLarge(u64),
+
+    #[error("Unexpected height: {0}")]
+    UnexpectedHeight(BlockHeight),
+
     #[error("Block at height {0} doesn't exist")]
     NoBlockForHeight(BlockHeight),
 
