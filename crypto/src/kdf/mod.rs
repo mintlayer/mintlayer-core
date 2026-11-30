@@ -29,6 +29,12 @@ pub enum KdfError {
     Argon2HashingFailed(#[from] ::argon2::Error),
     #[error("Invalid hash size")]
     InvalidHashSize,
+    #[error("KDF {parameter} value {value} exceeds the maximum allowed value of {max_value}")]
+    KdfParamAboveMaximum {
+        parameter: &'static str,
+        value: u64,
+        max_value: u64,
+    },
 }
 
 /// The object that contains the hashing configuration of every
@@ -178,6 +184,7 @@ pub fn verify_password(
 #[cfg(test)]
 pub mod test {
     use rstest::rstest;
+    use serialization::DecodeAll;
     use test_utils::random::{Seed, make_seedable_rng};
 
     use super::*;
@@ -197,8 +204,7 @@ pub mod test {
     #[rstest]
     #[trace]
     #[case(Seed::from_entropy())]
-    fn password_hash_generation_argon2id(#[case] seed: Seed) {
-        let password = b"SomeIncrediblyStrong___youGuessedIt___password!";
+    fn password_hash_generation_argon2id(#[case] seed: Seed) {        let password = b"SomeIncrediblyStrong___youGuessedIt___password!";
         let kdf_kind = KdfConfig::Argon2id {
             config: Argon2Config {
                 m_cost_memory_size: 200,
@@ -276,5 +282,43 @@ pub mod test {
         let challenge_recreated = hash_from_challenge(challenge.clone(), password).unwrap();
 
         assert_eq!(challenge_recreated.into_challenge(), challenge);
+    }
+
+    /// A crafted (e.g. decoded from a tampered wallet file) challenge must be rejected
+    /// with a typed error instead of driving a huge allocation or computation.
+    #[test]
+    fn hash_from_challenge_rejects_absurd_parameters() {
+        let make_challenge = |config: Argon2Config, password_hash_len: u32| KdfChallenge::Argon2id {
+            config,
+            salt: vec![0; 32],
+            password_hash_len,
+        };
+
+        // A huge password hash length
+        let challenge = make_challenge(Argon2Config::new(1024, 4, 1), u32::MAX);
+        assert!(matches!(
+            hash_from_challenge(challenge.clone(), b"password"),
+            Err(KdfError::KdfParamAboveMaximum { .. })
+        ));
+
+        // A huge iteration count
+        let challenge = make_challenge(Argon2Config::new(1024, u32::MAX, 1), 32);
+        assert!(matches!(
+            hash_from_challenge(challenge.clone(), b"password"),
+            Err(KdfError::KdfParamAboveMaximum { .. })
+        ));
+
+        // A huge memory size
+        let challenge = make_challenge(Argon2Config::new(u32::MAX, 4, 1), 32);
+        assert!(matches!(
+            hash_from_challenge(challenge, b"password"),
+            Err(KdfError::KdfParamAboveMaximum { .. })
+        ));
+
+        // The challenge still round-trips through encoding/decoding
+        let challenge = make_challenge(Argon2Config::new(200, 4, 1), 32);
+        let encoded = challenge.encode();
+        let decoded = KdfChallenge::decode_all(&mut encoded.as_slice()).unwrap();
+        assert!(hash_from_challenge(decoded, b"password").is_ok());
     }
 }

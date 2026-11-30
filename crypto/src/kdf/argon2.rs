@@ -40,12 +40,64 @@ impl Argon2Config {
     }
 }
 
+/// Upper bounds for the KDF parameters that may be decoded from untrusted sources, such as
+/// encrypted wallet file headers. They must be generous enough to accept every
+/// legitimately-created file (wallet storage: 64 MiB memory, 4 iterations, 4 lanes;
+/// RPC auth: 200 KiB memory, 10 iterations, 2 lanes), while preventing a crafted file from
+/// triggering huge allocations or an unbounded computation.
+const MAX_M_COST_MEMORY_SIZE_KIB: u32 = 1024 * 1024; // 1 GiB of memory
+const MAX_T_COST_ITERATIONS: u32 = 16;
+const MAX_P_COST_PARALLELISM: u32 = 64;
+const MAX_HASH_LEN: u32 = 1024 * 1024; // 1 MiB hash
+
+fn ensure_param_within_bounds(
+    parameter: &'static str,
+    value: u32,
+    max_value: u32,
+) -> Result<(), KdfError> {
+    if value > max_value {
+        return Err(KdfError::KdfParamAboveMaximum {
+            parameter,
+            value: value.into(),
+            max_value: max_value.into(),
+        });
+    }
+    Ok(())
+}
+
 pub fn argon2id_hash(
     config: &Argon2Config,
     salt: &[u8],
     desired_hash_len: NonZeroUsize,
     password: &[u8],
 ) -> Result<Vec<u8>, KdfError> {
+    // These values drive memory allocations and the number of hashing iterations, so
+    // check them before using them, in particular when they come from a decoded
+    // (potentially crafted) KDF challenge.
+    ensure_param_within_bounds(
+        "memory size (KiB)",
+        config.m_cost_memory_size,
+        MAX_M_COST_MEMORY_SIZE_KIB,
+    )?;
+    ensure_param_within_bounds(
+        "iterations",
+        config.t_cost_iterations,
+        MAX_T_COST_ITERATIONS,
+    )?;
+    ensure_param_within_bounds(
+        "parallelism",
+        config.p_cost_parallelism,
+        MAX_P_COST_PARALLELISM,
+    )?;
+    ensure_param_within_bounds(
+        "hash length",
+        desired_hash_len
+            .get()
+            .try_into()
+            .map_err(|_| KdfError::InvalidHashSize)?,
+        MAX_HASH_LEN,
+    )?;
+
     let params = argon2::Params::new(
         config.m_cost_memory_size,
         config.t_cost_iterations,
@@ -228,5 +280,38 @@ pub mod test {
         let hash = hash.unwrap();
         let hash_hex: String = hash.encode_hex();
         assert_eq!(hash_hex, "24d0c2a85b9103e6adba63dcfaac86f7");
+    }
+
+    #[test]
+    fn absurd_parameters_are_rejected() {
+        // A huge memory size would otherwise drive a huge allocation
+        let err = argon2id_hash(
+            &Argon2Config::new(u32::MAX, 2, 1),
+            b"some salt",
+            32.try_into().unwrap(),
+            b"password",
+        )
+        .unwrap_err();
+        assert!(matches!(err, KdfError::KdfParamAboveMaximum { .. }));
+
+        // A huge iteration count would otherwise drive an unbounded computation
+        let err = argon2id_hash(
+            &Argon2Config::new(1024, u32::MAX, 1),
+            b"some salt",
+            32.try_into().unwrap(),
+            b"password",
+        )
+        .unwrap_err();
+        assert!(matches!(err, KdfError::KdfParamAboveMaximum { .. }));
+
+        // A huge hash length would otherwise drive a huge allocation
+        let err = argon2id_hash(
+            &Argon2Config::new(1024, 2, 1),
+            b"some salt",
+            NonZeroUsize::new(2 * 1024 * 1024).unwrap(),
+            b"password",
+        )
+        .unwrap_err();
+        assert!(matches!(err, KdfError::KdfParamAboveMaximum { .. }));
     }
 }
