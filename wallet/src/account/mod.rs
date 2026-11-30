@@ -2384,12 +2384,13 @@ impl<K: AccountKeyChains> Account<K> {
         common_block_height: BlockHeight,
         blocks: &[Block],
     ) -> WalletResult<bool> {
-        assert!(!blocks.is_empty());
-        assert!(
+        ensure!(!blocks.is_empty(), WalletError::ScanNoBlocks);
+        ensure!(
             common_block_height <= self.account_info.best_block_height(),
-            "Invalid common block height: {}, current block height: {}",
-            common_block_height,
-            self.account_info.best_block_height(),
+            WalletError::ScanInvalidCommonBlockHeight {
+                common_block_height,
+                best_block_height: self.account_info.best_block_height(),
+            }
         );
 
         if self.account_info.best_block_height() > common_block_height {
@@ -2399,8 +2400,12 @@ impl<K: AccountKeyChains> Account<K> {
         let new_tx_was_added = blocks.iter().enumerate().try_fold(
             false,
             |mut new_tx_was_added, (index, block)| -> WalletResult<bool> {
-                let block_height =
-                    BlockHeight::new(common_block_height.into_int() + index as u64 + 1);
+                let block_height = common_block_height
+                    .into_int()
+                    .checked_add(index as u64)
+                    .and_then(|height| height.checked_add(1))
+                    .map(BlockHeight::new)
+                    .ok_or(WalletError::ScanBlockHeightOverflow)?;
                 let wallet_tx = WalletTx::Block(BlockData::from_block(block, block_height));
 
                 new_tx_was_added |=
@@ -2429,7 +2434,11 @@ impl<K: AccountKeyChains> Account<K> {
         )?;
 
         // Update best_block_height and best_block_id only after successful commit call!
-        let best_block_height = (common_block_height.into_int() + blocks.len() as u64).into();
+        let best_block_height = common_block_height
+            .into_int()
+            .checked_add(blocks.len() as u64)
+            .ok_or(WalletError::ScanBlockHeightOverflow)?
+            .into();
         let best_block_id = blocks.last().expect("blocks not empty").header().block_id().into();
 
         self.account_info.update_best_block(best_block_height, best_block_id);

@@ -312,6 +312,18 @@ pub enum WalletError {
         expected: HtlcSecretHash,
         actual: HtlcSecretHash,
     },
+
+    #[error("No blocks provided for scanning")]
+    ScanNoBlocks,
+    #[error(
+        "Invalid scan data: common block height {common_block_height} is higher than the account best block height {best_block_height}"
+    )]
+    ScanInvalidCommonBlockHeight {
+        common_block_height: BlockHeight,
+        best_block_height: BlockHeight,
+    },
+    #[error("Block height overflow while scanning blocks")]
+    ScanBlockHeightOverflow,
 }
 
 /// Result type used for the wallet

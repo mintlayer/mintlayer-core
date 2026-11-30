@@ -188,15 +188,27 @@ impl SyncingWallet for MockWallet {
     }
 }
 
+type CommonAncestorOverride = Arc<Mutex<Option<(Id<GenBlock>, BlockHeight)>>>;
+
 #[derive(Clone)]
 struct MockNode {
     tf: Arc<Mutex<TestFramework>>,
+    // When set, `get_last_common_ancestor` returns this value instead of the honest one,
+    // imitating a misbehaving remote node.
+    common_ancestor_override: CommonAncestorOverride,
 }
 
 impl MockNode {
     fn new(rng: &mut impl CryptoRng) -> Self {
         let tf = Arc::new(Mutex::new(TestFramework::builder(rng).build()));
-        Self { tf }
+        Self {
+            tf,
+            common_ancestor_override: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn set_common_ancestor_override(&self, value: Option<(Id<GenBlock>, BlockHeight)>) {
+        *self.common_ancestor_override.lock().unwrap() = value;
     }
 }
 
@@ -264,6 +276,9 @@ impl NodeInterface for MockNode {
         first_block: Id<GenBlock>,
         second_block: Id<GenBlock>,
     ) -> Result<Option<(Id<GenBlock>, BlockHeight)>, Self::Error> {
+        if let Some(ancestor) = *self.common_ancestor_override.lock().unwrap() {
+            return Ok(Some(ancestor));
+        }
         Ok(self
             .tf
             .lock()
@@ -650,4 +665,114 @@ async fn account_out_of_sync(#[case] seed: Seed) {
             assert_eq!(block_id, expected_block_id);
         }
     }
+}
+
+fn chain_info(node: &MockNode) -> ChainInfo {
+    node.tf.lock().unwrap().chainstate.info().unwrap()
+}
+
+/// A misbehaving node reporting a common ancestor above the wallet's best block must
+/// produce a sync error instead of an assertion failure in the wallet's scan.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn sync_rejects_common_ancestor_above_wallet_block(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let node = MockNode::new(&mut rng);
+    let chain_config = Arc::clone(node.tf.lock().unwrap().chainstate.get_chain_config());
+    let (new_tip_tx, _new_tip_rx) = mpsc::channel(100);
+    let mut wallet = MockWallet::new(&chain_config, new_tip_tx);
+
+    create_chain(&node, &mut rng, 0, 10);
+    let tip = chain_info(&node);
+
+    // The node reports the tip block itself as the common ancestor, so the wallet would
+    // be "reset" to the tip height without scanning any block in between.
+    node.set_common_ancestor_override(Some((tip.best_block_id, tip.best_block_height)));
+
+    let err = match sync_once(&chain_config, &node, &mut wallet, &WalletEventsNoOp).await {
+        Err(ControllerError::SyncError(msg)) => msg,
+        _ => panic!("expected a sync error"),
+    };
+    assert!(err.contains("invalid common ancestor"), "unexpected error: {err}");
+
+    // The wallet state was not touched by the malicious response
+    assert_eq!(wallet.get_block_height(), BlockHeight::zero());
+
+    // An honest node allows the sync to continue
+    node.set_common_ancestor_override(None);
+    sync_once(&chain_config, &node, &mut wallet, &WalletEventsNoOp).await.unwrap();
+    assert_eq!(wallet.get_block_height(), tip.best_block_height);
+}
+
+/// A misbehaving node reporting a common ancestor at the wallet's best height that is not
+/// the wallet's best block must produce a sync error instead of an assertion failure.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn sync_rejects_common_ancestor_with_inconsistent_id(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let node = MockNode::new(&mut rng);
+    let chain_config = Arc::clone(node.tf.lock().unwrap().chainstate.get_chain_config());
+    let (new_tip_tx, _new_tip_rx) = mpsc::channel(100);
+    let mut wallet = MockWallet::new(&chain_config, new_tip_tx);
+
+    create_chain(&node, &mut rng, 0, 10);
+
+    // The wallet is at genesis, so the only valid common ancestor at height 0 is the
+    // genesis block. The node reports the block at height 1 instead.
+    let bogus_block_id = node.get_block_id_at_height(BlockHeight::one()).await.unwrap().unwrap();
+    node.set_common_ancestor_override(Some((bogus_block_id, BlockHeight::zero())));
+
+    assert!(matches!(
+        sync_once(&chain_config, &node, &mut wallet, &WalletEventsNoOp).await,
+        Err(ControllerError::SyncError(msg)) if msg.contains("invalid common ancestor")
+    ));
+    assert_eq!(wallet.get_block_height(), BlockHeight::zero());
+}
+
+/// A synced account that is already at the node's best block while another account is
+/// behind must not trigger an assertion failure.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn sync_with_account_already_at_node_tip_does_not_panic(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let node = MockNode::new(&mut rng);
+    let chain_config = Arc::clone(node.tf.lock().unwrap().chainstate.get_chain_config());
+    let (new_tip_tx, mut new_tip_rx) = mpsc::channel(100);
+    let mut wallet = MockWallet::new(&chain_config, new_tip_tx);
+
+    create_chain(&node, &mut rng, 0, 10);
+    sync_once(&chain_config, &node, &mut wallet, &WalletEventsNoOp).await.unwrap();
+    wait_new_tip(&node, &mut new_tip_rx).await;
+
+    // Roll the unused account back while the main account stays at the node's tip
+    wallet.reset_unused_account_to_height(3);
+
+    // The main account group is at the node's best block; this must not panic.
+    // The unused account is brought up to the tip, after which there is nothing left
+    // to fetch for the merged group.
+    let result = sync_once(&chain_config, &node, &mut wallet, &WalletEventsNoOp).await;
+    for height in 4..=10 {
+        let (acc, block_id) = new_tip_rx.recv().await.unwrap();
+        let expected_block_id = node
+            .get_block_id_at_height(BlockHeight::new(height as u64))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(acc, AccountType::UnusedAccount);
+        assert_eq!(block_id, expected_block_id);
+    }
+    assert!(matches!(
+        result,
+        Err(ControllerError::SyncError(msg)) if msg.contains("No new blocks found")
+    ));
+
+    // The next sync reports being in sync
+    let in_sync = sync_once(&chain_config, &node, &mut wallet, &WalletEventsNoOp).await.unwrap();
+    assert!(matches!(in_sync, InSync::Synced));
 }

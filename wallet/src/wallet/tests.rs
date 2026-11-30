@@ -9261,3 +9261,58 @@ async fn token_id_generation_v1_uses_first_tx_input(#[case] seed: Seed) {
         assert_eq!(issued_token_id, expected_token_id);
     }
 }
+
+/// The scan inputs may come from a misbehaving remote node, so invalid scan data must
+/// produce typed errors instead of assertion failures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn scan_new_blocks_rejects_invalid_scan_data() {
+    let chain_config = Arc::new(create_regtest());
+    let mut wallet = create_wallet(chain_config.clone()).await;
+
+    let block = Block::new(
+        vec![],
+        chain_config.genesis_block_id(),
+        chain_config.genesis_block().timestamp(),
+        ConsensusData::None,
+        BlockReward::new(vec![make_address_output(
+            wallet.get_new_address(DEFAULT_ACCOUNT_INDEX).unwrap().1.into_object(),
+            Amount::ZERO,
+        )]),
+    )
+    .unwrap();
+
+    // A common block height above the account's best block must be rejected
+    let err = wallet
+        .scan_new_blocks(
+            DEFAULT_ACCOUNT_INDEX,
+            BlockHeight::new(10),
+            vec![block.clone()],
+            &WalletEventsNoOp,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        WalletError::ScanInvalidCommonBlockHeight { .. }
+    ));
+
+    // An empty block list must be rejected
+    let err = wallet
+        .scan_new_blocks(
+            DEFAULT_ACCOUNT_INDEX,
+            BlockHeight::new(0),
+            Vec::new(),
+            &WalletEventsNoOp,
+        )
+        .unwrap_err();
+    assert!(matches!(err, WalletError::ScanNoBlocks));
+
+    // Valid scan data is still accepted
+    wallet
+        .scan_new_blocks(
+            DEFAULT_ACCOUNT_INDEX,
+            BlockHeight::new(0),
+            vec![block],
+            &WalletEventsNoOp,
+        )
+        .unwrap();
+}

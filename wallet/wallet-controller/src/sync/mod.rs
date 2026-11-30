@@ -110,6 +110,22 @@ enum FetchBlockError<T: NodeInterface> {
     NoNewBlocksFound,
     #[error("Invalid prev block id: {0}, expected: {1}")]
     InvalidPrevBlockId(Id<GenBlock>, Id<GenBlock>),
+    #[error(
+        "Node best block height {node_block_height} is lower than the wallet block height {wallet_block_height}"
+    )]
+    NodeBlockBehindWallet {
+        node_block_height: BlockHeight,
+        wallet_block_height: BlockHeight,
+    },
+    #[error(
+        "Node returned an invalid common ancestor block (height {common_block_height}, id {common_block_id:x}) for the wallet best block (height {wallet_block_height}, id {wallet_block_id:x})"
+    )]
+    InvalidCommonAncestor {
+        common_block_id: Id<GenBlock>,
+        common_block_height: BlockHeight,
+        wallet_block_id: Id<GenBlock>,
+        wallet_block_height: BlockHeight,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -231,9 +247,17 @@ async fn fetch_and_sync_to_next_group<T: NodeInterface>(
     wallet: &mut impl SyncingWallet,
     wallet_events: &impl WalletEvents,
 ) -> Result<(NextBlockInfo, Vec<AccountType>), ControllerError<T>> {
-    let block_to_fetch = (next_group_block_info.common_block_height - current.0.common_block_height)
-        .expect("already sorted")
-        .to_int() as usize;
+    let blocks_to_fetch_distance = (next_group_block_info.common_block_height
+        - current.0.common_block_height)
+        .ok_or_else(|| {
+            ControllerError::SyncError(
+                "next group block height is lower than the current group block height".to_owned(),
+            )
+        })?;
+    let block_to_fetch = usize::try_from(blocks_to_fetch_distance.to_int())
+        .map_err(|_| {
+            ControllerError::SyncError("block distance does not fit into usize".to_owned())
+        })?;
     fetch_and_sync(&*current, block_to_fetch, rpc_client, wallet, wallet_events).await?;
 
     // once the current group accounts are synced up to the next group join them
@@ -255,7 +279,10 @@ async fn fetch_and_sync<T: NodeInterface>(
         .await
         .map_err(|e| ControllerError::SyncError(e.to_string()))?;
     let block_id = blocks.last().expect("blocks must not be empty").header().block_id();
-    let new_height = common_block_height.into_int() + blocks.len() as u64;
+    let new_height = common_block_height
+        .into_int()
+        .checked_add(blocks.len() as u64)
+        .ok_or_else(|| ControllerError::SyncError("block height overflow".to_owned()))?;
     for account in accounts.1.iter() {
         scan_new_blocks(
             account,
@@ -393,8 +420,24 @@ async fn get_common_block_info<T: NodeInterface>(
     wallet_block_id: Id<GenBlock>,
     wallet_block_height: BlockHeight,
 ) -> Result<NextBlockInfo, FetchBlockError<T>> {
-    assert!(node_block_id != wallet_block_id);
-    assert!(node_block_height >= wallet_block_height);
+    // The node-supplied values come from a potentially misbehaving remote node
+    // (WalletType::Remote), so validate them instead of asserting.
+    utils::ensure!(
+        node_block_height >= wallet_block_height,
+        FetchBlockError::NodeBlockBehindWallet {
+            node_block_height,
+            wallet_block_height,
+        }
+    );
+
+    if node_block_id == wallet_block_id {
+        // The wallet account is already synced to the node's best block, so the common
+        // block is the wallet's own best block.
+        return Ok(NextBlockInfo {
+            common_block_id: wallet_block_id,
+            common_block_height: wallet_block_height,
+        });
+    }
 
     let common_block_opt = rpc_client
         .get_last_common_ancestor(wallet_block_id, node_block_id)
@@ -402,8 +445,24 @@ async fn get_common_block_info<T: NodeInterface>(
         .map_err(FetchBlockError::UnexpectedRpcError)?;
 
     let (common_block_id, common_block_height) = match common_block_opt {
-        // Common branch is found
-        Some(common_block) => common_block,
+        // Common branch is found. The node-supplied ancestor must not be higher than the
+        // wallet's best block, and at the wallet's best height it must be the wallet's
+        // best block itself.
+        Some(common_block) => {
+            let (common_block_id, common_block_height) = common_block;
+            utils::ensure!(
+                common_block_height <= wallet_block_height
+                    && (common_block_height < wallet_block_height
+                        || common_block_id == wallet_block_id),
+                FetchBlockError::InvalidCommonAncestor {
+                    common_block_id,
+                    common_block_height,
+                    wallet_block_id,
+                    wallet_block_height,
+                }
+            );
+            (common_block_id, common_block_height)
+        }
         // Common branch not found, restart from genesis block.
         // This happens when:
         // 1. The node is downloading blocks.
