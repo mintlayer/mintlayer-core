@@ -319,6 +319,13 @@ impl TrezorSigner {
                     )
                     .map_err(TrezorError::SignatureError)?;
                     let sig = AuthorizedPublicKeyHashSpend::new(pk, sig);
+                    // The signature comes from an external device, so verify it locally
+                    // before marking the input as fully signed.
+                    StandardInputSignature::new(sighash_type, sig.encode()).verify_signature(
+                        &self.chain_config,
+                        destination,
+                        &sighash,
+                    )?;
                     let sig = make_witness(StandardInputSignature::new(sighash_type, sig.encode()));
 
                     Ok((Some(sig), SignatureStatus::FullySigned))
@@ -341,6 +348,13 @@ impl TrezorSigner {
                     )
                     .map_err(TrezorError::SignatureError)?;
                     let sig = AuthorizedPublicKeySpend::new(sig);
+                    // The signature comes from an external device, so verify it locally
+                    // before marking the input as fully signed.
+                    StandardInputSignature::new(sighash_type, sig.encode()).verify_signature(
+                        &self.chain_config,
+                        destination,
+                        &sighash,
+                    )?;
                     let sig = make_witness(StandardInputSignature::new(sighash_type, sig.encode()));
 
                     Ok((Some(sig), SignatureStatus::FullySigned))
