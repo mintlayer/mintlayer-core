@@ -1522,8 +1522,11 @@ where
         assert_eq!(returned_nft.nft, nft);
         assert_eq!(returned_nft.owner.unwrap(), random_owner);
 
-        // Spend the nft
-        let address = Address::new(&chain_config, random_owner).unwrap();
+        // Balance writes must not derive the owner: the scan tracks it only
+        // through set_nft_token_owner (the aggregated balance flush has no
+        // per-transaction order, so deriving the owner from it served the
+        // wrong address on same-block transfers).
+        let address = Address::new(&chain_config, random_owner.clone()).unwrap();
         db_tx
             .set_address_balance_at_height(
                 &address,
@@ -1537,13 +1540,25 @@ where
         let returned_nft = db_tx.get_nft_token_issuance(random_token_id).await.unwrap().unwrap();
 
         assert_eq!(returned_nft.nft, nft);
-        // now owner is None
-        assert_eq!(returned_nft.owner, None);
+        assert_eq!(&returned_nft.owner.unwrap(), address.as_object());
+
+        // The same for the locked-balance writer.
+        db_tx
+            .set_address_locked_balance_at_height(
+                &address,
+                Amount::from_atoms(1),
+                CoinOrTokenId::TokenId(random_token_id),
+                block_height.next_height(),
+            )
+            .await
+            .unwrap();
+        let returned_nft = db_tx.get_nft_token_issuance(random_token_id).await.unwrap().unwrap();
+        assert_eq!(&returned_nft.owner.unwrap(), address.as_object());
 
         // Send the nft to a new owner
         let (_, pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
         let random_owner2 = Destination::PublicKeyHash(PublicKeyHash::from(&pk));
-        let address2 = Address::new(&chain_config, random_owner2).unwrap();
+        let address2 = Address::new(&chain_config, random_owner2.clone()).unwrap();
         db_tx
             .set_address_balance_at_height(
                 &address2,
@@ -1561,11 +1576,44 @@ where
         assert_eq!(balance.1.amount, Amount::from_atoms(1));
         assert_eq!(balance.1.decimals, 0);
 
+        // The owner still changes only through set_nft_token_owner.
         let returned_nft = db_tx.get_nft_token_issuance(random_token_id).await.unwrap().unwrap();
+        assert_eq!(&returned_nft.owner.unwrap(), address.as_object());
 
+        // A spent NFT (no owner) is recorded with None, keeping the issuance
+        // payload.
+        db_tx
+            .set_nft_token_owner(random_token_id, block_height.next_height(), None)
+            .await
+            .unwrap();
+        let returned_nft = db_tx.get_nft_token_issuance(random_token_id).await.unwrap().unwrap();
         assert_eq!(returned_nft.nft, nft);
-        // now owner is the new owner
+        assert_eq!(returned_nft.owner, None);
+
+        // A same-height rewrite overwrites the owner (the scan processes
+        // transaction outputs in order within a block).
+        db_tx
+            .set_nft_token_owner(
+                random_token_id,
+                block_height.next_height(),
+                Some(&random_owner2),
+            )
+            .await
+            .unwrap();
+        let returned_nft = db_tx.get_nft_token_issuance(random_token_id).await.unwrap().unwrap();
         assert_eq!(&returned_nft.owner.unwrap(), address2.as_object());
+
+        // An owner write for an unknown token id is ignored.
+        let unknown_token_id = TokenId::random_using(&mut rng);
+        db_tx
+            .set_nft_token_owner(
+                unknown_token_id,
+                block_height.next_height(),
+                Some(&random_owner2),
+            )
+            .await
+            .unwrap();
+        assert!(db_tx.get_nft_token_issuance(unknown_token_id).await.unwrap().is_none());
 
         // delete the latest block height
         db_tx.del_nft_issuance_above_height(block_height).await.unwrap();

@@ -830,22 +830,17 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
             .await
             .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
 
-        let CoinOrTokenId::TokenId(token_id) = coin_or_token_id else {
-            return Ok(());
-        };
-
-        self.update_nft_owner(token_id, height, (amount > Amount::ZERO).then_some(address))
-            .await?;
-
         Ok(())
     }
 
-    async fn update_nft_owner(
+    pub async fn set_nft_token_owner(
         &mut self,
         token_id: TokenId,
-        height: i64,
-        owner: Option<&Address<Destination>>,
+        block_height: BlockHeight,
+        owner: Option<&Destination>,
     ) -> Result<(), ApiServerStorageError> {
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
+
         self.tx
             .execute(
                 r#"
@@ -877,7 +872,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                         ticker = EXCLUDED.ticker,
                         owner = EXCLUDED.owner;
                 "#,
-                &[&token_id.encode(), &height, &owner.map(|o| o.as_object().encode())],
+                &[&token_id.encode(), &height, &owner.map(|owner| owner.encode())],
             )
             .await
             .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
@@ -905,13 +900,6 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
             )
             .await
             .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
-
-        let CoinOrTokenId::TokenId(token_id) = coin_or_token_id else {
-            return Ok(());
-        };
-
-        self.update_nft_owner(token_id, height, (amount > Amount::ZERO).then_some(address))
-            .await?;
 
         Ok(())
     }

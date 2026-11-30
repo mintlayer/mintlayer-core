@@ -1271,33 +1271,25 @@ impl ApiServerInMemoryStorage {
             .and_modify(|e| *e = amount)
             .or_insert(amount);
 
-        self.update_nft_owner(coin_or_token_id, amount, address, block_height);
-
         Ok(())
     }
 
-    // The NFT owner is updated in both cases when it is spent as an input and transferred or
-    // created as an output. When the amount is 0 we set the owner to None as in the case of a Burn
-    fn update_nft_owner(
+    fn set_nft_token_owner(
         &mut self,
-        coin_or_token_id: CoinOrTokenId,
-        amount: Amount,
-        address: &Address<Destination>,
+        token_id: TokenId,
         block_height: BlockHeight,
-    ) {
-        let CoinOrTokenId::TokenId(token_id) = coin_or_token_id else {
-            return;
-        };
-
+        owner: Option<&Destination>,
+    ) -> Result<(), ApiServerStorageError> {
         if let Some(by_height) = self.nft_token_issuances.get_mut(&token_id) {
             let last = by_height.values().last().expect("not empty");
-            let owner = (amount > Amount::ZERO).then_some(address.as_object().clone());
             let new = NftWithOwner {
                 nft: last.nft.clone(),
-                owner,
+                owner: owner.cloned(),
             };
             by_height.insert(block_height, new);
         };
+
+        Ok(())
     }
 
     fn set_address_locked_balance_at_height(
@@ -1313,8 +1305,6 @@ impl ApiServerInMemoryStorage {
             .entry((coin_or_token_id, block_height))
             .and_modify(|e| *e = amount)
             .or_insert(amount);
-
-        self.update_nft_owner(coin_or_token_id, amount, address, block_height);
 
         Ok(())
     }

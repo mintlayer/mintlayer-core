@@ -437,6 +437,7 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
 
             logging::log::info!("Connected block: ({}, {:x})", block_height, block.get_id());
 
+            let block_id = block.get_id();
             let mut total_fees = AccumulatedFee::new();
             let mut transactions = Vec::with_capacity(block.transactions().len());
             let mut tx_additional_infos = Vec::with_capacity(block.transactions().len());
@@ -508,7 +509,6 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                 transactions.push(tx_info);
             }
 
-            let block_id = block.get_id();
             let block_with_extras = BlockWithExtraData {
                 block: WithId::take(block.clone()),
                 tx_additional_infos,
@@ -2440,6 +2440,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                 block_height,
                             )
                             .await;
+                            // The spent NFT leaves the spending transaction's
+                            // inputs; the outputs of the same transaction may
+                            // pay it forward below, restoring the owner.
+                            db_tx.set_nft_token_owner(token_id, block_height, None).await?;
                             transaction_tokens.insert(token_id);
                         }
                         TxOutput::Htlc(output_value, htlc) => {
@@ -2472,6 +2476,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                 OutputValue::TokenV0(_) => {}
                                 OutputValue::TokenV1(token_id, _) => {
                                     transaction_tokens.insert(token_id);
+                                    // See the spent-NFT comment above: the
+                                    // same transaction's outputs may restore
+                                    // the owner below.
+                                    db_tx.set_nft_token_owner(token_id, block_height, None).await?;
                                 }
                                 OutputValue::Coin(_) => {}
                             }
@@ -2498,6 +2506,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                     )
                                     .await;
                                     transaction_tokens.insert(token_id);
+                                    // See the spent-NFT comment above: the
+                                    // same transaction's outputs may restore
+                                    // the owner below.
+                                    db_tx.set_nft_token_owner(token_id, block_height, None).await?;
                                 }
                                 OutputValue::Coin(amount) => {
                                     decrease_address_amount(
@@ -2831,6 +2843,16 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                         )
                         .await;
                         transaction_tokens.insert(*token_id);
+                        // The recipient is the current owner of the NFT;
+                        // written directly in output order so a same-block
+                        // transfer always serves the final owner (the balance
+                        // flush is aggregated by address and must not derive
+                        // it).
+                        if amount > &Amount::ZERO {
+                            db_tx
+                                .set_nft_token_owner(*token_id, block_height, Some(destination))
+                                .await?;
+                        }
                         Some(token_decimals(*token_id, &BTreeMap::new(), db_tx).await?.1)
                     }
                     OutputValue::Coin(amount) => {
@@ -2904,6 +2926,14 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                     OutputValue::TokenV0(_) => None,
                     OutputValue::TokenV1(token_id, amount) => {
                         transaction_tokens.insert(*token_id);
+                        // The recipient owns the NFT regardless of the lock;
+                        // see the Transfer arm comment for why this is a
+                        // direct write instead of a balance flush side effect.
+                        if amount > &Amount::ZERO {
+                            db_tx
+                                .set_nft_token_owner(*token_id, block_height, Some(destination))
+                                .await?;
+                        }
                         if already_unlocked {
                             increase_address_amount(
                                 acc,

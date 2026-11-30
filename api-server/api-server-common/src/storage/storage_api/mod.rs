@@ -1157,6 +1157,20 @@ pub trait ApiServerStorageWrite: ApiServerStorageRead {
         owner: &Destination,
     ) -> Result<(), ApiServerStorageError>;
 
+    /// Sets the owner of an already-issued NFT at `block_height`, inserting a
+    /// new versioned issuance row (or updating the row at this height) that
+    /// carries the latest issuance payload and the given owner. The scan
+    /// tracks the current owner with this write in transaction/output order;
+    /// address balance writes do not derive it implicitly.
+    /// An unknown `token_id` is ignored, mirroring the reads that serve `None`
+    /// for unissued tokens.
+    async fn set_nft_token_owner(
+        &mut self,
+        token_id: TokenId,
+        block_height: BlockHeight,
+        owner: Option<&Destination>,
+    ) -> Result<(), ApiServerStorageError>;
+
     async fn del_token_issuance_above_height(
         &mut self,
         block_height: BlockHeight,

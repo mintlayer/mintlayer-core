@@ -278,6 +278,15 @@ impl ApiServerStorageWrite for ApiServerInMemoryStorageTransactionalRw<'_> {
         self.transaction.set_nft_token_issuance(token_id, block_height, issuance, owner)
     }
 
+    async fn set_nft_token_owner(
+        &mut self,
+        token_id: TokenId,
+        block_height: BlockHeight,
+        owner: Option<&Destination>,
+    ) -> Result<(), ApiServerStorageError> {
+        self.transaction.set_nft_token_owner(token_id, block_height, owner)
+    }
+
     async fn del_token_issuance_above_height(
         &mut self,
         block_height: BlockHeight,

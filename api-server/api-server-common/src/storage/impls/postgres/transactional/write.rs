@@ -384,6 +384,19 @@ impl ApiServerStorageWrite for ApiServerPostgresTransactionalRw<'_> {
         Ok(())
     }
 
+    async fn set_nft_token_owner(
+        &mut self,
+        token_id: TokenId,
+        block_height: BlockHeight,
+        owner: Option<&Destination>,
+    ) -> Result<(), ApiServerStorageError> {
+        let mut conn =
+            QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
+        conn.set_nft_token_owner(token_id, block_height, owner).await?;
+
+        Ok(())
+    }
+
     async fn del_token_issuance_above_height(
         &mut self,
         block_height: BlockHeight,
