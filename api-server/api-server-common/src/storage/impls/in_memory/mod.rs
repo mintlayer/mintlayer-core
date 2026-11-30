@@ -352,10 +352,19 @@ impl ApiServerInMemoryStorage {
         len: u32,
         tx_global_index: u64,
     ) -> Result<Vec<TransactionWithBlockInfo>, ApiServerStorageError> {
+        // Main-chain membership guard: the transactions of the reorged-out
+        // blocks must not appear in the listing.
+        let main_chain_blocks: BTreeSet<Id<Block>> =
+            self.main_chain_blocks_table.values().copied().collect();
         Ok(self
             .ordered_transaction_table
             .range(..tx_global_index)
             .rev()
+            .filter(|(_, tx_id)| {
+                self.transaction_table
+                    .get(*tx_id)
+                    .is_some_and(|(owning_block, _)| main_chain_blocks.contains(owning_block))
+            })
             .take(len as usize)
             .map(|(tx_global_index, tx_id)| {
                 let (block_id, tx_info) = self.transaction_table.get(tx_id).expect("must exist");
@@ -383,6 +392,13 @@ impl ApiServerInMemoryStorage {
             Some(tx) => tx,
             None => return Ok(None),
         };
+        // Only the transactions owned by a main-chain block are served; the
+        // rows of the reorged-out blocks are deleted by
+        // `del_transactions_above_height`, and this check guards what that
+        // cleanup may have missed.
+        if !self.is_main_chain_block(block_id) {
+            return Ok(None);
+        }
 
         Ok(Some((
             self.block_aux_data_table.get(block_id).cloned(),
@@ -400,7 +416,17 @@ impl ApiServerInMemoryStorage {
             Some(tx) => tx,
             None => return Ok(None),
         };
+        // The same main-chain membership guard as `get_transaction_with_block`.
+        if !self.is_main_chain_block(&tx.0) {
+            return Ok(None);
+        }
         Ok(Some(tx.clone()))
+    }
+
+    /// Whether `block_id` is on the main chain; the in-memory counterpart of
+    /// the postgres reads' `ml.blocks.block_height IS NOT NULL` filter.
+    fn is_main_chain_block(&self, block_id: &Id<Block>) -> bool {
+        self.main_chain_blocks_table.values().any(|id| id == block_id)
     }
 
     fn get_storage_version(&self) -> Result<u32, ApiServerStorageError> {
@@ -1376,10 +1402,53 @@ impl ApiServerInMemoryStorage {
         Ok(())
     }
 
+    /// The block ids of the main-chain blocks above `block_height`; the
+    /// in-memory counterpart of the postgres deletes' `block_height > $1`
+    /// subquery (which must run before the heights are cleared).
+    fn main_chain_block_ids_above_height(&self, block_height: BlockHeight) -> Vec<Id<Block>> {
+        self.main_chain_blocks_table
+            .range((Excluded(block_height), Unbounded))
+            .map(|(_, block_id)| *block_id)
+            .collect()
+    }
+
+    fn del_transactions_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError> {
+        let disconnected_blocks = self.main_chain_block_ids_above_height(block_height);
+
+        self.transaction_table
+            .retain(|_, (owning_block, _)| !disconnected_blocks.contains(owning_block));
+        self.ordered_transaction_table
+            .retain(|_, tx_id| self.transaction_table.contains_key(tx_id));
+
+        Ok(())
+    }
+
+    fn del_block_aux_data_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError> {
+        for block_id in self.main_chain_block_ids_above_height(block_height) {
+            self.block_aux_data_table.remove(&block_id);
+        }
+
+        Ok(())
+    }
+
     fn del_main_chain_blocks_above_height(
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
+        // The disconnected blocks are only marked as disconnected (the block
+        // rows stay); their transactions and aux data are deleted by
+        // `del_transactions_above_height` and `del_block_aux_data_above_height`,
+        // which `disconnect_tables_above_height` calls before this while the
+        // heights are still identifiable. The aux removal below is kept for the
+        // standalone callers (it is a no-op after the dedicated call) so that
+        // `get_block` keeps reporting no height for a disconnected block, like
+        // the postgres backend does through the reset `ml.blocks.block_height`.
         self.main_chain_blocks_table.retain(|k, id| {
             if k <= &block_height {
                 true

@@ -171,6 +171,20 @@ impl ApiServerStorageWrite for ApiServerInMemoryStorageTransactionalRw<'_> {
         self.transaction.set_block_aux_data(block_id, block_aux_data)
     }
 
+    async fn del_transactions_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError> {
+        self.transaction.del_transactions_above_height(block_height)
+    }
+
+    async fn del_block_aux_data_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError> {
+        self.transaction.del_block_aux_data_above_height(block_height)
+    }
+
     async fn del_main_chain_blocks_above_height(
         &mut self,
         block_height: BlockHeight,

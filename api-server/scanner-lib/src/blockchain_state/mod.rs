@@ -997,6 +997,15 @@ async fn disconnect_tables_above_height<T: ApiServerStorageWrite>(
 
     db_tx.del_coin_or_token_decimals_above_height(block_height).await?;
 
+    // The transactions and the aux data of the disconnected blocks are found
+    // through the main-chain heights, which
+    // `del_main_chain_blocks_above_height` clears; their deletion must happen
+    // first, otherwise the reorged-out rows would be served forever as
+    // confirmed ones.
+    db_tx.del_transactions_above_height(block_height).await?;
+
+    db_tx.del_block_aux_data_above_height(block_height).await?;
+
     db_tx.del_main_chain_blocks_above_height(block_height).await?;
 
     db_tx.del_statistics_above_height(block_height).await?;

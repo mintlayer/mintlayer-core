@@ -1824,6 +1824,51 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         Ok(Some(block_id))
     }
 
+    pub async fn del_transactions_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError> {
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
+
+        // The disconnected transactions are found through the owning blocks'
+        // heights, which `del_main_chain_blocks_above_height` resets to NULL;
+        // this delete must run while the heights are still in place.
+        self.tx
+            .execute(
+                "DELETE FROM ml.transactions
+                WHERE owning_block_id IN (
+                    SELECT block_id FROM ml.blocks WHERE block_height > $1
+                );",
+                &[&height],
+            )
+            .await
+            .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
+
+        Ok(())
+    }
+
+    pub async fn del_block_aux_data_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError> {
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
+
+        // The same height-reset ordering constraint as
+        // `del_transactions_above_height` above.
+        self.tx
+            .execute(
+                "DELETE FROM ml.block_aux_data
+                WHERE block_id IN (
+                    SELECT block_id FROM ml.blocks WHERE block_height > $1
+                );",
+                &[&height],
+            )
+            .await
+            .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
+
+        Ok(())
+    }
+
     pub async fn del_main_chain_blocks_above_height(
         &mut self,
         block_height: BlockHeight,
@@ -2730,9 +2775,14 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         let row = self
             .tx
             .query_opt(
-                r#"SELECT owning_block_id, transaction_data
-                 FROM ml.transactions
-                 WHERE transaction_id = $1;
+                // Only the transactions owned by a main-chain block are served;
+                // the rows of the reorged-out blocks are deleted by
+                // `del_transactions_above_height`, and the height filter below
+                // guards what that cleanup may have missed.
+                r#"SELECT t.owning_block_id, t.transaction_data
+                 FROM ml.transactions t
+                 INNER JOIN ml.blocks b ON t.owning_block_id = b.block_id
+                 WHERE t.transaction_id = $1 AND b.block_height IS NOT NULL;
             "#,
                 &[&transaction_id.encode()],
             )
@@ -2776,12 +2826,17 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         let row = self
             .tx
             .query_opt(
+                // Only the transactions owned by a main-chain block are served;
+                // the same read guard as `get_transaction`.
                 r#"
                 SELECT
                     t.transaction_data,
                     b.aux_data
                 FROM
                     ml.transactions t
+                INNER JOIN
+                    ml.blocks m ON t.owning_block_id = m.block_id
+                    AND m.block_height IS NOT NULL
                 LEFT JOIN
                     ml.block_aux_data b ON t.owning_block_id = b.block_id
                 WHERE
@@ -2834,6 +2889,8 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         let rows = self
             .tx
             .query(
+                // Main-chain membership guard: the transactions of the
+                // reorged-out blocks must not appear in the listing.
                 r#"
                 SELECT
                     t.transaction_data,
@@ -2843,6 +2900,9 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                     ml.transactions t
                 INNER JOIN
                     ml.block_aux_data b ON t.owning_block_id = b.block_id
+                INNER JOIN
+                    ml.blocks m ON t.owning_block_id = m.block_id
+                    AND m.block_height IS NOT NULL
                 ORDER BY t.tx_global_index DESC
                 OFFSET $1
                 LIMIT $2;
@@ -2892,6 +2952,8 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         let rows = self
             .tx
             .query(
+                // Main-chain membership guard: the transactions of the
+                // reorged-out blocks must not appear in the listing.
                 r#"
                 SELECT
                     t.transaction_data,
@@ -2901,6 +2963,9 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                     ml.transactions t
                 INNER JOIN
                     ml.block_aux_data b ON t.owning_block_id = b.block_id
+                INNER JOIN
+                    ml.blocks m ON t.owning_block_id = m.block_id
+                    AND m.block_height IS NOT NULL
                 WHERE t.tx_global_index < $1
                 ORDER BY t.tx_global_index DESC
                 LIMIT $2;

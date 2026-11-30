@@ -531,6 +531,14 @@ where
 
         // Set with owning block
         {
+            // The transaction reads only serve the transactions owned by a
+            // main-chain block, so the owning block must be connected first.
+            let owning_block_info = db_tx.get_block(owning_block1).await.unwrap().unwrap();
+            db_tx
+                .set_mainchain_block(owning_block1, BlockHeight::new(1), &owning_block_info.block)
+                .await
+                .unwrap();
+
             let tx_info = TransactionInfo {
                 tx: tx1.clone(),
                 additional_info: TxAdditionalInfo {
@@ -2978,6 +2986,10 @@ where
         make_test!(top_address_amounts, storage_maker.clone()),
         make_test!(order_book_entries, storage_maker.clone()),
         make_test!(get_utxos_batch_semantics, storage_maker.clone()),
+        make_test!(
+            disconnected_transactions_are_not_served,
+            storage_maker.clone()
+        ),
         make_test!(stream_events_append_and_read, storage_maker),
     ]
     .into_iter()
@@ -3191,6 +3203,308 @@ where
 
         // Empty request is not an error.
         assert!(db_tx.get_utxos(&[]).await.unwrap().is_empty());
+    }
+
+    Ok(())
+}
+
+/// The disconnect cleanup must remove the transactions and the aux data of the
+/// reorged-out blocks, and the transaction reads and listings must serve only
+/// the main-chain rows; proven identically for both backends.
+pub async fn disconnected_transactions_are_not_served<S, Fut, F>(
+    storage_maker: Arc<F>,
+    seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(seed_maker());
+    let chain_config = create_unit_test_config();
+    let mut storage = storage_maker().await;
+    {
+        let mut tx = storage.transaction_rw().await.unwrap();
+        tx.reinitialize_storage(&chain_config).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Two connected blocks, each carrying one user transaction: block1 spends
+    // the genesis premine, block2 spends block1's output.
+    let mut tf = TestFramework::builder(&mut rng).build();
+    let genesis_id = chain_config.genesis_block_id();
+
+    let tx1: SignedTransaction = TransactionBuilder::new()
+        .add_input(
+            TxInput::Utxo(UtxoOutPoint::new(
+                OutPointSourceId::BlockReward(genesis_id),
+                0,
+            )),
+            empty_witness(&mut rng),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(1_000)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx1_id = tx1.transaction().get_id();
+    let tx1_info = TransactionInfo {
+        tx: tx1.clone(),
+        additional_info: TxAdditionalInfo {
+            fee: Amount::from_atoms(rng.random_range(0..100)),
+            input_utxos: vec![Some(TxOutput::Transfer(
+                OutputValue::Coin(Amount::from_atoms(10_000)),
+                Destination::AnyoneCanSpend,
+            ))],
+            token_decimals: BTreeMap::new(),
+        },
+    };
+
+    let block1 = tf
+        .make_block_builder()
+        .with_parent(genesis_id)
+        .with_transactions(vec![tx1.clone()])
+        .build(&mut rng);
+    let block1_id = block1.get_id();
+    let block1_height = BlockHeight::new(1);
+    let block1_aux = BlockAuxData::new(block1_id.into(), block1_height, block1.timestamp());
+
+    let tx2: SignedTransaction = TransactionBuilder::new()
+        .add_input(
+            TxInput::Utxo(UtxoOutPoint::new(OutPointSourceId::Transaction(tx1_id), 0)),
+            empty_witness(&mut rng),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(900)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx2_id = tx2.transaction().get_id();
+    let tx2_info = TransactionInfo {
+        tx: tx2.clone(),
+        additional_info: TxAdditionalInfo {
+            fee: Amount::from_atoms(rng.random_range(0..100)),
+            input_utxos: vec![Some(TxOutput::Transfer(
+                OutputValue::Coin(Amount::from_atoms(1_000)),
+                Destination::AnyoneCanSpend,
+            ))],
+            token_decimals: BTreeMap::new(),
+        },
+    };
+
+    let block2 = tf
+        .make_block_builder()
+        .with_parent(block1_id.into())
+        .with_transactions(vec![tx2.clone()])
+        .build(&mut rng);
+    let block2_id = block2.get_id();
+    let block2_height = BlockHeight::new(2);
+    let block2_aux = BlockAuxData::new(block2_id.into(), block2_height, block2.timestamp());
+
+    // Connect both blocks with their transactions and aux data.
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        for (block, block_id, height, aux, tx_info) in [
+            (&block1, block1_id, block1_height, block1_aux, &tx1_info),
+            (&block2, block2_id, block2_height, block2_aux, &tx2_info),
+        ] {
+            db_tx
+                .set_mainchain_block(
+                    block_id,
+                    height,
+                    &BlockWithExtraData {
+                        block: block.clone(),
+                        tx_additional_infos: vec![tx_info.additional_info.clone()],
+                    },
+                )
+                .await
+                .unwrap();
+            db_tx.set_block_aux_data(block_id, &aux).await.unwrap();
+            db_tx
+                .set_transaction(
+                    tx_info.tx.transaction().get_id(),
+                    height.into_int() - 1,
+                    block_id,
+                    tx_info,
+                )
+                .await
+                .unwrap();
+        }
+        db_tx.commit().await.unwrap();
+    }
+
+    // While the blocks are connected, the reads serve both transactions: the
+    // listings list them newest-first, each with its exact aux data and global
+    // index.
+    {
+        let db_tx = storage.transaction_ro().await.unwrap();
+
+        assert_eq!(
+            db_tx.get_transaction(tx1_id).await.unwrap(),
+            Some((block1_id, tx1_info.clone()))
+        );
+        assert_eq!(
+            db_tx.get_transaction(tx2_id).await.unwrap(),
+            Some((block2_id, tx2_info.clone()))
+        );
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx1_id).await.unwrap(),
+            Some((Some(block1_aux), tx1_info.clone()))
+        );
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx2_id).await.unwrap(),
+            Some((Some(block2_aux), tx2_info.clone()))
+        );
+
+        let listing = db_tx.get_transactions_with_block_info(10, 0).await.unwrap();
+        assert_eq!(listing.len(), 2);
+        assert_eq!(listing[0].tx_info.tx.transaction().get_id(), tx2_id);
+        assert_eq!(listing[0].tx_global_index, 1);
+        assert_eq!(listing[0].block_aux, block2_aux);
+        assert_eq!(listing[1].tx_info.tx.transaction().get_id(), tx1_id);
+        assert_eq!(listing[1].tx_global_index, 0);
+        assert_eq!(listing[1].block_aux, block1_aux);
+
+        let listing_before_index = db_tx
+            .get_transactions_with_block_info_before_tx_global_index(10, 2)
+            .await
+            .unwrap();
+        assert_eq!(listing_before_index.len(), 2);
+        assert_eq!(
+            listing_before_index[0].tx_info.tx.transaction().get_id(),
+            tx2_id
+        );
+        assert_eq!(
+            listing_before_index[1].tx_info.tx.transaction().get_id(),
+            tx1_id
+        );
+
+        assert_eq!(
+            db_tx.get_last_transaction_global_index().await.unwrap(),
+            Some(1)
+        );
+    }
+
+    // Disconnect everything above block1, as if block2 was reorged out.
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.del_transactions_above_height(block1_height).await.unwrap();
+        db_tx.del_block_aux_data_above_height(block1_height).await.unwrap();
+        db_tx.del_main_chain_blocks_above_height(block1_height).await.unwrap();
+        db_tx.commit().await.unwrap();
+    }
+
+    {
+        let db_tx = storage.transaction_ro().await.unwrap();
+
+        // The reorged-out transaction is not served anymore.
+        assert_eq!(db_tx.get_transaction(tx2_id).await.unwrap(), None);
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx2_id).await.unwrap(),
+            None
+        );
+
+        // The transaction below the fork height is served as before.
+        assert_eq!(
+            db_tx.get_transaction(tx1_id).await.unwrap(),
+            Some((block1_id, tx1_info.clone()))
+        );
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx1_id).await.unwrap(),
+            Some((Some(block1_aux), tx1_info.clone()))
+        );
+
+        // The listings keep only the transaction below the fork height.
+        let listing = db_tx.get_transactions_with_block_info(10, 0).await.unwrap();
+        assert_eq!(listing.len(), 1);
+        assert_eq!(listing[0].tx_info.tx.transaction().get_id(), tx1_id);
+        assert_eq!(listing[0].tx_global_index, 0);
+        assert_eq!(listing[0].block_aux, block1_aux);
+
+        let listing_before_index = db_tx
+            .get_transactions_with_block_info_before_tx_global_index(10, 2)
+            .await
+            .unwrap();
+        assert_eq!(listing_before_index.len(), 1);
+        assert_eq!(
+            listing_before_index[0].tx_info.tx.transaction().get_id(),
+            tx1_id
+        );
+
+        // The global index counter rolled back together with the transaction.
+        assert_eq!(
+            db_tx.get_last_transaction_global_index().await.unwrap(),
+            Some(0)
+        );
+
+        // The aux data of the reorged-out block is gone, the connected one is not.
+        assert_eq!(db_tx.get_block_aux_data(block2_id).await.unwrap(), None);
+        assert_eq!(
+            db_tx.get_block_aux_data(block1_id).await.unwrap(),
+            Some(block1_aux)
+        );
+    }
+
+    // Disconnect block1 too, as if the chain reorged back to the genesis.
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.del_transactions_above_height(BlockHeight::zero()).await.unwrap();
+        db_tx.del_block_aux_data_above_height(BlockHeight::zero()).await.unwrap();
+        db_tx.del_main_chain_blocks_above_height(BlockHeight::zero()).await.unwrap();
+        db_tx.commit().await.unwrap();
+    }
+
+    {
+        let db_tx = storage.transaction_ro().await.unwrap();
+
+        // Neither transaction is served anymore and the listings are empty.
+        assert_eq!(db_tx.get_transaction(tx1_id).await.unwrap(), None);
+        assert_eq!(db_tx.get_transaction(tx2_id).await.unwrap(), None);
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx1_id).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx2_id).await.unwrap(),
+            None
+        );
+        assert!(db_tx.get_transactions_with_block_info(10, 0).await.unwrap().is_empty());
+        assert!(
+            db_tx
+                .get_transactions_with_block_info_before_tx_global_index(10, 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db_tx.get_last_transaction_global_index().await.unwrap(),
+            None
+        );
+        assert_eq!(db_tx.get_block_aux_data(block1_id).await.unwrap(), None);
+    }
+
+    // The read guard: a transaction whose owning block exists but is not on
+    // the main chain is not served by any of the reads, even though the
+    // disconnect cleanup of such leftovers is best-effort only.
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.set_transaction(tx2_id, 0, block2_id, &tx2_info).await.unwrap();
+        db_tx.commit().await.unwrap();
+
+        let db_tx = storage.transaction_ro().await.unwrap();
+        assert_eq!(db_tx.get_transaction(tx2_id).await.unwrap(), None);
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx2_id).await.unwrap(),
+            None
+        );
+        assert!(db_tx.get_transactions_with_block_info(10, 0).await.unwrap().is_empty());
+        assert!(
+            db_tx
+                .get_transactions_with_block_info_before_tx_global_index(10, 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     Ok(())

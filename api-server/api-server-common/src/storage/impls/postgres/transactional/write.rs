@@ -223,6 +223,28 @@ impl ApiServerStorageWrite for ApiServerPostgresTransactionalRw<'_> {
         Ok(())
     }
 
+    async fn del_transactions_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError> {
+        let mut conn =
+            QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
+        conn.del_transactions_above_height(block_height).await?;
+
+        Ok(())
+    }
+
+    async fn del_block_aux_data_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError> {
+        let mut conn =
+            QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
+        conn.del_block_aux_data_above_height(block_height).await?;
+
+        Ok(())
+    }
+
     async fn del_main_chain_blocks_above_height(
         &mut self,
         block_height: BlockHeight,

@@ -1041,6 +1041,26 @@ pub trait ApiServerStorageWrite: ApiServerStorageRead {
         block_aux_data: &BlockAuxData,
     ) -> Result<(), ApiServerStorageError>;
 
+    /// Deletes the transactions owned by the main-chain blocks above
+    /// `block_height`; part of the reorg rollback.
+    ///
+    /// Note: the disconnected blocks are identified through their main-chain
+    /// heights, which `del_main_chain_blocks_above_height` clears, so this must
+    /// be called before it (see `disconnect_tables_above_height`).
+    async fn del_transactions_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError>;
+
+    /// Deletes the aux data of the main-chain blocks above `block_height`;
+    /// part of the reorg rollback.
+    ///
+    /// Note: the same ordering constraint as `del_transactions_above_height`.
+    async fn del_block_aux_data_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError>;
+
     async fn del_main_chain_blocks_above_height(
         &mut self,
         block_height: BlockHeight,

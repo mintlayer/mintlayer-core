@@ -1789,6 +1789,126 @@ async fn reorg_statistics(#[case] seed: Seed) {
     );
 }
 
+/// The exact list of the transaction ids the storage currently serves in its
+/// listing, newest first.
+async fn served_transaction_ids(
+    local_state: &BlockchainState<TransactionalApiServerInMemoryStorage>,
+) -> Vec<Id<Transaction>> {
+    local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_transactions_with_block_info(u32::MAX, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|tx| tx.tx_info.tx.transaction().get_id())
+        .collect()
+}
+
+/// A reorged-out transaction must stop being served (this is what maps the
+/// web-server transaction endpoint to its not-found path), and a fresh full
+/// scan of the same chain must serve exactly the same listing as the original
+/// scan: the two arms are compared per transaction and position-wise, not
+/// merely as sets.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn reorged_out_transaction_is_not_served(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let mut tf = TestFramework::builder(&mut rng).build();
+
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+    let target_block_time = chain_config.target_block_spacing();
+
+    let transaction = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(
+                OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+                0,
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(1)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_id = transaction.transaction().get_id();
+
+    let common_height = local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_best_block()
+        .await
+        .unwrap()
+        .block_height();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block = tf
+        .make_block_builder()
+        .with_parent(chain_config.genesis_block_id())
+        .with_transactions(vec![transaction])
+        .build(&mut rng);
+
+    tf.process_block(block.clone(), BlockSource::Local).unwrap();
+    local_state.scan_blocks(common_height, vec![block.clone()]).await.unwrap();
+
+    // The input arm: the exact transaction listing served right after the scan.
+    let served_before_reorg = served_transaction_ids(&local_state).await;
+    assert_eq!(served_before_reorg, vec![tx_id]);
+
+    // Reorg the block away.
+    local_state.scan_blocks(common_height, vec![]).await.unwrap();
+
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        // The reorged-out transaction is not served anymore.
+        assert_eq!(db_tx.get_transaction_with_block(tx_id).await.unwrap(), None);
+        assert_eq!(db_tx.get_transaction(tx_id).await.unwrap(), None);
+        // And it disappeared from the listings.
+        assert!(db_tx.get_transactions_with_block_info(10, 0).await.unwrap().is_empty());
+        assert!(
+            db_tx
+                .get_transactions_with_block_info_before_tx_global_index(10, u64::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // A fresh full scan of the same chain: the same block is connected again.
+    local_state.scan_blocks(common_height, vec![block]).await.unwrap();
+
+    // The output arm must reproduce the input arm exactly, element by element.
+    let served_after_rescan = served_transaction_ids(&local_state).await;
+    assert_eq!(served_after_rescan, served_before_reorg);
+    assert_eq!(served_after_rescan, vec![tx_id]);
+
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let (_, tx_info) = db_tx.get_transaction_with_block(tx_id).await.unwrap().unwrap();
+        assert_eq!(tx_info.tx.transaction().get_id(), tx_id);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_block(
     rng: &mut impl CryptoRng,
