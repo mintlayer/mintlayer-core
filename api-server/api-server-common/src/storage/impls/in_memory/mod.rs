@@ -1336,10 +1336,23 @@ impl ApiServerInMemoryStorage {
         transaction_ids: BTreeSet<Id<Transaction>>,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        self.address_transactions_table
+        // The postgres backend merges the new ids into the stored rows (INSERT
+        // ... ON CONFLICT DO NOTHING), and several transactions of one block can
+        // touch the same address, so a replace here would drop all but the last
+        // transaction set for the height. The ids are kept sorted so the
+        // newest-first read order matches the postgres query (ORDER BY
+        // block_height DESC, transaction_id DESC).
+        let rows = self
+            .address_transactions_table
             .entry(address.to_string())
             .or_default()
-            .insert(block_height, transaction_ids.into_iter().collect());
+            .entry(block_height)
+            .or_default();
+        for transaction_id in transaction_ids {
+            if let Err(position) = rows.binary_search(&transaction_id) {
+                rows.insert(position, transaction_id);
+            }
+        }
 
         Ok(())
     }

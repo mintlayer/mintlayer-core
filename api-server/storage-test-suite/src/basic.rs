@@ -3128,6 +3128,162 @@ where
     Ok(())
 }
 
+/// The live and backfill flush paths write one (address, height) row set per
+/// transaction, so several transactions of one block touching the same address
+/// must merge into the stored rows on both backends instead of replacing them,
+/// with the newest-first read order preserved inside the height.
+pub async fn address_transaction_rows_merge_across_calls<S, Fut, F>(
+    storage_maker: Arc<F>,
+    seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(seed_maker());
+
+    let mut storage = storage_maker().await;
+    let mut db_tx = storage.transaction_rw().await.unwrap();
+    let chain_config = create_unit_test_config();
+    db_tx.reinitialize_storage(&chain_config).await.unwrap();
+
+    let address = make_address(&chain_config, &mut rng);
+    let other_address = make_address(&chain_config, &mut rng);
+    let height = BlockHeight::new(7);
+
+    let tx_id1 = Id::<Transaction>::random_using(&mut rng);
+    let tx_id2 = Id::<Transaction>::random_using(&mut rng);
+
+    // Two transactions of one block touching the same address: the flush path
+    // writes one row set per transaction.
+    for transaction_id in [tx_id1, tx_id2] {
+        let mut transaction_ids = BTreeSet::new();
+        transaction_ids.insert(transaction_id);
+        db_tx
+            .set_address_transactions_at_height(address.as_str(), transaction_ids, height)
+            .await
+            .unwrap();
+    }
+
+    // Re-setting an already stored id must not duplicate its row either.
+    let mut repeated = BTreeSet::new();
+    repeated.insert(tx_id1);
+    db_tx
+        .set_address_transactions_at_height(address.as_str(), repeated, height)
+        .await
+        .unwrap();
+
+    // Both transactions are served for the address, newest id first, and the
+    // other address stays untouched.
+    let history = db_tx.get_address_transactions(address.as_str(), u32::MAX).await.unwrap();
+    assert_eq!(history, vec![tx_id1.max(tx_id2), tx_id1.min(tx_id2)]);
+    assert!(
+        db_tx
+            .get_address_transactions(other_address.as_str(), u32::MAX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    db_tx.commit().await.unwrap();
+    Ok(())
+}
+
+/// A read-write transaction dropped without `commit` or `rollback` must leave no
+/// writes behind on either backend: the in-memory backend restores the
+/// pre-transaction state on drop, matching the atomicity of the postgres backend.
+pub async fn dropped_rw_transaction_leaves_no_writes<S, Fut, F>(
+    storage_maker: Arc<F>,
+    seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(seed_maker());
+
+    let mut storage = storage_maker().await;
+    let mut db_tx = storage.transaction_rw().await.unwrap();
+    let chain_config = create_unit_test_config();
+    db_tx.reinitialize_storage(&chain_config).await.unwrap();
+    db_tx.commit().await.unwrap();
+
+    let address = make_address(&chain_config, &mut rng);
+    let statistic = CoinOrTokenStatistic::CirculatingSupply;
+    let amount = Amount::from_atoms(42);
+
+    let transaction_id = Id::<Transaction>::random_using(&mut rng);
+    let mut transaction_ids = BTreeSet::new();
+    transaction_ids.insert(transaction_id);
+
+    // A transaction with several partial writes, dropped without commit or rollback.
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx
+            .set_address_transactions_at_height(
+                address.as_str(),
+                transaction_ids.clone(),
+                BlockHeight::new(1),
+            )
+            .await
+            .unwrap();
+        db_tx
+            .set_statistic(statistic, CoinOrTokenId::Coin, BlockHeight::new(1), amount)
+            .await
+            .unwrap();
+    }
+
+    // Reads see the pre-transaction state.
+    {
+        let db_tx = storage.transaction_ro().await.unwrap();
+        assert!(
+            db_tx
+                .get_address_transactions(address.as_str(), u32::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db_tx.get_statistic(statistic, CoinOrTokenId::Coin).await.unwrap(),
+            None
+        );
+    }
+
+    // The same writes become visible once the transaction that holds them is
+    // committed, proving the rollback is not over-eager.
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx
+            .set_address_transactions_at_height(
+                address.as_str(),
+                transaction_ids.clone(),
+                BlockHeight::new(1),
+            )
+            .await
+            .unwrap();
+        db_tx
+            .set_statistic(statistic, CoinOrTokenId::Coin, BlockHeight::new(1), amount)
+            .await
+            .unwrap();
+        db_tx.commit().await.unwrap();
+    }
+    {
+        let db_tx = storage.transaction_ro().await.unwrap();
+        assert_eq!(
+            db_tx.get_address_transactions(address.as_str(), u32::MAX).await.unwrap(),
+            vec![transaction_id]
+        );
+        assert_eq!(
+            db_tx.get_statistic(statistic, CoinOrTokenId::Coin).await.unwrap(),
+            Some(amount)
+        );
+    }
+
+    Ok(())
+}
+
 fn make_pool_data(rng: &mut impl CryptoRng, staker_balance: Amount) -> PoolDataWithExtraInfo {
     let (_, vrf_pk) = VRFPrivateKey::new_from_rng(rng, VRFKeyKind::Schnorrkel);
     let (_, pk) = PrivateKey::new_from_rng(rng, KeyKind::Secp256k1Schnorr);
@@ -3284,6 +3440,14 @@ where
         make_test!(get_utxos_batch_semantics, storage_maker.clone()),
         make_test!(
             unpaginated_listing_reads_are_row_capped,
+            storage_maker.clone()
+        ),
+        make_test!(
+            address_transaction_rows_merge_across_calls,
+            storage_maker.clone()
+        ),
+        make_test!(
+            dropped_rw_transaction_leaves_no_writes,
             storage_maker.clone()
         ),
         make_test!(

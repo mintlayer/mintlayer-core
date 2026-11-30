@@ -221,6 +221,12 @@ async fn multiple_outputs_to_single_address(#[case] seed: Seed) {
                         .block_id(),
                 );
 
+                // The API serves the transaction history newest-first (the
+                // storage trait contract and the postgres row order), so the
+                // chronological pushes above are reversed here.
+                alice_transaction_history.reverse();
+                bob_transaction_history.reverse();
+
                 _ = tx.send([
                     (
                         alice_address.as_str().to_string(),
@@ -474,6 +480,12 @@ async fn test_unlocking_for_locked_utxos(#[case] seed: Seed) {
                         .block_id(),
                 );
 
+                // The API serves the transaction history newest-first (the
+                // storage trait contract and the postgres row order), so the
+                // chronological pushes above are reversed here.
+                alice_transaction_history.reverse();
+                bob_transaction_history.reverse();
+
                 _ = tx.send([
                     (
                         alice_address.as_str().to_string(),
@@ -702,6 +714,12 @@ async fn ok(#[case] seed: Seed) {
 
                     previous_tx_out = alice_tx_out;
                 }
+
+                // The API serves the transaction history newest-first (the
+                // storage trait contract and the postgres row order), so the
+                // chronological pushes above are reversed here.
+                alice_transaction_history.reverse();
+                bob_transaction_history.reverse();
 
                 _ = tx.send([
                     (
