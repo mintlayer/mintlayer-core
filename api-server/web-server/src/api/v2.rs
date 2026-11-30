@@ -509,7 +509,11 @@ pub async fn submit_transaction<T: ApiServerStorage>(
     let tx_id = tx.transaction().get_id();
 
     state.rpc.submit_tx(tx).await.map_err(|e| {
-        ApiServerWebServerError::ServerError(ApiServerWebServerServerError::RpcError(e.to_string()))
+        // Note: the node's error text can disclose internal details (its state, its
+        // configuration, the exact mempool rejection reasons), so it is kept in the
+        // server log and the client gets a generic error instead.
+        logging::log::error!("transaction submission failed: {e}");
+        ApiServerWebServerError::ClientError(ApiServerWebServerClientError::TransactionSubmitFailed)
     })?;
 
     Ok(Json(

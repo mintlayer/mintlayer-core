@@ -107,6 +107,8 @@ pub enum ApiServerWebServerClientError {
     InvalidPoolsSortOrder,
     #[error("Invalid signed transaction")]
     InvalidSignedTransaction,
+    #[error("Transaction submission failed")]
+    TransactionSubmitFailed,
     #[error("Invalid token Id")]
     InvalidTokenId,
     #[error("Invalid NFT Id")]
