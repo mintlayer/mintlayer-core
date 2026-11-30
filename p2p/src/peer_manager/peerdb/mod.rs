@@ -60,6 +60,23 @@ use super::{
 
 pub use storage_load::{CURRENT_STORAGE_VERSION, open_storage};
 
+/// The duration for which the recent offenses of an address are remembered across
+/// reconnects. The window only needs to cover the rapid reconnects of a misbehaving peer,
+/// so it's much shorter than the default discouragement duration.
+const RECENT_OFFENSE_MEMORY_DURATION: Duration = Duration::from_secs(10 * 60);
+
+/// A newly established connection inherits this fraction (as `score / divisor`) of the
+/// accumulated recent offense score of its address, so that a single short-lived offense
+/// isn't carried over in full, while repeated offenses still ramp up quickly.
+const RECENT_OFFENSE_INHERITANCE_DIVISOR: u32 = 2;
+
+/// A recent offense record of a single address; see `PeerDb::recent_offenses`.
+#[derive(Debug, Clone, Copy)]
+struct RecentOffense {
+    accumulated_score: u32,
+    last_offense_time: Time,
+}
+
 pub struct PeerDb<S> {
     /// P2P configuration
     p2p_config: Arc<P2pConfig>,
@@ -84,6 +101,19 @@ pub struct PeerDb<S> {
 
     /// Discouraged addresses along with the discouragement expiration time.
     discouraged_addresses: BTreeMap<BannableAddress, Time>,
+
+    /// Recent offenses (accumulated ban scores) of disconnected peers, keyed by address.
+    ///
+    /// Ban scores are otherwise stored per connected peer only, so without this memory a
+    /// misbehaving peer could reset its ban score at will by reconnecting. Within the
+    /// `RECENT_OFFENSE_MEMORY_DURATION` window, a newly established connection from the
+    /// same address inherits (a part of) the accumulated score and further offenses keep
+    /// accumulating, eventually leading to the address being discouraged.
+    ///
+    /// Like bans and discouragements this follows the address-keyed storage pattern, but
+    /// unlike them it's intentionally not persisted: it only needs to cover the rapid
+    /// reconnects of a running node, which don't survive a restart anyway.
+    recent_offenses: BTreeMap<BannableAddress, RecentOffense>,
 
     /// Anchor addresses
     anchor_addresses: BTreeSet<SocketAddress>,
@@ -189,6 +219,7 @@ impl<S: PeerDbStorage> PeerDb<S> {
             address_tables,
             banned_addresses,
             discouraged_addresses,
+            recent_offenses: BTreeMap::new(),
             anchor_addresses,
             p2p_config,
             time_getter,
@@ -365,6 +396,10 @@ impl<S: PeerDbStorage> PeerDb<S> {
             }
 
             discouraged
+        });
+
+        self.recent_offenses.retain(|_addr, offense| {
+            now.saturating_sub(offense.last_offense_time) <= RECENT_OFFENSE_MEMORY_DURATION
         });
     }
 
@@ -626,6 +661,57 @@ impl<S: PeerDbStorage> PeerDb<S> {
         self.discouraged_addresses.remove(address);
     }
 
+    /// Record an offense of a peer at `address` with the given ban score.
+    ///
+    /// The scores accumulate within the `RECENT_OFFENSE_MEMORY_DURATION` window since the
+    /// last recorded offense (a stale record is replaced); the total accumulated score is
+    /// returned, so the caller can discourage the address once it reaches the threshold.
+    /// Peers are discouraged while connected, so this is only meant for the scores of
+    /// disconnected peers and for the offenses observed outside of connections (like
+    /// failed handshakes); see also `inherited_recent_offense_score`.
+    pub fn record_recent_offense(&mut self, address: BannableAddress, score: u32) -> u32 {
+        if score == 0 {
+            return 0;
+        }
+
+        let now = self.time_getter.get_time();
+        match self.recent_offenses.entry(address) {
+            Entry::Occupied(mut occupied) => {
+                let offense = occupied.get_mut();
+                let within_window =
+                    now.saturating_sub(offense.last_offense_time) <= RECENT_OFFENSE_MEMORY_DURATION;
+                offense.accumulated_score = if within_window {
+                    offense.accumulated_score.saturating_add(score)
+                } else {
+                    score
+                };
+                offense.last_offense_time = now;
+                offense.accumulated_score
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(RecentOffense {
+                    accumulated_score: score,
+                    last_offense_time: now,
+                });
+                score
+            }
+        }
+    }
+
+    /// Returns (a part of) the accumulated recent offense score of the address that a
+    /// newly established connection from this address should inherit, or 0 if there is no
+    /// fresh offense memory for it. See also `record_recent_offense`.
+    pub fn inherited_recent_offense_score(&self, address: &BannableAddress) -> u32 {
+        let now = self.time_getter.get_time();
+        self.recent_offenses.get(address).map_or(0, |offense| {
+            if now.saturating_sub(offense.last_offense_time) <= RECENT_OFFENSE_MEMORY_DURATION {
+                offense.accumulated_score / RECENT_OFFENSE_INHERITANCE_DIVISOR
+            } else {
+                0
+            }
+        })
+    }
+
     pub fn is_address_banned_or_discouraged(&self, address: &BannableAddress) -> bool {
         self.is_address_banned(address) || self.is_address_discouraged(address)
     }
@@ -672,6 +758,12 @@ pub trait PeerDbInterface {
     fn is_address_banned(&self, address: &BannableAddress) -> bool;
     fn is_address_discouraged(&self, address: &BannableAddress) -> bool;
 
+    /// See `PeerDb::record_recent_offense`
+    fn record_recent_offense(&mut self, address: BannableAddress, score: u32) -> u32;
+
+    /// See `PeerDb::inherited_recent_offense_score`
+    fn inherited_recent_offense_score(&self, address: &BannableAddress) -> u32;
+
     fn peer_discovered(&mut self, address: SocketAddress);
 
     fn address_data(&self, address: &SocketAddress) -> Option<&AddressData>;
@@ -685,6 +777,14 @@ impl<S: PeerDbStorage> PeerDbInterface for PeerDb<S> {
 
     fn is_address_discouraged(&self, address: &BannableAddress) -> bool {
         self.is_address_discouraged(address)
+    }
+
+    fn record_recent_offense(&mut self, address: BannableAddress, score: u32) -> u32 {
+        PeerDb::record_recent_offense(self, address, score)
+    }
+
+    fn inherited_recent_offense_score(&self, address: &BannableAddress) -> u32 {
+        PeerDb::inherited_recent_offense_score(self, address)
     }
 
     fn peer_discovered(&mut self, address: SocketAddress) {

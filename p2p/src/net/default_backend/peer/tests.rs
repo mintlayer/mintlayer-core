@@ -64,12 +64,6 @@ async fn expect_peer_info_received_event(
     }
 }
 
-// Same as expect_peer_info_received, but we don't care about the actual info.
-async fn expect_some_peer_info_received_event(peer_event_receiver: &mut mpsc::Receiver<PeerEvent>) {
-    let peer_event = peer_event_receiver.recv().await.unwrap();
-    assert_matches!(peer_event, PeerEvent::PeerInfoReceived(_));
-}
-
 async fn expect_sync_event(peer_event_receiver: &mut mpsc::Receiver<PeerEvent>) {
     let peer_event = peer_event_receiver.recv().await.unwrap();
     match peer_event {
@@ -311,11 +305,22 @@ where
             .is_ok()
     );
 
-    expect_some_peer_info_received_event(&mut peer_event_receiver).await;
-    expect_sync_event(&mut peer_event_receiver).await;
-
-    let common_protocol_version = handle.await.unwrap().unwrap();
-    assert_eq!(common_protocol_version.0, TEST_PROTOCOL_VERSION);
+    // A peer from a different network must be rejected as soon as the magic bytes are
+    // known, so its connection fails, the offense is reported, and neither
+    // `PeerInfoReceived` nor a handshake response (`HelloAck`) is sent.
+    let handshake_result = handle.await.unwrap();
+    assert!(matches!(
+        handshake_result,
+        Err(P2pError::ConnectionValidationFailed(
+            ConnectionValidationError::DifferentNetwork { .. }
+        ))
+    ));
+    assert_matches!(
+        peer_event_receiver.recv().await.unwrap(),
+        PeerEvent::MisbehavedOnHandshake { error: _ }
+    );
+    // No `PeerInfoReceived` (nor any other event) must have been sent before the rejection.
+    assert!(peer_event_receiver.try_recv().is_err());
 }
 
 #[tracing::instrument]

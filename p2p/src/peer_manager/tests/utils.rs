@@ -57,7 +57,7 @@ pub fn cmd_to_peer_man_msg(cmd: Command) -> (PeerId, PeerManagerMessage) {
 }
 
 pub async fn recv_command_advance_time(
-    cmd_receiver: &mut mpsc::UnboundedReceiver<Command>,
+    cmd_receiver: &mut mpsc::Receiver<Command>,
     time_getter: &BasicTestTimeGetter,
     advance_duration: Duration,
 ) -> Result<Command, mpsc::error::TryRecvError> {

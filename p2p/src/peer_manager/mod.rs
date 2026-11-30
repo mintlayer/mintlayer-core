@@ -547,18 +547,48 @@ where
         };
 
         if score < *self.p2p_config.ban_config.discouragement_threshold {
-            log::info!(
-                concat!(
-                    "Ignoring peer score adjustment on {} for peer at address {} ",
-                    "because the adjustment is below the threshold and will not have any effect ",
-                    "(adjustment: {}, reason: {}, threshold: {})"
-                ),
-                context,
-                peer_address,
-                score,
-                adjustment_reason,
-                *self.p2p_config.ban_config.discouragement_threshold
-            );
+            if self.is_whitelisted_node(peer_role, &peer_address) {
+                log::info!(
+                    concat!(
+                        "Ignoring peer score adjustment on {} for peer at address {} ",
+                        "because the peer is whitelisted (adjustment: {}, reason: {})"
+                    ),
+                    context,
+                    peer_address,
+                    score,
+                    adjustment_reason,
+                );
+            } else {
+                // A single sub-threshold offense doesn't have any immediate effect, but it
+                // is remembered, so that repeated offenses (e.g. rapid reconnect attempts
+                // after a misbehavior) accumulate into a discouragement instead of being
+                // reset over and over. See `PeerDb::record_recent_offense`.
+                let address = peer_address.as_bannable();
+                let accumulated = self.peerdb.record_recent_offense(address, score);
+                if accumulated >= *self.p2p_config.ban_config.discouragement_threshold {
+                    log::info!(
+                        "Discouraging peer at address {} after repeated offenses (accumulated score: {}, reason: {})",
+                        peer_address,
+                        accumulated,
+                        adjustment_reason,
+                    );
+                    self.discourage(address);
+                } else {
+                    log::info!(
+                        concat!(
+                            "Remembering a peer score adjustment on {} for peer at address {} ",
+                            "because the adjustment is below the threshold and has no immediate ",
+                            "effect (adjustment: {}, reason: {}, accumulated score: {}, threshold: {})"
+                        ),
+                        context,
+                        peer_address,
+                        score,
+                        adjustment_reason,
+                        accumulated,
+                        *self.p2p_config.ban_config.discouragement_threshold
+                    );
+                }
+            }
 
             return;
         }
@@ -1098,6 +1128,22 @@ where
             ADDR_RATE_BUCKET_SIZE,
         );
 
+        // Inherit (part of) the recent offenses of the peer's address, so that a rapid
+        // reconnect can't reset the ban score accumulated before the disconnection.
+        // See `PeerDb::record_recent_offense`.
+        let inherited_score = if self.is_whitelisted_node(peer_role, &peer_address) {
+            0
+        } else {
+            self.peerdb.inherited_recent_offense_score(&peer_address.as_bannable())
+        };
+        if inherited_score > 0 {
+            log::info!(
+                "Peer at address {:?} inherits the offense score {} from its recent reconnects",
+                peer_address,
+                inherited_score,
+            );
+        }
+
         let announced_addresses = RollingBloomFilter::new(
             PEER_ADDRESSES_ROLLING_BLOOM_FILTER_SIZE,
             PEER_ADDRESSES_ROLLING_BLOOM_FPP,
@@ -1117,7 +1163,7 @@ where
             peer_address,
             bind_address,
             peer_role,
-            score: 0,
+            score: inherited_score,
             sent_ping: None,
             ping_last: None,
             ping_min: None,
@@ -1325,6 +1371,23 @@ where
                     peer.peer_address,
                     Self::lock_rng(&self.rng).deref_mut(),
                 );
+            }
+
+            // Remember the peer's offenses for a while, so that a rapid reconnect from the
+            // same address can't reset its ban score. See `PeerDb::record_recent_offense`.
+            if peer.score > 0 && !self.is_whitelisted_node(peer.peer_role, &peer.peer_address) {
+                let address = peer.peer_address.as_bannable();
+                let accumulated = self.peerdb.record_recent_offense(address, peer.score);
+                if accumulated >= *self.p2p_config.ban_config.discouragement_threshold
+                    && !self.peerdb.is_address_discouraged(&address)
+                {
+                    log::info!(
+                        "Discouraging peer at address {:?} after repeated offenses (accumulated score: {})",
+                        peer.peer_address,
+                        accumulated,
+                    );
+                    self.discourage(address);
+                }
             }
 
             if let Some(PendingDisconnect {

@@ -61,7 +61,7 @@ use crate::{
         sync_status::PeerBlockSyncStatus,
     },
     types::peer_id::PeerId,
-    utils::oneshot_nofail,
+    utils::{oneshot_nofail, rate_limiter::RateLimiter},
 };
 
 use super::fork_download_budget::ForkDownloadBudget;
@@ -110,6 +110,18 @@ pub struct PeerBlockSyncManager<T: NetworkingService> {
     /// this, a deferred list would never be fetched unless the peer re-announces, which
     /// cannot be relied upon (e.g. a quiet upstream).
     fork_budget_retry_at: Option<Time>,
+    /// A per-peer token bucket limiting the amount of header and block data served to the
+    /// peer in response to its requests.
+    ///
+    /// The purpose is to prevent bandwidth amplification (a tiny request yields a much
+    /// larger response) and the associated egress memory growth caused by peers that spam
+    /// requests without reading the responses. The bucket starts full and its parameters
+    /// (`sync_serving_bucket_size`, `sync_serving_refill_rate`, `sync_serving_block_cost`
+    /// protocol config values) are generous enough for any honest peer, so exceeding the
+    /// limit is a punishable offense (see `ProtocolError::SyncServingRateLimitExceeded`).
+    /// Each served header costs one token; each served block costs
+    /// `sync_serving_block_cost` tokens.
+    sync_serve_rate_limiter: RateLimiter,
 }
 
 /// How often the block sync manager checks whether a fork download budget retry is due.
@@ -162,6 +174,13 @@ where
             *p2p_config.protocol_config.fork_download_refill_interval,
             time_getter.get_time(),
         );
+        let sync_serving_bucket_size = *p2p_config.protocol_config.sync_serving_bucket_size;
+        let sync_serve_rate_limiter = RateLimiter::new(
+            time_getter.get_time(),
+            f64::from(*p2p_config.protocol_config.sync_serving_refill_rate),
+            sync_serving_bucket_size,
+            sync_serving_bucket_size,
+        );
         Self {
             id: id.into(),
             chain_config,
@@ -188,6 +207,7 @@ where
             fork_download_budget,
             consecutive_known_full_header_lists: 0,
             fork_budget_retry_at: None,
+            sync_serve_rate_limiter,
         }
     }
 
@@ -556,6 +576,19 @@ where
         // all headers that were available at the moment.
         self.have_sent_all_headers = headers.len() < header_count_limit;
 
+        // Meter the served data to bound the amplification a request-spamming peer can cause.
+        // See `sync_serve_rate_limiter` for details.
+        let served_weight = u32::try_from(headers.len()).expect("The header count fits u32");
+        if served_weight > 0
+            && !self
+                .sync_serve_rate_limiter
+                .accept_weighted(self.time_getter.get_time(), served_weight)
+        {
+            return Err(P2pError::ProtocolError(
+                ProtocolError::SyncServingRateLimitExceeded(served_weight),
+            ));
+        }
+
         self.send_headers(HeaderList::new(headers))
     }
 
@@ -647,6 +680,20 @@ where
 
         // Note: we've already checked that the total number of elements in the queue
         // won't exceed max_request_blocks_count.
+        // Meter the requested data to bound the amplification a request-spamming peer can
+        // cause. See `sync_serve_rate_limiter` for details.
+        let requested_weight = u32::try_from(block_ids.len())
+            .expect("The block request size is limited")
+            .saturating_mul(*self.p2p_config.protocol_config.sync_serving_block_cost);
+        if !self
+            .sync_serve_rate_limiter
+            .accept_weighted(self.time_getter.get_time(), requested_weight)
+        {
+            return Err(P2pError::ProtocolError(
+                ProtocolError::SyncServingRateLimitExceeded(requested_weight),
+            ));
+        }
+
         // TODO: we might want to overwrite the queue here instead of extending it, see
         // https://github.com/mintlayer/mintlayer-core/issues/1324
         // But note that it will complicate the requesting part, which will have to maintain

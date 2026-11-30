@@ -75,7 +75,7 @@ fn validate_services(#[case] seed: Seed) {
             custom_disconnection_reason_for_banning: Default::default(),
         });
 
-        let (cmd_sender, _cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd_sender, _cmd_receiver) = tokio::sync::mpsc::channel(1024);
         let (_conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (_peer_mgr_event_sender, peer_mgr_event_receiver) =
             tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();

@@ -21,7 +21,11 @@ use tokio::{
 };
 
 use chainstate::ban_score::BanScore;
-use common::{chain::ChainConfig, primitives::time::Time, time_getter::TimeGetter};
+use common::{
+    chain::{ChainConfig, config::MagicBytes},
+    primitives::time::Time,
+    time_getter::TimeGetter,
+};
 use logging::log;
 use networking::transport::{MessageReader, MessageWriter, PeerStream};
 use p2p_types::{peer_address::PeerAddress, services::Services};
@@ -76,6 +80,22 @@ impl HandshakeHandler {
             node_protocol_version,
             time_getter,
         }
+    }
+
+    /// Check that the peer's network magic bytes match ours.
+    fn validate_network_magic(
+        peer_network: &MagicBytes,
+        chain_config: &ChainConfig,
+    ) -> crate::Result<()> {
+        let our_network = *chain_config.magic_bytes();
+        utils::ensure!(
+            peer_network == &our_network,
+            P2pError::ConnectionValidationFailed(ConnectionValidationError::DifferentNetwork {
+                our_network,
+                their_network: *peer_network,
+            }),
+        );
+        Ok(())
     }
 
     fn validate_peer_time(
@@ -189,6 +209,13 @@ impl HandshakeHandler {
                     return Err(P2pError::ProtocolError(ProtocolError::HandshakeExpected));
                 };
 
+                // Reject a foreign-network peer as soon as the magic bytes are known, i.e.
+                // before any handshake response (like `HelloAck`) is sent to it. The same
+                // check exists in the peer manager's connection validation, but it happens
+                // after this handshake, meaning the peer would receive a full `HelloAck`
+                // before being rejected.
+                Self::validate_network_magic(&network, &self.chain_config)?;
+
                 let common_protocol_version = self
                     .validate_handshake(
                         init_time,
@@ -290,6 +317,9 @@ impl HandshakeHandler {
                         return Err(P2pError::ProtocolError(ProtocolError::HandshakeExpected));
                     }
                 };
+
+                // See the comment in the inbound branch above.
+                Self::validate_network_magic(&network, &self.chain_config)?;
 
                 let common_protocol_version = self
                     .validate_handshake(

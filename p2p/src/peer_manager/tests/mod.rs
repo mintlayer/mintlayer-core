@@ -29,7 +29,7 @@ use std::{sync::Arc, time::Duration};
 
 use tokio::{
     sync::{
-        mpsc::{self, UnboundedReceiver, UnboundedSender},
+        mpsc::{self, Receiver, UnboundedSender},
         oneshot,
     },
     time::timeout,
@@ -160,11 +160,12 @@ pub fn make_standalone_peer_manager(
     PeerManager<TcpNetworkingService, impl PeerDbStorage>,
     mpsc::UnboundedSender<ConnectivityEvent>,
     mpsc::UnboundedSender<PeerManagerEvent>,
-    mpsc::UnboundedReceiver<Command>,
+    mpsc::Receiver<Command>,
     mpsc::UnboundedReceiver<PeerManagerNotification>,
 ) {
-    let (cmd_sender, cmd_receiver) = mpsc::unbounded_channel();
     let (conn_event_sender, conn_event_receiver) = mpsc::unbounded_channel();
+    // The capacity mirrors BACKEND_CMD_CHAN_BUF_SIZE used by the real backend.
+    let (cmd_sender, cmd_receiver) = mpsc::channel(1024);
     let (peer_mgr_event_sender, peer_mgr_event_receiver) =
         mpsc::unbounded_channel::<PeerManagerEvent>();
     let connectivity_handle = ConnectivityHandle::<TcpNetworkingService>::new(
@@ -243,7 +244,7 @@ async fn send_and_sync(
     peer_id: PeerId,
     message: PeerManagerMessage,
     conn_event_sender: &UnboundedSender<ConnectivityEvent>,
-    cmd_receiver: &mut UnboundedReceiver<Command>,
+    cmd_receiver: &mut Receiver<Command>,
     rng: &mut impl Rng,
 ) {
     conn_event_sender

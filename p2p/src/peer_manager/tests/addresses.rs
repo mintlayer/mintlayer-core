@@ -20,7 +20,7 @@ use std::{
 };
 
 use rstest::rstest;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, error::TryRecvError};
+use tokio::sync::mpsc::{Receiver, UnboundedSender, error::TryRecvError};
 
 use common::{
     chain::{self, ChainConfig, config},
@@ -171,7 +171,7 @@ fn test_addr_list_handling_inbound(#[case] seed: Seed) {
     let bind_address = TestTransportTcp::make_address().into();
     let chain_config = Arc::new(config::create_unit_test_config());
     let p2p_config = Arc::new(test_p2p_config());
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (_conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (_peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -263,7 +263,7 @@ fn test_addr_list_handling_outbound(#[case] seed: Seed) {
     let bind_address = TestTransportTcp::make_address().into();
     let chain_config = Arc::new(config::create_unit_test_config());
     let p2p_config = Arc::new(test_p2p_config());
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (_conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (_peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -378,7 +378,7 @@ async fn resend_own_addresses(#[case] seed: Seed) {
 
     let chain_config = Arc::new(config::create_unit_test_config());
     let p2p_config = Arc::new(test_p2p_config());
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (_conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (_peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -493,7 +493,7 @@ async fn connect_to_predefined_address_if_dns_seed_is_empty(#[case] seed: Seed) 
     );
 
     let p2p_config = Arc::new(test_p2p_config());
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -562,7 +562,7 @@ async fn dont_connect_to_predefined_address_if_dns_seed_is_non_empty(#[case] see
     );
 
     let p2p_config = Arc::new(test_p2p_config());
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -636,7 +636,7 @@ async fn connect_to_predefined_address_if_dns_seed_returned_bogus_address(#[case
     );
 
     let p2p_config = Arc::new(test_p2p_config());
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -738,7 +738,7 @@ async fn dont_use_dns_seed_if_connections_exist(#[case] seed: Seed) {
         backend_config: Default::default(),
         custom_disconnection_reason_for_banning: Default::default(),
     });
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -808,7 +808,7 @@ async fn dont_use_dns_seed_if_connections_exist(#[case] seed: Seed) {
 }
 
 async fn recv_command_advance_time(
-    cmd_receiver: &mut UnboundedReceiver<Command>,
+    cmd_receiver: &mut Receiver<Command>,
     time_getter: &BasicTestTimeGetter,
 ) -> Result<Command, TryRecvError> {
     super::utils::recv_command_advance_time(
@@ -821,7 +821,7 @@ async fn recv_command_advance_time(
 
 async fn accept_outbound_connection(
     conn_event_sender: &UnboundedSender<ConnectivityEvent>,
-    cmd_receiver: &mut UnboundedReceiver<Command>,
+    cmd_receiver: &mut Receiver<Command>,
     peer_address: &SocketAddress,
     local_bind_address: &SocketAddress,
     chain_config: &ChainConfig,

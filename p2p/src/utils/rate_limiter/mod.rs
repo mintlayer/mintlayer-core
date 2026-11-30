@@ -53,12 +53,22 @@ impl RateLimiter {
     /// # Arguments
     /// `now` - Current time
     pub fn accept(&mut self, now: Time) -> bool {
+        self.accept_weighted(now, 1)
+    }
+
+    /// Check if a request with the given token cost is within the allowed rate at the current
+    /// time (updating the state)
+    ///
+    /// # Arguments
+    /// `now` - Current time
+    /// `weight` - The token cost of the request
+    pub fn accept_weighted(&mut self, now: Time, weight: u32) -> bool {
         let seconds = (now - self.last_time).unwrap_or_default().as_secs_f64();
         self.last_time = now;
         self.tokens = f64::min(self.tokens + self.rate * seconds, self.bucket.into());
-        // Use a value slightly less than 1.0 to account for f64 rounding errors (makes unit testing easier)
-        if self.tokens >= 0.99999 {
-            self.tokens -= 1.0;
+        // Use a value slightly less than the cost to account for f64 rounding errors (makes unit testing easier)
+        if self.tokens >= f64::from(weight) - 0.00001 {
+            self.tokens -= f64::from(weight);
             true
         } else {
             false
