@@ -60,6 +60,18 @@ use crate::{
 
 use super::types::{CategorizedMessage, HandshakeNonce, Message, can_send_will_disconnect};
 
+/// The capacity of the queue of messages waiting to be written to the peer's socket.
+///
+/// This bounds the amount of data the node buffers for a peer (every queued message can
+/// be as large as the maximum message size; in practice such messages are mostly block
+/// responses). When the queue is full, the peer task awaits its capacity, so the
+/// resulting backpressure throttles the message producers (e.g. block serving) to the
+/// rate at which the peer reads from its socket, instead of buffering messages
+/// indefinitely or punishing a peer that is merely slow. A peer that stops reading from
+/// its socket altogether is punished by the socket write timeout instead (see
+/// `writer_loop`).
+pub(crate) const WRITER_MSG_QUEUE_CAPACITY: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionInfo {
     Inbound,
@@ -107,7 +119,7 @@ pub struct Peer<T: TransportSocket> {
     peer_event_sender: mpsc::Sender<PeerEvent>,
 
     /// Channel receiver for receiving events from Backend.
-    backend_event_receiver: mpsc::UnboundedReceiver<BackendEvent>,
+    backend_event_receiver: mpsc::Receiver<BackendEvent>,
 
     /// The protocol version that this node is running. Normally this will be
     /// equal to default_networking_service::PREFERRED_PROTOCOL_VERSION, but it can be
@@ -133,7 +145,7 @@ where
         p2p_config: Arc<P2pConfig>,
         socket: T::Stream,
         peer_event_sender: mpsc::Sender<PeerEvent>,
-        backend_event_receiver: mpsc::UnboundedReceiver<BackendEvent>,
+        backend_event_receiver: mpsc::Receiver<BackendEvent>,
         node_protocol_version: ProtocolVersion,
         time_getter: TimeGetter,
         observer: Option<Arc<dyn BackendObserver + Send + Sync>>,
@@ -257,7 +269,7 @@ where
         // received from the peer.
         let mut sync_message_received = false;
 
-        let (writer_cmd_sender, writer_cmd_receiver) = unbounded_channel();
+        let (writer_cmd_sender, writer_cmd_receiver) = mpsc::channel(WRITER_MSG_QUEUE_CAPACITY);
         let (writer_event_sender, mut writer_event_receiver) = unbounded_channel();
         let writer_join_handle = spawn_writer(
             Arc::clone(&p2p_config),
@@ -286,15 +298,28 @@ where
                     },
                     BackendEvent::SendMessage(message) => {
                         let message_tag: MessageTag = (&*message).into();
-                        let send_result = writer_cmd_sender.send(WriterCommand::SendMessage(message));
-                        if send_result.is_err() {
+                        // Note: await the queue capacity instead of failing on a full queue,
+                        // so that the backpressure throttles the message producers (e.g.
+                        // block serving) to the rate at which the peer reads from its socket.
+                        // Punishing the peer here would penalize honest peers with slow
+                        // links, because the queue bounds the number of buffered messages,
+                        // not the time it takes to drain it. A peer that doesn't read from
+                        // its socket at all is punished by the socket write timeout instead
+                        // (see `writer_loop`).
+                        if writer_cmd_sender
+                            .send(WriterCommand::SendMessage(message))
+                            .await
+                            .is_err()
+                        {
+                            // The writer task closes its command channel only after sending
+                            // its final event, so the event has already been buffered; handle
+                            // it just like the `writer_event_receiver` branch below does.
                             log::debug!(
-                                "Socket writer task already closed when trying to send a message with tag {:?}",
-                                message_tag
+                                "Socket writer task already closed when trying to send a message with tag {message_tag:?}"
                             );
-                            connection_end = Some(ConnectionEnd::local(format!(
-                                "socket writer task already closed when trying to send a message with tag {message_tag:?}"
-                            )));
+                            let event = writer_event_receiver.recv().await;
+                            connection_end =
+                                Some(handle_writer_event(event, &peer_event_sender).await);
                             break None;
                         }
                     },
@@ -306,31 +331,8 @@ where
                     },
                 },
                 event = writer_event_receiver.recv() => {
-                    match event {
-                        Some(WriterEvent::WriterClosed(result)) => {
-                            match result {
-                                Err(err) => {
-                                    connection_end = Some(ConnectionEnd::from_p2p_error(&err));
-                                }
-                                Ok(()) => {
-                                    // Note: this shouldn't really happen.
-                                    log::warn!("Socket writer task closed without disconnection request");
-                                    connection_end = Some(ConnectionEnd::local(
-                                        "socket writer task closed without disconnection request",
-                                    ));
-                                }
-                            }
-                            break None;
-                        },
-                        None => {
-                            // Note: this can happen if the writer task has panicked.
-                            log::warn!("Socket writer task closed unexpectedly");
-                            connection_end = Some(ConnectionEnd::local(
-                                "socket writer task closed unexpectedly",
-                            ));
-                            break None;
-                        },
-                    }
+                    connection_end = Some(handle_writer_event(event, &peer_event_sender).await);
+                    break None;
                 }
                 event = socket_reader.recv(), if sync_msg_senders_opt.is_some() => match event {
                     Ok(message) => {
@@ -382,7 +384,7 @@ where
         };
 
         if let Some(disconnection_reason) = reason_for_explicit_disconnect {
-            let send_result = writer_cmd_sender.send(WriterCommand::Disconnect {
+            let send_result = writer_cmd_sender.try_send(WriterCommand::Disconnect {
                 reason: disconnection_reason,
             });
             match send_result {
@@ -409,7 +411,11 @@ where
                     }
                 }
                 Err(_) => {
-                    log::debug!("Socket writer task already closed when trying to disconnect");
+                    // Note: this can happen both because the writer task has already closed and
+                    // because its queue is full (in which case sending the disconnection request
+                    // would only add to the backlog of unread messages), so just skip the polite
+                    // disconnection; the writer task is aborted below either way.
+                    log::debug!("Cannot send the disconnection request to the socket writer task");
                 }
             }
         }
@@ -558,6 +564,43 @@ fn log_connection_closed(
     );
 }
 
+/// Handle the final (and only) event of the socket writer task.
+///
+/// A writer failure can be the peer's fault (e.g. it may have stopped reading from its
+/// socket, making the write time out), so the peer's misbehavior is reported if the
+/// error carries a ban score. The returned value describes how the connection ended.
+async fn handle_writer_event(
+    event: Option<WriterEvent>,
+    peer_event_sender: &mpsc::Sender<PeerEvent>,
+) -> ConnectionEnd {
+    match event {
+        Some(WriterEvent::WriterClosed(Err(err))) => {
+            let ban_score = err.ban_score();
+            if ban_score > 0 {
+                log::debug!("Socket writer task failed: {err} (ban score: {ban_score})");
+                if peer_event_sender
+                    .send(PeerEvent::Misbehaved { error: err.clone() })
+                    .await
+                    .is_err()
+                {
+                    log::warn!("Cannot send PeerEvent::Misbehaved");
+                }
+            }
+            ConnectionEnd::from_p2p_error(&err)
+        }
+        Some(WriterEvent::WriterClosed(Ok(()))) => {
+            // Note: this shouldn't really happen.
+            log::warn!("Socket writer task closed without disconnection request");
+            ConnectionEnd::local("socket writer task closed without disconnection request")
+        }
+        None => {
+            // Note: this can happen if the writer task has panicked.
+            log::warn!("Socket writer task closed unexpectedly");
+            ConnectionEnd::local("socket writer task closed unexpectedly")
+        }
+    }
+}
+
 async fn maybe_send_will_disconnect<S: PeerStream>(
     reason: Option<DisconnectionReason>,
     peer_protocol_version: ProtocolVersion,
@@ -591,7 +634,7 @@ fn spawn_writer<S: PeerStream + 'static>(
     peer_id: PeerId,
     common_protocol_version: SupportedProtocolVersion,
     socket_writer: MessageWriter<S, Message>,
-    cmd_receiver: mpsc::UnboundedReceiver<WriterCommand>,
+    cmd_receiver: mpsc::Receiver<WriterCommand>,
     event_sender: mpsc::UnboundedSender<WriterEvent>,
     observer: Option<Arc<dyn BackendObserver + Send + Sync>>,
 ) -> JoinHandle<()> {
@@ -621,7 +664,7 @@ async fn writer_loop<S: PeerStream>(
     peer_id: PeerId,
     common_protocol_version: SupportedProtocolVersion,
     mut socket_writer: MessageWriter<S, Message>,
-    mut cmd_receiver: mpsc::UnboundedReceiver<WriterCommand>,
+    mut cmd_receiver: mpsc::Receiver<WriterCommand>,
     observer: Option<Arc<dyn BackendObserver + Send + Sync>>,
 ) -> crate::Result<()> {
     while let Some(cmd) = cmd_receiver.recv().await {

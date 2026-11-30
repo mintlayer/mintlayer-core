@@ -71,6 +71,7 @@ use crate::{
         },
     },
     types::peer_id::PeerId,
+    types::socket_address::SocketAddress,
 };
 
 use self::chainstate_handle::ChainstateHandle;
@@ -279,12 +280,14 @@ where
     }
 
     /// Starts a task for the new peer.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_peer(
         &mut self,
         peer_id: PeerId,
         common_services: Services,
         direction: ConnectionDirection,
         _protocol_version: SupportedProtocolVersion,
+        remote_address: SocketAddress,
         block_sync_msg_receiver: Receiver<BlockSyncMessage>,
         transaction_sync_msg_receiver: Receiver<TransactionSyncMessage>,
     ) {
@@ -330,6 +333,7 @@ where
             MpscUnboundedSenderWithId::new(peer_id, self.tx_mgr_notification_sender.clone()),
             self.time_getter.clone(),
             self.monotonic_time_getter.clone(),
+            remote_address,
             self.observer.clone(),
         );
 
@@ -496,6 +500,7 @@ where
                 common_services,
                 direction,
                 protocol_version,
+                address,
                 block_sync_msg_receiver,
                 transaction_sync_msg_receiver,
             } => self.register_peer(
@@ -503,6 +508,7 @@ where
                 common_services,
                 direction,
                 protocol_version,
+                address,
                 block_sync_msg_receiver,
                 transaction_sync_msg_receiver,
             ),

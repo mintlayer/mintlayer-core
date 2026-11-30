@@ -95,6 +95,28 @@ make_config_setting!(
     std::time::Duration::from_secs(600)
 );
 
+// The constants below define the per-peer token bucket that limits the amount of header and
+// block data this node serves in response to the peers' HeaderListRequest and BlockListRequest
+// messages. The purpose is to stop bandwidth amplification and egress memory growth caused by
+// peers that spam such requests without reading the responses (a request costs the peer almost
+// nothing, while the response can be orders of magnitude larger). One token roughly represents
+// one served header (a few hundred bytes); a served block costs `SyncServingBlockCost` tokens,
+// since blocks are typically orders of magnitude larger than headers.
+//
+// With the default values, a peer can instantly receive up to 2000 blocks or 200000 headers
+// (`SyncServingBucketSize`) and then up to 100 blocks or 10000 headers per second
+// (`SyncServingRefillRate`) on a sustained basis. These amounts are far above the needs of
+// honest synchronization (a peer can only request data it intends to store, and its own
+// processing limits its request rate). Once the budget is exhausted, further responses are
+// delayed (paced) until enough budget accrues, which throttles peers that honestly
+// synchronize faster than the refill rate instead of punishing them, while still bounding
+// the sustained serving rate. Only a request whose serving weight exceeds the whole bucket
+// can never be served; it's refused with a ban score, eventually leading to the peer's
+// discouragement.
+make_config_setting!(SyncServingBucketSize, u32, 200_000);
+make_config_setting!(SyncServingRefillRate, u32, 10_000);
+make_config_setting!(SyncServingBlockCost, u32, 100);
+
 /// Protocol configuration. These values are supposed to be modified in tests only.
 ///
 /// Note that there are basically two kinds of values here:
@@ -127,4 +149,12 @@ pub struct ProtocolConfig {
     pub max_fork_downloads_per_peer: ForkDownloadLimit,
     /// How often the per-peer fork download budget is refilled.
     pub fork_download_refill_interval: ForkDownloadRefillInterval,
+    /// The size of the per-peer token bucket limiting the amount of header and block data
+    /// served in response to the peers' requests. See the explanation of the
+    /// `SyncServing*` settings above.
+    pub sync_serving_bucket_size: SyncServingBucketSize,
+    /// How many tokens of served header/block data per second a peer earns back.
+    pub sync_serving_refill_rate: SyncServingRefillRate,
+    /// The token cost of serving a single block. Serving a header costs 1 token.
+    pub sync_serving_block_cost: SyncServingBlockCost,
 }

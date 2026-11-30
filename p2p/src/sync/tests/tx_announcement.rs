@@ -55,7 +55,9 @@ use crate::{
     sync::{
         UNCONFIRMED_TX_REQUEUE_MAX_DELAY,
         peer::requested_transactions::REQUESTED_TX_EXPIRY_PERIOD,
-        peer::transaction_manager::TX_RELAY_DELAY_INTERVAL_OUTBOUND,
+        peer::transaction_manager::{
+            TX_RELAY_DELAY_INTERVAL_OUTBOUND, UNSOLICITED_TX_RESPONSES_INITIAL_TOKENS,
+        },
         tests::helpers::{PeerManagerEventDesc, SyncManagerNotification, TestNode, TestPeer},
     },
     test_helpers::{for_each_protocol_version, test_p2p_config},
@@ -378,6 +380,104 @@ async fn duplicated_announcement(#[case] seed: Seed) {
         node.assert_no_peer_manager_event().await;
         // Still, the node shouldn't react to this announcement.
         node.assert_no_sync_message().await;
+
+        node.join_subsystem_manager().await;
+    })
+    .await;
+}
+
+// Unsolicited transaction responses are tolerated at a low rate, but a flood of them
+// accrues ban score, eventually leading to the peer's discouragement.
+#[tracing::instrument(skip(seed))]
+#[rstest::rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsolicited_transaction_response_flood(#[case] seed: Seed) {
+    for_each_protocol_version(|protocol_version| async move {
+        let mut rng = test_utils::random::make_seedable_rng(seed);
+
+        let chain_config = Arc::new(create_unit_test_config());
+        let mut tf = TestFramework::builder(&mut rng)
+            .with_chain_config(chain_config.as_ref().clone())
+            .build();
+        // Process a block to finish the initial block download.
+        tf.make_block_builder().build_and_process(&mut rng).unwrap().unwrap();
+
+        let p2p_config = Arc::new(test_p2p_config());
+        let mut node = TestNode::builder(protocol_version)
+            .with_chain_config(Arc::clone(&chain_config))
+            .with_p2p_config(Arc::clone(&p2p_config))
+            .with_chainstate(tf.into_chainstate())
+            .build()
+            .await;
+
+        let peer = node.connect_peer(PeerId::new(), protocol_version).await;
+
+        let unsolicited_id = |counter: u32| {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[0..4].copy_from_slice(&counter.to_le_bytes());
+            let id: Id<Transaction> = common::primitives::H256(id_bytes).into();
+            id
+        };
+
+        // Unsolicited responses are tolerated up to the initial budget of the rate
+        // limiter (the first response below also covers the sporadic unsolicited response
+        // case) and none of them accrues ban score.
+        let tolerated_count = UNSOLICITED_TX_RESPONSES_INITIAL_TOKENS;
+        for counter in 1..=tolerated_count {
+            peer.send_transaction_sync_message(TransactionSyncMessage::TransactionResponse(
+                TransactionResponse::NotFound(unsolicited_id(counter)),
+            ))
+            .await;
+        }
+
+        // Flush barrier: the peer's messages are processed in order, so the node asking for
+        // this extra announcement proves all the responses above have been handled.
+        let barrier_tx = transaction_with_amount(&mut rng, chain_config.genesis_block_id(), 1);
+        let barrier_tx_id = barrier_tx.transaction().get_id();
+        peer.send_transaction_sync_message(TransactionSyncMessage::NewTransaction(barrier_tx_id))
+            .await;
+        let (_, message) = node.get_sent_transaction_sync_message().await;
+        assert_eq!(
+            message,
+            TransactionSyncMessage::TransactionRequest(barrier_tx_id)
+        );
+
+        node.assert_no_peer_manager_event().await;
+
+        // The next unsolicited response crosses the tolerated rate and accrues ban score.
+        let punished_tx_id = unsolicited_id(tolerated_count + 1);
+        peer.send_transaction_sync_message(TransactionSyncMessage::TransactionResponse(
+            TransactionResponse::NotFound(punished_tx_id),
+        ))
+        .await;
+
+        let (adjusted_peer, score) = node.receive_adjust_peer_score_event().await;
+        assert_eq!(peer.get_id(), adjusted_peer);
+        assert_eq!(
+            score,
+            P2pError::ProtocolError(ProtocolError::UnsolicitedTransactionResponse(
+                punished_tx_id
+            ))
+            .ban_score()
+        );
+
+        // Flush barrier: proves the punished response above has been fully handled.
+        // Note: a tx with a different amount is used, so that this announcement isn't
+        // considered a duplicate of the previous one.
+        let barrier_tx2 = transaction_with_amount(&mut rng, chain_config.genesis_block_id(), 2);
+        let barrier_tx2_id = barrier_tx2.transaction().get_id();
+        peer.send_transaction_sync_message(TransactionSyncMessage::NewTransaction(barrier_tx2_id))
+            .await;
+        let (_, message) = node.get_sent_transaction_sync_message().await;
+        assert_eq!(
+            message,
+            TransactionSyncMessage::TransactionRequest(barrier_tx2_id)
+        );
+
+        node.assert_no_peer_manager_event().await;
+        node.assert_no_error().await;
 
         node.join_subsystem_manager().await;
     })

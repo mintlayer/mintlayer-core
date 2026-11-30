@@ -314,7 +314,7 @@ fn manual_ban_overrides_whitelisting(#[case] seed: Seed) {
 
     let chain_config = Arc::new(config::create_unit_test_config());
     let p2p_config = Arc::new(p2p_config_with_whitelisted(vec![address_1.ip_addr()]));
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (_conn_sender, conn_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (_peer_sender, peer_receiver) = tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
     let time_getter = BasicTestTimeGetter::new();

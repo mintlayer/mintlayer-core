@@ -39,7 +39,7 @@ use crate::{
     },
     tx_accumulator::{PackingStrategy, TransactionAccumulator},
     tx_options::{TxOptions, TxTrustPolicy},
-    tx_origin::{RemoteTxOrigin, TxOrigin},
+    tx_origin::TxOrigin,
 };
 
 use p2p_types::peer_id::PeerId;
@@ -250,7 +250,7 @@ impl<M> Mempool<M> {
         match &mut self.0 {
             MempoolState::InIbd(_) => {}
             MempoolState::AfterIbd(state) => {
-                state.orphans.remove_by_origin(RemoteTxOrigin::new(peer_id));
+                state.orphans.remove_by_peer_id(peer_id);
                 state.work_queue.remove_peer(peer_id);
             }
         }
@@ -783,7 +783,9 @@ impl<'a> TxFinalizer<'a> {
         }
 
         // Keep any single remote peer from filling the shared orphan pool and starving other
-        // peers' orphans out of it. Outbound (node-selected) peers get a larger share. Same as
+        // peers' orphans out of it. Inbound connections from one IP address count as one peer
+        // here (their origins share one key), so opening fresh connections cannot multiply a
+        // peer's share of the pool. Outbound (node-selected) peers get a larger share. Same as
         // the local check above, resubmissions of already-parked transactions bypass the
         // capacity check so that they keep yielding the idempotent `InOrphanPoolDuplicate`
         // status instead of an error.

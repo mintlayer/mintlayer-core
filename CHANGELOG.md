@@ -131,6 +131,12 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
       every entry and has a new encoding: a node and a wallet built from different sides
       of this change fail to decode each other's search data with an opaque decode
       error.
+    - p2p: the data served in response to block and header requests is metered per peer:
+      requests beyond the serving budget are served once the budget refills (throttled,
+      not punished), and only a request that exceeds the whole budget bucket is refused
+      with a ban score. A peer that stops reading from its socket is punished and
+      disconnected when the node's socket writes to it time out, and a peer whose egress
+      backlog exceeds the pipeline capacity is disconnected without punishment.
 
   - Node CLI:
     - the help text now documents the accepted values and defaults of the constrained

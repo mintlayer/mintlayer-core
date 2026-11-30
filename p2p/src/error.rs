@@ -64,6 +64,14 @@ pub enum ProtocolError {
     DuplicatedTransactionAnnouncement(Id<Transaction>),
     #[error("Announced too many transactions (limit is {0})")]
     TransactionAnnouncementLimitExceeded(usize),
+    #[error(
+        "The serving weight {0} of the request exceeds the whole serving budget bucket, so it can never be served (see the SyncServing* protocol config values)"
+    )]
+    SyncServingRateLimitExceeded(u32),
+    #[error("A peer sent an unsolicited transaction response ({0})")]
+    UnsolicitedTransactionResponse(Id<Transaction>),
+    #[error("A peer requested blocks while this node is in initial block download")]
+    BlockRequestDuringInitialBlockDownload,
 }
 
 /// Peer state errors (Errors either for an individual peer or for the [`PeerManager`](crate::peer_manager::PeerManager))
@@ -270,7 +278,10 @@ pub fn networking_error_ban_score(err: &NetworkingError) -> u32 {
         NetworkingError::NoiseHandshakeError(_) => 0,
         NetworkingError::ProxyError(_) => 0,
         NetworkingError::ChannelTransportError(_) => 0,
-        NetworkingError::SocketWriteTimedOut => 0,
+        // A timed out socket write normally means a peer that doesn't read from its socket,
+        // so it's a punishable offense. The score is low enough to tolerate an occasional
+        // timeout caused by a flaky network.
+        NetworkingError::SocketWriteTimedOut => 20,
     }
 }
 
@@ -302,6 +313,9 @@ impl BanScore for ProtocolError {
             ProtocolError::AddressListLimitExceeded => 100,
             ProtocolError::DuplicatedTransactionAnnouncement(_) => 20,
             ProtocolError::TransactionAnnouncementLimitExceeded(_) => 20,
+            ProtocolError::SyncServingRateLimitExceeded(_) => 20,
+            ProtocolError::UnsolicitedTransactionResponse(_) => 20,
+            ProtocolError::BlockRequestDuringInitialBlockDownload => 20,
         }
     }
 }
@@ -318,10 +332,13 @@ impl BanScore for SyncError {
 impl BanScore for ConnectionValidationError {
     fn ban_score(&self) -> u32 {
         match self {
-            // TODO: should UnsupportedProtocol and DifferentNetwork have 100 ban score instead?
+            // TODO: should UnsupportedProtocol have a 100 ban score instead?
+            // DifferentNetwork has a small non-zero score, so that repeated connection
+            // attempts of a foreign-network peer accumulate into a discouragement (its
+            // score is accrued on each such attempt).
             ConnectionValidationError::UnsupportedProtocol { .. } => 0,
             ConnectionValidationError::TimeDiff { .. } => 0,
-            ConnectionValidationError::DifferentNetwork { .. } => 0,
+            ConnectionValidationError::DifferentNetwork { .. } => 10,
             ConnectionValidationError::TooManyInboundPeersAndThisOneIsDiscouraged => 0,
             ConnectionValidationError::TooManyInboundPeersAndCannotEvictAnyone => 0,
             ConnectionValidationError::AddressBanned { .. } => 0,

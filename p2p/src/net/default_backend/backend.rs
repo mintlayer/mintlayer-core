@@ -21,7 +21,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use futures::{FutureExt, future::BoxFuture, never::Never, stream::FuturesUnordered};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, mpsc::error::TrySendError, oneshot},
     time::timeout,
 };
 use tokio_stream::{StreamExt, StreamMap, wrappers::ReceiverStream};
@@ -81,12 +81,23 @@ const BLOCK_SYNC_MSG_CHAN_BUF_SIZE: usize = 100;
 const TRANSACTION_SYNC_MSG_CHAN_BUF_SIZE: usize = 1000;
 const PEER_EVENT_CHAN_BUF_SIZE: usize = 1000;
 
+/// The capacity of the per-peer channel through which the backend sends events to the peer's
+/// task.
+///
+/// Together with the bounded command channel in `default_networking_service.rs` and the
+/// bounded socket writer queue in `peer/mod.rs`, this bounds the amount of memory that can
+/// be consumed by the messages waiting to be sent to a single peer. The peer's task consumes
+/// events continuously (it never blocks on delivering them further), so the channel only
+/// absorbs short bursts of events; if it's ever full, the peer is treated as a slow reader:
+/// it's penalized and disconnected instead of being buffered indefinitely.
+const BACKEND_PEER_EVENT_CHAN_BUF_SIZE: usize = 128;
+
 /// Active peer data
 struct PeerContext {
     handle: tokio::task::JoinHandle<()>,
 
     /// Channel sender for sending messages to the peer's event loop.
-    backend_event_sender: mpsc::UnboundedSender<BackendEvent>,
+    backend_event_sender: mpsc::Sender<BackendEvent>,
 
     /// True if the peer was accepted by PeerManager and SyncManager was notified
     was_accepted: SetFlag,
@@ -120,7 +131,7 @@ struct PendingPeerContext {
 
     connection_info: ConnectionInfo,
 
-    backend_event_sender: mpsc::UnboundedSender<BackendEvent>,
+    backend_event_sender: mpsc::Sender<BackendEvent>,
 }
 
 pub struct Backend<T: TransportSocket> {
@@ -142,7 +153,7 @@ pub struct Backend<T: TransportSocket> {
     time_getter: TimeGetter,
 
     /// Channel receiver for receiving commands from the frontend
-    cmd_receiver: mpsc::UnboundedReceiver<Command>,
+    cmd_receiver: mpsc::Receiver<Command>,
 
     /// Active peers
     peers: HashMap<PeerId, PeerContext>,
@@ -193,7 +204,7 @@ where
         chain_config: Arc<ChainConfig>,
         p2p_config: Arc<P2pConfig>,
         time_getter: TimeGetter,
-        cmd_receiver: mpsc::UnboundedReceiver<Command>,
+        cmd_receiver: mpsc::Receiver<Command>,
         conn_event_sender: mpsc::UnboundedSender<ConnectivityEvent>,
         syncing_event_sender: mpsc::UnboundedSender<SyncingEvent>,
         shutdown: Arc<SeqCstAtomicBool>,
@@ -273,10 +284,13 @@ where
             mpsc::channel(BLOCK_SYNC_MSG_CHAN_BUF_SIZE);
         let (transaction_sync_msg_sender, transaction_sync_msg_receiver) =
             mpsc::channel(TRANSACTION_SYNC_MSG_CHAN_BUF_SIZE);
-        peer.backend_event_sender.send(BackendEvent::Accepted {
-            block_sync_msg_sender,
-            transaction_sync_msg_sender,
-        })?;
+        Self::send_mandatory_backend_event(
+            &peer.backend_event_sender,
+            BackendEvent::Accepted {
+                block_sync_msg_sender,
+                transaction_sync_msg_sender,
+            },
+        )?;
 
         let old_value = peer.was_accepted.test_and_set();
         assert!(!old_value);
@@ -288,6 +302,7 @@ where
                 common_services: peer.common_services,
                 direction: peer.direction,
                 protocol_version: peer.protocol_version,
+                address: peer.peer_address,
                 block_sync_msg_receiver,
                 transaction_sync_msg_receiver,
             },
@@ -314,20 +329,60 @@ where
         // Note: disconnection is performed by sending an event to Peer rather then calling
         // destroy_peer directly, so that Peer has a chance to handle events that have already
         // been sent to it.
-        let peer = self
-            .peers
-            .get_mut(&peer_id)
-            .ok_or(P2pError::PeerError(PeerError::PeerDoesntExist))?;
-        Ok(peer.backend_event_sender.send(BackendEvent::Disconnect { reason })?)
+        let backend_event_sender = match self.peers.get(&peer_id) {
+            Some(peer) => peer.backend_event_sender.clone(),
+            None => return Err(P2pError::PeerError(PeerError::PeerDoesntExist)),
+        };
+        match backend_event_sender.try_send(BackendEvent::Disconnect { reason }) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                // The peer's event queue is full, which means it's not processing events,
+                // most likely because it doesn't read from its socket. Destroy the connection
+                // forcefully instead of buffering the disconnection request indefinitely.
+                log::info!(
+                    "The event queue of peer {peer_id} is full; disconnecting it forcefully"
+                );
+                self.destroy_peer(peer_id)
+            }
+            Err(TrySendError::Closed(_)) => Err(P2pError::ChannelClosed),
+        }
     }
 
     /// Sends a message to the remote peer. Might fail if the peer is already disconnected.
     fn send_message(&mut self, peer: PeerId, message: Message) -> crate::Result<()> {
-        let peer = self
-            .peers
-            .get_mut(&peer)
-            .ok_or(P2pError::PeerError(PeerError::PeerDoesntExist))?;
-        Ok(peer.backend_event_sender.send(BackendEvent::SendMessage(Box::new(message)))?)
+        let backend_event_sender = match self.peers.get(&peer) {
+            Some(peer) => peer.backend_event_sender.clone(),
+            None => return Err(P2pError::PeerError(PeerError::PeerDoesntExist)),
+        };
+        match backend_event_sender.try_send(BackendEvent::SendMessage(Box::new(message))) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                // The peer's event queue is full, i.e. its peer task consumes the messages
+                // slower than they are produced (the peer task itself applies backpressure
+                // by awaiting the capacity of the socket writer queue). This isn't
+                // misbehavior: e.g. a peer on a slow link builds up such a backlog while
+                // being served a large batch of blocks. Destroy the connection without
+                // adjusting the ban score; a peer that doesn't read from its socket at all
+                // is punished by the socket write timeout instead (see the peer's
+                // `writer_loop`).
+                log::info!("The event queue of peer {peer} is full; disconnecting it");
+                self.destroy_peer(peer)
+            }
+            Err(TrySendError::Closed(_)) => Err(P2pError::ChannelClosed),
+        }
+    }
+
+    /// Send an event that the peer's task must receive for the connection to function
+    /// (like the `Accepted` event). Unlike ordinary egress messages, failing to deliver
+    /// such an event is an error rather than a sign of the peer's misbehavior.
+    fn send_mandatory_backend_event(
+        sender: &mpsc::Sender<BackendEvent>,
+        event: BackendEvent,
+    ) -> crate::Result<()> {
+        sender.try_send(event).map_err(|err| {
+            log::error!("Failed to send a mandatory event to the peer's task: {err}");
+            P2pError::ChannelClosed
+        })
     }
 
     /// Runs the backend events loop.
@@ -428,7 +483,8 @@ where
         connection_info: ConnectionInfo,
         peer_address: SocketAddress,
     ) -> crate::Result<()> {
-        let (backend_event_sender, backend_event_receiver) = mpsc::unbounded_channel();
+        let (backend_event_sender, backend_event_receiver) =
+            mpsc::channel(BACKEND_PEER_EVENT_CHAN_BUF_SIZE);
 
         log::info!("Assigning peer id {peer_id} to peer at address {peer_address:?}");
 
@@ -508,9 +564,12 @@ where
             // Note: backend_event_sender will be dropped immediately after this; but the receiver
             // part will still produce messages that were in flight when the sender was dropped,
             // so Peer will be able to receive this event.
-            backend_event_sender.send(BackendEvent::Disconnect {
-                reason: Some(DisconnectionReason::ConnectionFromSelf),
-            })?;
+            Self::send_mandatory_backend_event(
+                &backend_event_sender,
+                BackendEvent::Disconnect {
+                    reason: Some(DisconnectionReason::ConnectionFromSelf),
+                },
+            )?;
             return Ok(());
         }
 
@@ -801,7 +860,10 @@ where
                                 self.pending_peers.values().map(|peer| &peer.backend_event_sender),
                             )
                         {
-                            let _ = backend_event_sender.send(BackendEvent::Disconnect {
+                            // Note: as with the ordinary disconnects, a full queue means the peer
+                            // doesn't consume events; there's no better option than dropping the
+                            // event here, since `EnableNetworking` handling must not block.
+                            let _ = backend_event_sender.try_send(BackendEvent::Disconnect {
                                 reason: Some(DisconnectionReason::NetworkingDisabled),
                             });
                         }

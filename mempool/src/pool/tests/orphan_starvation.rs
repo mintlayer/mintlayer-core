@@ -32,6 +32,7 @@
 //   6. pinned   - a local origin is also rejected instead of displacing protected entries.
 //   7. teardown - a peer's orphans leave with its connection.
 //   8. tiers    - outbound peers get a larger share; both tiers cap their own peers.
+//   9. ip-share - inbound connections from one IP share one reservation.
 //
 // Run:  cd mintlayer-core && cargo test -p mempool --lib orphan_starvation -- --nocapture --test-threads=1
 
@@ -43,6 +44,8 @@ use common::primitives::time::Time;
 use common::time_getter::{TimeGetter, TimeGetterFn};
 use mempool_types::tx_origin::{LocalTxOrigin, RemoteTxOrigin};
 use p2p_types::PeerId;
+use p2p_types::bannable_address::BannableAddress;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -71,6 +74,21 @@ fn submit(
     peer_id: u64,
 ) -> Result<TxStatus, crate::error::Error> {
     let origin = RemoteTxOrigin::new(PeerId::from_u64(peer_id));
+    let options = TxOptions::default_for(origin.into());
+    mempool.add_transaction_remote(tx, origin, options)
+}
+
+/// Submit a transaction as an inbound connection, carrying both the connection's peer ID
+/// and its remote IP address, exactly as the p2p layer does for inbound peers (see
+/// `PeerTransactionSyncManager::handle_transaction_response`).
+fn submit_inbound(
+    mempool: &mut Pool,
+    tx: SignedTransaction,
+    peer_id: u64,
+    remote_ip: IpAddr,
+) -> Result<TxStatus, crate::error::Error> {
+    let origin =
+        RemoteTxOrigin::inbound(PeerId::from_u64(peer_id), BannableAddress::new(remote_ip));
     let options = TxOptions::default_for(origin.into());
     mempool.add_transaction_remote(tx, origin, options)
 }
@@ -663,5 +681,99 @@ async fn outbound_tier_gets_larger_per_peer_capacity() {
             assert_eq!(origin.peer_id().as_u64(), 12);
         }
         res => panic!("expected the inbound peer's own quota to bind, got {res:?}"),
+    }
+}
+
+// ------------------------------------------------------------------ 9. ip-share
+
+/// The M6 attack: inbound connections get a fresh peer ID each, so without address
+/// keying N connections from one IP would multiply the per-peer quota and saturate the
+/// aggregate pool cap. With the reservation keyed by the remote address, all of the
+/// address's connections together are capped at one inbound share.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ip_share_connections_from_one_ip_cannot_multiply_their_quota() {
+    let (mut mempool, _funding_id, _height) = setup();
+
+    let attacker_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let honest_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    // The scenario is about many connections, but the cap must hold for any count, so a
+    // fixed connection count above the quota's worth of shares is enough.
+    let attacker_connections = inbound_quota();
+
+    // Every attacker connection pushes up to a full quota of junk orphans; together they
+    // must stop exactly at one quota.
+    let mut accepted = 0u32;
+    let mut counter = 0u32;
+    for connection in 0..attacker_connections {
+        for _j in 0..inbound_quota() {
+            let tx = free_orphan_tx(counter, 0xe1);
+            counter += 1;
+            let peer = (100 + connection) as u64;
+            match submit_inbound(&mut mempool, tx, peer, attacker_ip) {
+                Ok(status) => {
+                    status.assert_in_orphan_pool();
+                    accepted += 1;
+                }
+                Err(crate::error::Error::Orphan(
+                    crate::error::OrphanPoolError::RemoteCapacityExceeded(origin, limit),
+                )) => {
+                    assert_eq!(origin.peer_id().as_u64(), peer);
+                    assert_eq!(limit, inbound_quota() as usize);
+                }
+                res => panic!("unexpected submission result: {res:?}"),
+            }
+        }
+    }
+    assert_eq!(
+        accepted,
+        inbound_quota(),
+        "all connections from one address together must be capped at one inbound quota \
+         (accepted {accepted})"
+    );
+
+    // The freed-up space by address keying means the honest host at another address can
+    // still park its full share; the attacker's junk cannot cost it anything.
+    for i in 0..inbound_quota() {
+        let tx = free_orphan_tx(counter, 0xe2);
+        counter += 1;
+        submit_inbound(&mut mempool, tx, 200, honest_ip)
+            .unwrap_or_else(|e| panic!("honest orphan {i} should park: {e:?}"))
+            .assert_in_orphan_pool();
+    }
+    assert_eq!(
+        mempool.orphans_count(),
+        (inbound_quota() + inbound_quota()) as usize,
+        "attacker's one share plus the honest peer's one share"
+    );
+}
+
+/// Teardown stays per connection: disconnecting one of several connections from one
+/// address removes only that connection's orphans; the address's other connections keep
+/// theirs (and still share the reservation).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ip_share_teardown_removes_only_disconnected_connection_entries() {
+    let (mut mempool, _funding_id, _height) = setup();
+
+    let attacker_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let mut parked = Vec::new();
+    for (peer, count) in [(100, 2), (101, 1)] {
+        for _i in 0..count {
+            let tx = free_orphan_tx(parked.len() as u32, 0xe3);
+            let id = tx.transaction().get_id();
+            submit_inbound(&mut mempool, tx, peer, attacker_ip)
+                .expect("orphan should park")
+                .assert_in_orphan_pool();
+            parked.push((id, peer));
+        }
+    }
+
+    mempool.on_peer_disconnected(PeerId::from_u64(100));
+
+    for (id, peer) in parked {
+        assert_eq!(
+            mempool.contains_orphan_transaction(&id),
+            peer == 101,
+            "disconnect of connection 100 must remove only its own orphans (tx {id:x})"
+        );
     }
 }

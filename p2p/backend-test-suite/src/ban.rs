@@ -129,6 +129,7 @@ where
                     common_services: _,
                     direction: _,
                     protocol_version: _,
+                    address: _,
                     block_sync_msg_receiver,
                     transaction_sync_msg_receiver: _,
                 } => (peer_id, block_sync_msg_receiver),

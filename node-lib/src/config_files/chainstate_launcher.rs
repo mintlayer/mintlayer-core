@@ -16,7 +16,7 @@
 //! Chainstate launcher configuration
 
 use chainstate_launcher::{ChainstateLauncherConfig, StorageBackendConfig};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::chainstate::ChainstateConfigFile;
 
@@ -49,14 +49,15 @@ impl std::str::FromStr for StorageBackendConfigFile {
 }
 
 /// Storage configuration
+///
+/// The chainstate settings are flattened into this section of the config
+/// file, and `serde(deny_unknown_fields)` cannot be derived on a struct that
+/// uses `serde(flatten)` (the derived check silently drops keys it cannot
+/// attribute). Deserialization is therefore implemented manually, so that a
+/// typo'd key in the `[chainstate]` section is an error instead of being
+/// silently ignored.
 #[must_use]
-#[derive(Serialize, Deserialize, Debug, Default, Clone)]
-// TODO: without `#[serde(deny_unknown_fields)]` it's very easy to miss mistakes in the config file,
-// especially due to the hyphen/underscore discrepancy between command line options and config
-// file keys. E.g. for the config file key `max_orphan_blocks` the corresponding command line option
-// is `--max-orphan-blocks`.
-// But `serde(deny_unknown_fields)` and `serde(flatten)` don't work well together. Perhaps it's
-// better to get rid of `flatten` then?
+#[derive(Serialize, Debug, Default, Clone)]
 pub struct ChainstateLauncherConfigFile {
     /// Storage backend to use
     #[serde(default)]
@@ -65,6 +66,58 @@ pub struct ChainstateLauncherConfigFile {
     /// Chainstate configuration
     #[serde(flatten)]
     pub chainstate_config: ChainstateConfigFile,
+}
+
+impl<'de> Deserialize<'de> for ChainstateLauncherConfigFile {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        /// The `[chainstate]` section fields, unflattened, so that
+        /// `deny_unknown_fields` is enforceable. Kept in sync with
+        /// `ChainstateConfigFile` and `StorageBackendConfigFile` by the
+        /// complete struct literals below: a missing field there is a
+        /// compile error.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ChainstateSectionFields {
+            storage_backend: Option<StorageBackendConfigFile>,
+            max_db_commit_attempts: Option<usize>,
+            enable_db_reckless_mode_in_ibd: Option<bool>,
+            max_orphan_blocks: Option<usize>,
+            max_tip_age: Option<u64>,
+            enable_heavy_checks: Option<bool>,
+            allow_checkpoints_mismatch: Option<bool>,
+            pos_seal_duplication_tracking: Option<bool>,
+            pos_seal_activation_gate: Option<bool>,
+        }
+
+        let ChainstateSectionFields {
+            storage_backend,
+            max_db_commit_attempts,
+            enable_db_reckless_mode_in_ibd,
+            max_orphan_blocks,
+            max_tip_age,
+            enable_heavy_checks,
+            allow_checkpoints_mismatch,
+            pos_seal_duplication_tracking,
+            pos_seal_activation_gate,
+        } = ChainstateSectionFields::deserialize(deserializer)?;
+
+        Ok(Self {
+            storage_backend: storage_backend.unwrap_or_default(),
+            chainstate_config: ChainstateConfigFile {
+                max_db_commit_attempts,
+                enable_db_reckless_mode_in_ibd,
+                max_orphan_blocks,
+                max_tip_age,
+                enable_heavy_checks,
+                allow_checkpoints_mismatch,
+                pos_seal_duplication_tracking,
+                pos_seal_activation_gate,
+            },
+        })
+    }
 }
 
 impl ChainstateLauncherConfigFile {
