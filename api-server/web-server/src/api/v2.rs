@@ -304,6 +304,14 @@ pub async fn chain_at_height<T: ApiServerStorage>(
         ApiServerWebServerError::ClientError(ApiServerWebServerClientError::InvalidBlockHeight)
     })?;
 
+    // Heights beyond the storage layer's bigint range are a bad request, not an
+    // internal storage error.
+    if i64::try_from(block_height.into_int()).is_err() {
+        return Err(ApiServerWebServerError::ClientError(
+            ApiServerWebServerClientError::InvalidBlockHeight,
+        ));
+    }
+
     let block_id = state
         .db
         .transaction_ro()

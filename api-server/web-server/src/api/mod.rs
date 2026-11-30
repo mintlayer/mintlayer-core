@@ -23,6 +23,7 @@ use std::sync::Arc;
 use axum::{Json, Router, http::Method, response::IntoResponse, routing::get};
 use serde_json::json;
 use tokio::net::TcpListener;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{AllowMethods, Any, CorsLayer};
 
 use api_server_common::storage::storage_api::ApiServerStorage;
@@ -64,7 +65,11 @@ pub fn web_server<
         .nest("/api/v2", api::v2::routes(enable_post_endpoints))
         .fallback(bad_request)
         .with_state(state)
-        .layer(cors_layer);
+        .layer(cors_layer)
+        // Defense-in-depth: map an unexpected handler panic to a 500 response
+        // instead of tearing down the serving task. Note this only takes effect
+        // when the process is built with an unwinding panic strategy.
+        .layer(CatchPanicLayer::new());
 
     axum::serve(socket, routes)
 }

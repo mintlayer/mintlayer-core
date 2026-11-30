@@ -273,12 +273,14 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         }
     }
 
-    fn block_height_to_postgres_friendly(block_height: BlockHeight) -> i64 {
+    fn block_height_to_postgres_friendly(
+        block_height: BlockHeight,
+    ) -> Result<i64, ApiServerStorageError> {
         // Postgres doesn't like u64, so we have to convert it to i64, and given BlockDistance limitations, it's OK.
         block_height
             .into_int()
             .try_into()
-            .unwrap_or_else(|e| panic!("Invalid block height: {e}"))
+            .map_err(|_| ApiServerStorageError::BlockHeightTooHigh(block_height))
     }
 
     fn block_time_to_postgres_friendly(
@@ -563,7 +565,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         // the versioned-history delete and the holders re-derivation form one
         // dependency unit (the re-derivation is only correct immediately after
@@ -752,7 +754,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute(
@@ -772,7 +774,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         coin_or_token_id: CoinOrTokenId,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         // the versioned insert and the holders-cache upsert below both run on every
         // balance write: the cache row is rewritten even when the amount is unchanged
@@ -889,7 +891,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         coin_or_token_id: CoinOrTokenId,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute(
@@ -1001,7 +1003,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute(
@@ -1018,7 +1020,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute(
@@ -1037,7 +1039,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         transaction_ids: BTreeSet<Id<Transaction>>,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         for transaction_id in transaction_ids {
             self.tx
@@ -1064,7 +1066,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         block_height: BlockHeight,
         tx_global_index: u64,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
         let tx_global_index = Self::tx_global_index_to_postgres_friendly(tx_global_index)?;
 
         self.tx
@@ -1701,7 +1703,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<Vec<(Id<Transaction>, u64)>, ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
         let rows = self
             .tx
             .query(
@@ -1794,7 +1796,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<Option<Id<Block>>, ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         let row = self
             .tx
@@ -1826,7 +1828,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute(
@@ -1908,7 +1910,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         block: &BlockWithExtraData,
     ) -> Result<(), ApiServerStorageError> {
         logging::log::debug!("Inserting block with id: {:?}", block_id);
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
         let timestamp = Self::block_time_to_postgres_friendly(block.block.timestamp())?;
 
         // Note: we need to update the block height on conflict, because the block may have been
@@ -1953,6 +1955,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
     ) -> Result<Option<Delegation>, ApiServerStorageError> {
         let delegation_id = Address::new(chain_config, delegation_id)
             .map_err(|_| ApiServerStorageError::AddressableError)?;
+        let max_height = max_height.map(Self::block_height_to_postgres_friendly).transpose()?;
         let row = self
             .tx
             .query_opt(
@@ -1963,10 +1966,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                 ORDER BY block_height DESC
                 LIMIT 1;
                 "#,
-                &[
-                    &delegation_id.as_str(),
-                    &max_height.map(Self::block_height_to_postgres_friendly),
-                ],
+                &[&delegation_id.as_str(), &max_height],
             )
             .await
             .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
@@ -2101,9 +2101,9 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         block_height: BlockHeight,
         chain_config: &ChainConfig,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
         let creation_block_height =
-            Self::block_height_to_postgres_friendly(delegation.creation_block_height());
+            Self::block_height_to_postgres_friendly(delegation.creation_block_height())?;
         let pool_id = Address::new(chain_config, *delegation.pool_id())
             .map_err(|_| ApiServerStorageError::AddressableError)?;
         let delegation_id = Address::new(chain_config, delegation_id)
@@ -2167,7 +2167,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         // delete the delegations from the main table
         self.tx
@@ -2235,7 +2235,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute(
@@ -2304,8 +2304,8 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         block_range: (BlockHeight, BlockHeight),
         chain_config: &ChainConfig,
     ) -> Result<Option<PoolBlockStats>, ApiServerStorageError> {
-        let from_height = Self::block_height_to_postgres_friendly(block_range.0);
-        let to_height = Self::block_height_to_postgres_friendly(block_range.1);
+        let from_height = Self::block_height_to_postgres_friendly(block_range.0)?;
+        let to_height = Self::block_height_to_postgres_friendly(block_range.1)?;
         let pool_id_str = Address::new(chain_config, pool_id)
             .map_err(|_| ApiServerStorageError::AddressableError)?;
         let row = self
@@ -2384,7 +2384,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
              WHERE c.pool_id = $1;"
         };
         let pool_id_param = pool_id_str.as_str();
-        let height_param = max_height.map(Self::block_height_to_postgres_friendly);
+        let height_param = max_height.map(Self::block_height_to_postgres_friendly).transpose()?;
         let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] =
             [&pool_id_param, &height_param];
         self.tx
@@ -2468,6 +2468,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
     ) -> Result<Option<PoolDataWithExtraInfo>, ApiServerStorageError> {
         let pool_id = Address::new(chain_config, pool_id)
             .map_err(|_| ApiServerStorageError::AddressableError)?;
+        let max_height = max_height.map(Self::block_height_to_postgres_friendly).transpose()?;
         self.tx
             .query_opt(
                 r#"
@@ -2477,7 +2478,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                 ORDER BY block_height DESC
                 LIMIT 1;
             "#,
-                &[&pool_id.as_str(), &max_height.map(Self::block_height_to_postgres_friendly)],
+                &[&pool_id.as_str(), &max_height],
             )
             .await
             .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?
@@ -2568,7 +2569,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         let len = len as i64;
         let rows = match cursor {
             Some((creation_height, pool_id)) => {
-                let creation_height = Self::block_height_to_postgres_friendly(creation_height);
+                let creation_height = Self::block_height_to_postgres_friendly(creation_height)?;
                 let pool_id = Address::new(chain_config, pool_id)
                     .map_err(|_| ApiServerStorageError::AddressableError)?;
                 self.tx
@@ -2670,7 +2671,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         block_height: BlockHeight,
         chain_config: &ChainConfig,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
         let amount_str = amount_to_str(pool_data.staker_balance().expect("no overflow"));
         let pool_id = Address::new(chain_config, pool_id)
             .map_err(|_| ApiServerStorageError::AddressableError)?;
@@ -3171,7 +3172,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         block_height: BlockHeight,
         time_range: (BlockTimestamp, BlockTimestamp),
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
-        let block_height = Self::block_height_to_postgres_friendly(block_height);
+        let block_height = Self::block_height_to_postgres_friendly(block_height)?;
         let from_time = Self::block_time_to_postgres_friendly(time_range.0)?;
         let to_time = Self::block_time_to_postgres_friendly(time_range.1)?;
 
@@ -3215,7 +3216,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
         logging::log::debug!("Inserting utxo {:?} for outpoint {:?}", utxo, outpoint);
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
         let spent = utxo.spent();
 
         self.tx
@@ -3250,10 +3251,10 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
         logging::log::debug!("Inserting utxo {:?} for outpoint {:?}", utxo, outpoint);
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
         let (lock_time, lock_height) = utxo.lock().into_time_and_height();
         let lock_time = lock_time.map(Self::block_time_to_postgres_friendly).transpose()?;
-        let lock_height = lock_height.map(Self::block_height_to_postgres_friendly);
+        let lock_height = lock_height.map(Self::block_height_to_postgres_friendly).transpose()?;
 
         self.tx
             .execute(
@@ -3282,7 +3283,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute("DELETE FROM ml.utxo WHERE block_height > $1;", &[&height])
@@ -3304,7 +3305,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute(
@@ -3332,7 +3333,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         issuance: FungibleTokenData,
         chain_config: &ChainConfig,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         let authority = Address::new(chain_config, issuance.authority.clone())
             .map_err(|_| ApiServerStorageError::AddressableError)?;
@@ -3370,7 +3371,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         issuance: FungibleTokenData,
         chain_config: &ChainConfig,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
         let authority = Address::new(chain_config, issuance.authority.clone())
             .map_err(|_| ApiServerStorageError::AddressableError)?;
 
@@ -3653,7 +3654,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         block_height: BlockHeight,
         amount: Amount,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute(
@@ -3673,7 +3674,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute(
@@ -3690,7 +3691,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute(
@@ -3753,7 +3754,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         issuance: NftIssuance,
         owner: &Destination,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         let ticker = match &issuance {
             NftIssuance::V0(data) => data.metadata.ticker(),
@@ -3789,7 +3790,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute(
@@ -3806,7 +3807,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute(
@@ -3911,9 +3912,9 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         block_height: BlockHeight,
         chain_config: &ChainConfig,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
         let creation_block_height =
-            Self::block_height_to_postgres_friendly(order.creation_block_height);
+            Self::block_height_to_postgres_friendly(order.creation_block_height)?;
         let order_id = Address::new(chain_config, order_id)
             .map_err(|_| ApiServerStorageError::AddressableError)?;
 
@@ -3986,7 +3987,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        let height = Self::block_height_to_postgres_friendly(block_height);
+        let height = Self::block_height_to_postgres_friendly(block_height)?;
 
         self.tx
             .execute("DELETE FROM ml.orders WHERE block_height > $1;", &[&height])
@@ -4454,4 +4455,32 @@ fn escape_for_like(input: &str) -> String {
         }
     }
     escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: a block height beyond the postgres bigint range must return a
+    /// typed storage error instead of panicking, so a bad height can never abort
+    /// the whole process.
+    #[test]
+    fn block_height_overflow_returns_typed_error() {
+        let err =
+            QueryFromConnection::block_height_to_postgres_friendly(BlockHeight::new(u64::MAX))
+                .expect_err("an out-of-bigint-range height must be an error");
+        assert_eq!(
+            err,
+            ApiServerStorageError::BlockHeightTooHigh(BlockHeight::new(u64::MAX))
+        );
+    }
+
+    #[test]
+    fn block_height_at_bigint_upper_bound_converts() {
+        let height = QueryFromConnection::block_height_to_postgres_friendly(BlockHeight::new(
+            i64::MAX as u64,
+        ))
+        .expect("i64::MAX is representable in postgres bigint");
+        assert_eq!(height, i64::MAX);
+    }
 }

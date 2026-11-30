@@ -75,6 +75,8 @@ pub enum ApiServerStorageError {
     AddressableError,
     #[error("Block timestamp too high: {0}")]
     TimestampTooHigh(BlockTimestamp),
+    #[error("Block height too high: {0}")]
+    BlockHeightTooHigh(BlockHeight),
     #[error("Tx global index too high: {0}")]
     TxGlobalIndexTooHigh(u64),
     #[error("Id creation error: {0}")]
