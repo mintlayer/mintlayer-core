@@ -907,7 +907,9 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
     pub async fn get_address_transactions(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<Id<Transaction>>, ApiServerStorageError> {
+        let max_rows = max_rows as i64;
         let rows = self
             .tx
             .query(
@@ -915,9 +917,10 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                     SELECT transaction_id
                     FROM ml.address_transactions
                     WHERE address = $1
-                    ORDER BY block_height DESC;
+                    ORDER BY block_height DESC, transaction_id DESC
+                    LIMIT $2;
                 "#,
-                &[&address],
+                &[&address, &max_rows],
             )
             .await
             .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
@@ -2056,8 +2059,10 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
     pub async fn get_delegations_from_address(
         &mut self,
         address: &Destination,
+        max_rows: u32,
         chain_config: &ChainConfig,
     ) -> Result<Vec<(DelegationId, Delegation)>, ApiServerStorageError> {
+        let max_rows = max_rows as i64;
         let rows = self
             .tx
             .query(
@@ -2065,8 +2070,10 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                 SELECT delegation_id, pool_id, balance, spend_destination, next_nonce, creation_block_height
                 FROM ml.latest_delegations_cache
                 WHERE spend_destination = $1
+                ORDER BY delegation_id
+                LIMIT $2;
                 "#,
-                &[&address.encode()],
+                &[&address.encode(), &max_rows],
             )
             .await
             .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
@@ -2362,12 +2369,35 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         }))
     }
 
+    /// Returns the delegation shares of `pool_id`, at most `max_rows` entries (the
+    /// ones with the smallest delegation-id string encodings), read directly from
+    /// `ml.latest_delegations_cache` (one primary-key range scan per pool).
     pub async fn get_pool_delegation_shares(
         &mut self,
         pool_id: PoolId,
+        max_rows: u32,
         chain_config: &ChainConfig,
     ) -> Result<BTreeMap<DelegationId, Delegation>, ApiServerStorageError> {
-        self.get_pool_delegations_at_or_below_height(pool_id, None, chain_config).await
+        let pool_id_str = Address::new(chain_config, pool_id)
+            .map_err(|_| ApiServerStorageError::AddressableError)?;
+        let pool_id_param = pool_id_str.as_str();
+        let max_rows = max_rows as i64;
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&pool_id_param, &max_rows];
+        self.tx
+            .query(
+                "SELECT delegation_id, balance, spend_destination, next_nonce,
+                        creation_block_height
+                 FROM ml.latest_delegations_cache
+                 WHERE pool_id = $1
+                 ORDER BY delegation_id
+                 LIMIT $2;",
+                &params,
+            )
+            .await
+            .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?
+            .into_iter()
+            .map(|row| Self::decode_delegation_share_row(&row, chain_config, &pool_id))
+            .collect()
     }
 
     /// Returns the delegation shares of `pool_id` as of `max_height`: for every
@@ -3127,7 +3157,9 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
     pub async fn get_address_available_utxos(
         &mut self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
+        let max_rows = max_rows as i64;
         let rows = self
             .tx
             .query(
@@ -3140,8 +3172,10 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                     ORDER BY block_height DESC
                     LIMIT 1
                 ) u
-                WHERE ua.address = $1 AND u.spent = false;"#,
-                &[&address],
+                WHERE ua.address = $1 AND u.spent = false
+                ORDER BY ua.outpoint
+                LIMIT $2;"#,
+                &[&address, &max_rows],
             )
             .await
             .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
@@ -3172,7 +3206,9 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
     pub async fn get_address_all_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
+        let max_rows = max_rows as i64;
         let rows = self
             .tx
             .query(
@@ -3191,8 +3227,10 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                 FROM ml.locked_utxo AS l
                 INNER JOIN ml.utxo_addresses ua ON l.outpoint = ua.outpoint
                 WHERE ua.address = $1 AND NOT EXISTS (SELECT 1 FROM ml.utxo WHERE outpoint = l.outpoint)
+                ORDER BY outpoint
+                LIMIT $2
                 ;"#,
-                &[&address],
+                &[&address, &max_rows],
             )
             .await
             .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;

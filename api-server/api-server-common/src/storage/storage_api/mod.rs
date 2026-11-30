@@ -658,9 +658,14 @@ pub trait ApiServerStorageRead: Sync {
         coin_or_token_id: CoinOrTokenId,
     ) -> Result<Option<Amount>, ApiServerStorageError>;
 
+    /// Returns at most `max_rows` transaction ids of the address, newest blocks
+    /// first, so one read cannot make the backend materialize and transfer the
+    /// complete history of a hot address. The web listing reads `max_rows + 1`
+    /// and reports the overflow as a `truncated` response flag.
     async fn get_address_transactions(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<Id<Transaction>>, ApiServerStorageError>;
 
     /// Returns a page of transaction IDs that reference this `token_id`, limited to `len` entries
@@ -721,9 +726,14 @@ pub trait ApiServerStorageRead: Sync {
         delegation_id: DelegationId,
     ) -> Result<Option<Delegation>, ApiServerStorageError>;
 
+    /// Returns at most `max_rows` delegations of the pool (the ones with the
+    /// smallest delegation ids), so one read cannot make the backend materialize
+    /// and transfer the complete delegation set of a hot pool. The web listing
+    /// reads `max_rows + 1` and reports the overflow as a `truncated` flag.
     async fn get_pool_delegations(
         &self,
         pool_id: PoolId,
+        max_rows: u32,
     ) -> Result<BTreeMap<DelegationId, Delegation>, ApiServerStorageError>;
 
     async fn get_main_chain_block_id(
@@ -837,14 +847,21 @@ pub trait ApiServerStorageRead: Sync {
         Ok(result)
     }
 
+    /// Each listing returns at most `max_rows` UTXOs of the address (a
+    /// deterministic subset in outpoint order), so one read cannot make the
+    /// backend materialize and transfer the complete UTXO set of a hot address.
+    /// The web listings read `max_rows + 1` and report the overflow as a
+    /// `truncated` response flag.
     async fn get_address_available_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError>;
 
     async fn get_address_all_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError>;
 
     /// Returns the locked UTXOs whose lock expires at `block_height` or whose
@@ -864,9 +881,15 @@ pub trait ApiServerStorageRead: Sync {
         time_range: (BlockTimestamp, BlockTimestamp),
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError>;
 
+    /// Returns at most `max_rows` delegations whose spend destination is
+    /// `address` (a deterministic subset in delegation-id order), so one read
+    /// cannot make the backend materialize and transfer the complete delegation
+    /// set of a hot address. The web listing reads `max_rows + 1` and reports
+    /// the overflow as a `truncated` response flag.
     async fn get_delegations_from_address(
         &self,
         address: &Destination,
+        max_rows: u32,
     ) -> Result<Vec<(DelegationId, Delegation)>, ApiServerStorageError>;
 
     async fn get_fungible_tokens_by_authority(

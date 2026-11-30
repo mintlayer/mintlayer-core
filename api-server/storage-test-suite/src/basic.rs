@@ -653,7 +653,7 @@ where
         let bob_address =
             Address::<Destination>::new(&chain_config, bob_destination.clone()).unwrap();
 
-        let tx = db_tx.get_address_available_utxos(bob_address.as_str()).await.unwrap();
+        let tx = db_tx.get_address_available_utxos(bob_address.as_str(), u32::MAX).await.unwrap();
         assert!(tx.is_empty());
 
         drop(db_tx);
@@ -854,7 +854,7 @@ where
                 .unwrap();
 
             // should return only the locked utxo as the other one is spent
-            let utxos = db_tx.get_address_all_utxos(bob_address.as_str()).await.unwrap();
+            let utxos = db_tx.get_address_all_utxos(bob_address.as_str(), u32::MAX).await.unwrap();
             assert_eq!(utxos.len(), 1);
             assert_eq!(utxos.iter().find(|utxo| utxo.0 == outpoint), None,);
             assert_eq!(
@@ -875,7 +875,8 @@ where
                 .await
                 .unwrap();
 
-            let bob_utxos = db_tx.get_address_available_utxos(bob_address.as_str()).await.unwrap();
+            let bob_utxos =
+                db_tx.get_address_available_utxos(bob_address.as_str(), u32::MAX).await.unwrap();
             assert_eq!(
                 bob_utxos,
                 vec![(
@@ -909,7 +910,8 @@ where
                 .await
                 .unwrap();
 
-            let bob_utxos = db_tx.get_address_available_utxos(bob_address.as_str()).await.unwrap();
+            let bob_utxos =
+                db_tx.get_address_available_utxos(bob_address.as_str(), u32::MAX).await.unwrap();
             let mut expected_utxos = BTreeMap::from_iter([
                 (outpoint, UtxoWithExtraInfo::new(output, None)),
                 (
@@ -932,7 +934,8 @@ where
                 .await
                 .unwrap();
 
-            let bob_utxos = db_tx.get_address_available_utxos(bob_address.as_str()).await.unwrap();
+            let bob_utxos =
+                db_tx.get_address_available_utxos(bob_address.as_str(), u32::MAX).await.unwrap();
             assert_eq!(bob_utxos.len(), 1);
 
             for (outpoint, output) in bob_utxos {
@@ -1390,12 +1393,12 @@ where
             let delegation = db_tx.get_delegation(random_delegation_id).await.unwrap().unwrap();
             assert_eq!(delegation, random_delegation);
 
-            let delegations = db_tx.get_pool_delegations(random_pool_id).await.unwrap();
+            let delegations = db_tx.get_pool_delegations(random_pool_id, u32::MAX).await.unwrap();
             assert_eq!(delegations.len(), 1);
             assert_eq!(delegations.values().last().unwrap(), &random_delegation);
 
             let mut delegations = db_tx
-                .get_delegations_from_address(random_delegation.spend_destination())
+                .get_delegations_from_address(random_delegation.spend_destination(), u32::MAX)
                 .await
                 .unwrap();
             delegations.sort_by_key(|(id, _)| *id);
@@ -1432,12 +1435,12 @@ where
             let delegation = db_tx.get_delegation(random_delegation_id).await.unwrap().unwrap();
             assert_eq!(delegation, random_delegation_new);
 
-            let delegations = db_tx.get_pool_delegations(random_pool_id).await.unwrap();
+            let delegations = db_tx.get_pool_delegations(random_pool_id, u32::MAX).await.unwrap();
             assert_eq!(delegations.len(), 1);
             assert_eq!(delegations.values().last().unwrap(), &random_delegation_new);
 
             let mut delegations = db_tx
-                .get_delegations_from_address(random_delegation.spend_destination())
+                .get_delegations_from_address(random_delegation.spend_destination(), u32::MAX)
                 .await
                 .unwrap();
             delegations.sort_by_key(|(id, _)| *id);
@@ -1455,12 +1458,12 @@ where
             let delegation = db_tx.get_delegation(random_delegation_id).await.unwrap().unwrap();
             assert_eq!(delegation, random_delegation);
 
-            let delegations = db_tx.get_pool_delegations(random_pool_id).await.unwrap();
+            let delegations = db_tx.get_pool_delegations(random_pool_id, u32::MAX).await.unwrap();
             assert_eq!(delegations.len(), 1);
             assert_eq!(delegations.values().last().unwrap(), &random_delegation);
 
             let mut delegations = db_tx
-                .get_delegations_from_address(random_delegation.spend_destination())
+                .get_delegations_from_address(random_delegation.spend_destination(), u32::MAX)
                 .await
                 .unwrap();
             delegations.sort_by_key(|(id, _)| *id);
@@ -3000,6 +3003,110 @@ where
     Ok(())
 }
 
+/// The unpaginated listing reads honor `max_rows`: the storage layer itself caps
+/// the result, so one read cannot make the backend materialize and transfer the
+/// complete history of an address or pool (the cost the unpaginated HTTP
+/// listings would otherwise pay per request), while a read whose budget is above
+/// the stored row count is returned whole.
+pub async fn unpaginated_listing_reads_are_row_capped<S, Fut, F>(
+    storage_maker: Arc<F>,
+    seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(seed_maker());
+
+    let mut storage = storage_maker().await;
+    let mut db_tx = storage.transaction_rw().await.unwrap();
+    let chain_config = create_unit_test_config();
+    db_tx.reinitialize_storage(&chain_config).await.unwrap();
+
+    const MAX_ROWS: u32 = 5;
+    const ROWS: u32 = 7;
+
+    let (_, pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let destination = Destination::PublicKey(pk);
+    let address = Address::<Destination>::new(&chain_config, destination.clone()).unwrap();
+
+    // ROWS transactions of one address, one per height
+    for height in 1..=ROWS {
+        let mut transaction_ids = BTreeSet::new();
+        transaction_ids.insert(Id::<Transaction>::random_using(&mut rng));
+        db_tx
+            .set_address_transactions_at_height(
+                address.as_str(),
+                transaction_ids,
+                BlockHeight::new(height as u64),
+            )
+            .await
+            .unwrap();
+    }
+
+    // ROWS spendable UTXOs of the address
+    for index in 0..ROWS {
+        let outpoint = UtxoOutPoint::new(
+            OutPointSourceId::Transaction(Id::<Transaction>::random_using(&mut rng)),
+            index,
+        );
+        let output = TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(1000)),
+            destination.clone(),
+        );
+        db_tx
+            .set_utxo_at_height(
+                outpoint,
+                Utxo::new(output, None, None),
+                &[address.as_str()],
+                BlockHeight::new(1),
+            )
+            .await
+            .unwrap();
+    }
+
+    // ROWS delegations with the address as the spend destination, all in one pool
+    let pool_id = PoolId::random_using(&mut rng);
+    let mut delegation_ids = BTreeSet::new();
+    while delegation_ids.len() < ROWS as usize {
+        delegation_ids.insert(DelegationId::random_using(&mut rng));
+    }
+    for delegation_id in &delegation_ids {
+        let delegation = Delegation::new(
+            BlockHeight::new(1),
+            destination.clone(),
+            pool_id,
+            Amount::from_atoms(1000),
+            AccountNonce::new(1),
+        );
+        db_tx
+            .set_delegation_at_height(*delegation_id, &delegation, BlockHeight::new(1))
+            .await
+            .unwrap();
+    }
+
+    // each capped read returns at most `max_rows` rows
+    let history = db_tx.get_address_transactions(address.as_str(), MAX_ROWS).await.unwrap();
+    assert_eq!(history.len() as u32, MAX_ROWS);
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), MAX_ROWS).await.unwrap();
+    assert_eq!(utxos.len() as u32, MAX_ROWS);
+    let all_utxos = db_tx.get_address_all_utxos(address.as_str(), MAX_ROWS).await.unwrap();
+    assert_eq!(all_utxos.len() as u32, MAX_ROWS);
+    let delegations = db_tx.get_delegations_from_address(&destination, MAX_ROWS).await.unwrap();
+    assert_eq!(delegations.len() as u32, MAX_ROWS);
+    let pool_delegations = db_tx.get_pool_delegations(pool_id, MAX_ROWS).await.unwrap();
+    assert_eq!(pool_delegations.len() as u32, MAX_ROWS);
+
+    // a read whose budget covers the whole listing is not truncated
+    let history = db_tx.get_address_transactions(address.as_str(), ROWS).await.unwrap();
+    assert_eq!(history.len() as u32, ROWS);
+    let pool_delegations = db_tx.get_pool_delegations(pool_id, ROWS).await.unwrap();
+    assert_eq!(pool_delegations.len() as u32, ROWS);
+
+    Ok(())
+}
+
 fn make_pool_data(rng: &mut impl CryptoRng, staker_balance: Amount) -> PoolDataWithExtraInfo {
     let (_, vrf_pk) = VRFPrivateKey::new_from_rng(rng, VRFKeyKind::Schnorrkel);
     let (_, pk) = PrivateKey::new_from_rng(rng, KeyKind::Secp256k1Schnorr);
@@ -3154,6 +3261,10 @@ where
         make_test!(top_address_amounts, storage_maker.clone()),
         make_test!(order_book_entries, storage_maker.clone()),
         make_test!(get_utxos_batch_semantics, storage_maker.clone()),
+        make_test!(
+            unpaginated_listing_reads_are_row_capped,
+            storage_maker.clone()
+        ),
         make_test!(
             disconnected_transactions_are_not_served,
             storage_maker.clone()

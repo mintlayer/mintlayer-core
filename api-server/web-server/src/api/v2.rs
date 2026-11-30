@@ -78,7 +78,9 @@ const TX_BODY_LIMIT: usize = 10240;
 /// are instead bounded by the shared page cap (see `get_offset_and_items`). Without
 /// a cap, such a request pays for materializing and rendering the complete history
 /// of the queried entity, which lets any unauthenticated client turn one request
-/// into an arbitrarily large response.
+/// into an arbitrarily large response. The cap is enforced by the storage reads
+/// themselves (they stop at [`UNPAGINATED_LISTING_MAX_ROWS_READ`] rows) and the
+/// web layer truncates the result and reports the truncation.
 const UNPAGINATED_LISTING_MAX_ROWS: usize = 1_000;
 
 /// Caps the rows of an unpaginated listing at [`UNPAGINATED_LISTING_MAX_ROWS`];
@@ -89,6 +91,13 @@ fn cap_listing_rows<Row>(rows: &mut Vec<Row>) -> bool {
     rows.truncate(UNPAGINATED_LISTING_MAX_ROWS);
     truncated
 }
+
+/// The row budget the capped listings read from the storage: one row more than
+/// [`UNPAGINATED_LISTING_MAX_ROWS`], so `cap_listing_rows` can tell a truncated
+/// listing from a complete one. The cap is enforced by the storage reads
+/// themselves (a `max_rows` parameter on the backing queries), so a request can
+/// no longer make the backend materialize and transfer the complete history.
+const UNPAGINATED_LISTING_MAX_ROWS_READ: u32 = UNPAGINATED_LISTING_MAX_ROWS as u32 + 1;
 
 /// Renders the response of an unpaginated listing: the plain row array, or, when
 /// the hard row cap truncated the result, an object that carries the capped rows
@@ -1269,8 +1278,10 @@ pub async fn address<T: ApiServerStorage>(
         ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
     })?;
 
-    let mut transaction_history =
-        tx.get_address_transactions(&address.to_string()).await.map_err(|e| {
+    let mut transaction_history = tx
+        .get_address_transactions(&address.to_string(), UNPAGINATED_LISTING_MAX_ROWS_READ)
+        .await
+        .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
@@ -1281,9 +1292,9 @@ pub async fn address<T: ApiServerStorage>(
         ApiServerWebServerError::NotFound(ApiServerWebServerNotFoundError::AddressNotFound,)
     );
 
-    // Note: the hard row cap bounds the response size; when it is hit, the additive
-    // `truncated` flag tells the client that the history is partial (see also
-    // `cap_listing_rows`).
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // additive `truncated` flag tells the client that the history is partial.
     let history_truncated = cap_listing_rows(&mut transaction_history);
 
     let address_balances = tx.get_address_balances(&address.to_string()).await.map_err(|e| {
@@ -1350,15 +1361,16 @@ pub async fn address_utxos<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?
-        .get_address_available_utxos(&address.to_string())
+        .get_address_available_utxos(&address.to_string(), UNPAGINATED_LISTING_MAX_ROWS_READ)
         .await
         .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    // Note: the hard row cap bounds the response size; when it is hit, the response
-    // is wrapped with the `truncated` flag (see `capped_listing_response`).
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // response is wrapped with the `truncated` flag (see `capped_listing_response`).
     let mut utxos: Vec<_> = utxos
         .into_iter()
         .map(|utxo| {
@@ -1394,15 +1406,16 @@ pub async fn all_address_utxos<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?
-        .get_address_all_utxos(&address.to_string())
+        .get_address_all_utxos(&address.to_string(), UNPAGINATED_LISTING_MAX_ROWS_READ)
         .await
         .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    // Note: the hard row cap bounds the response size; when it is hit, the response
-    // is wrapped with the `truncated` flag (see `capped_listing_response`).
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // response is wrapped with the `truncated` flag (see `capped_listing_response`).
     let mut utxos: Vec<_> = utxos
         .into_iter()
         .map(|utxo| {
@@ -1438,19 +1451,20 @@ pub async fn address_delegations<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?
-        .get_delegations_from_address(&address.into_object())
+        .get_delegations_from_address(&address.into_object(), UNPAGINATED_LISTING_MAX_ROWS_READ)
         .await
         .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    // Note: the hard row cap bounds the response size; when it is hit, the response
-    // is wrapped with the `truncated` flag (see `capped_listing_response`).
-    let truncated = delegations.len() > UNPAGINATED_LISTING_MAX_ROWS;
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // response is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let mut delegations: Vec<_> = delegations.into_iter().collect();
+    let truncated = cap_listing_rows(&mut delegations);
     let delegations = delegations
         .into_iter()
-        .take(UNPAGINATED_LISTING_MAX_ROWS)
         .map(|(delegation_id, delegation)|
             json!({
                 "delegation_id": Address::new(&state.chain_config, delegation_id)
@@ -1810,19 +1824,20 @@ pub async fn pool_delegations<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?
-        .get_pool_delegations(pool_id)
+        .get_pool_delegations(pool_id, UNPAGINATED_LISTING_MAX_ROWS_READ)
         .await
         .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    // Note: the hard row cap bounds the response size; when it is hit, the response
-    // is wrapped with the `truncated` flag (see `capped_listing_response`).
-    let truncated = delegations.len() > UNPAGINATED_LISTING_MAX_ROWS;
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // response is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let mut delegations: Vec<_> = delegations.into_iter().collect();
+    let truncated = cap_listing_rows(&mut delegations);
     let delegations = delegations
         .into_iter()
-        .take(UNPAGINATED_LISTING_MAX_ROWS)
         .map(|(delegation_id, delegation)|
             json!({
                 "delegation_id": Address::new(&state.chain_config, delegation_id)

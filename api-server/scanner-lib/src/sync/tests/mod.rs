@@ -1384,7 +1384,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
     let balance = db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
     assert_eq!(balance, Some(Amount::from_atoms(already_unlocked_coins)));
     // check there are only 2 available utxos
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), already_unlocked_utxos);
     drop(db_tx);
 
@@ -1413,7 +1413,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
         Some(Amount::from_atoms(1 + 2 + already_unlocked_coins))
     );
     // check all of the UTXOs are available
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), 2 + already_unlocked_utxos);
     drop(db_tx);
 
@@ -1494,7 +1494,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
         Some(Amount::from_atoms(3 + 4 + already_unlocked_coins))
     );
     // check all of the UTXOs are available
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), 2 + already_unlocked_utxos);
     drop(db_tx);
 
@@ -1572,7 +1572,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
 
     assert_eq!(balance, Some(Amount::from_atoms(already_unlocked_coins)));
     // check there are no utxos as all are spent
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), already_unlocked_utxos);
     drop(db_tx);
 
@@ -1595,7 +1595,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
         Some(Amount::from_atoms(3 + 4 + already_unlocked_coins))
     );
     // check all of the UTXOs are available
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), 2 + already_unlocked_utxos);
     drop(db_tx);
 
@@ -1622,7 +1622,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
         Some(Amount::from_atoms(1 + 2 + already_unlocked_coins))
     );
     // check all of the UTXOs are available
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), 2 + already_unlocked_utxos);
     drop(db_tx);
 
@@ -1647,7 +1647,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
     let balance = db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
     assert_eq!(balance, Some(Amount::from_atoms(already_unlocked_coins)));
     // check there are no available UTXOs as all are locked
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), already_unlocked_utxos);
     drop(db_tx);
 }
@@ -1976,7 +1976,7 @@ async fn sync_and_compare(
         .unwrap()
         .unwrap_or_default();
 
-    let scanner_delegations = tx.get_pool_delegations(pool_id).await.unwrap();
+    let scanner_delegations = tx.get_pool_delegations(pool_id, u32::MAX).await.unwrap();
 
     assert_eq!(node_delegations.len(), scanner_delegations.len());
 
@@ -2127,7 +2127,7 @@ async fn check_all_destinations_are_tracked(#[case] seed: Seed) {
 
         assert_eq!(locked_amount, Some(Amount::from_atoms(1)));
 
-        let utxos = db_tx.get_address_all_utxos(address.as_str()).await.unwrap();
+        let utxos = db_tx.get_address_all_utxos(address.as_str(), u32::MAX).await.unwrap();
         // check we have 2 utxos one locked and one unlocked
         assert_eq!(utxos.len(), 2);
     }
@@ -2652,7 +2652,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     // Check Spend Address Transactions
     let spend_address = Address::new(&chain_config, spend_dest).unwrap();
     let spend_txs = db_tx
-        .get_address_transactions(spend_address.as_str())
+        .get_address_transactions(spend_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2662,7 +2662,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     // Check Refund Address Transactions
     let refund_address = Address::new(&chain_config, refund_dest).unwrap();
     let refund_txs = db_tx
-        .get_address_transactions(refund_address.as_str())
+        .get_address_transactions(refund_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2675,7 +2675,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     ]);
 
     let utxos = db_tx
-        .get_address_available_utxos(spend_address.as_str())
+        .get_address_available_utxos(spend_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2683,7 +2683,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
         .collect::<BTreeSet<_>>();
     assert_eq!(utxos, expected_utxso);
     let utxos = db_tx
-        .get_address_available_utxos(refund_address.as_str())
+        .get_address_available_utxos(refund_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2830,7 +2830,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     expected_spend_address_txs.insert(tx_spend_id);
 
     let spend_txs = db_tx
-        .get_address_transactions(spend_address.as_str())
+        .get_address_transactions(spend_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2849,7 +2849,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     // Should see Refund Tx (because it refunded the input using the key)
     expected_refund_address_txs.insert(tx_refund_id);
     let refund_txs = db_tx
-        .get_address_transactions(refund_address.as_str())
+        .get_address_transactions(refund_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2861,9 +2861,15 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
         "Refund address has spend tx"
     );
 
-    let utxos = db_tx.get_address_available_utxos(spend_address.as_str()).await.unwrap();
+    let utxos = db_tx
+        .get_address_available_utxos(spend_address.as_str(), u32::MAX)
+        .await
+        .unwrap();
     assert!(utxos.is_empty());
-    let utxos = db_tx.get_address_available_utxos(refund_address.as_str()).await.unwrap();
+    let utxos = db_tx
+        .get_address_available_utxos(refund_address.as_str(), u32::MAX)
+        .await
+        .unwrap();
     assert!(utxos.is_empty());
 }
 
@@ -3231,7 +3237,10 @@ async fn nft_owner_survives_timelock_expiry(#[case] seed: Seed) {
         .unwrap();
     assert_eq!(locked, Some(Amount::ZERO));
     // The unlocked NFT UTXO is now spendable by the owner.
-    let utxos = db_tx.get_address_available_utxos(recipient_address.as_str()).await.unwrap();
+    let utxos = db_tx
+        .get_address_available_utxos(recipient_address.as_str(), u32::MAX)
+        .await
+        .unwrap();
     assert_eq!(utxos.len(), 1);
 }
 
@@ -3328,7 +3337,11 @@ async fn reorg_across_lock_expiry_replays_from_retained_locked_row(#[case] seed:
             .unwrap();
         assert_eq!(locked, Some(Amount::from_atoms(1_000)));
         assert!(
-            db_tx.get_address_available_utxos(address.as_str()).await.unwrap().is_empty(),
+            db_tx
+                .get_address_available_utxos(address.as_str(), u32::MAX)
+                .await
+                .unwrap()
+                .is_empty(),
             "the UTXO is locked again"
         );
     }
@@ -3346,7 +3359,7 @@ async fn reorg_across_lock_expiry_replays_from_retained_locked_row(#[case] seed:
             .await
             .unwrap();
         assert_eq!(locked, Some(Amount::ZERO));
-        let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+        let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
         assert_eq!(utxos.len(), 1);
     }
 }

@@ -262,12 +262,18 @@ impl ApiServerInMemoryStorage {
     fn get_address_transactions(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<Id<Transaction>>, ApiServerStorageError> {
         Ok(self
             .address_transactions_table
             .get(address)
             .map_or_else(Vec::new, |transactions| {
-                transactions.values().flat_map(|txs| txs.iter()).cloned().collect()
+                transactions
+                    .values()
+                    .flat_map(|txs| txs.iter())
+                    .cloned()
+                    .take(max_rows as usize)
+                    .collect()
             }))
     }
 
@@ -579,8 +585,13 @@ impl ApiServerInMemoryStorage {
     fn get_pool_delegations(
         &self,
         pool_id: PoolId,
+        max_rows: u32,
     ) -> Result<BTreeMap<DelegationId, Delegation>, ApiServerStorageError> {
-        self.get_pool_delegations_at_or_below_height(pool_id, None)
+        Ok(self
+            .get_pool_delegations_at_or_below_height(pool_id, None)?
+            .into_iter()
+            .take(max_rows as usize)
+            .collect())
     }
 
     fn get_pool_delegations_at_or_below_height(
@@ -928,6 +939,7 @@ impl ApiServerInMemoryStorage {
     fn get_address_available_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
         let result = self.address_utxos.get(address).map_or(vec![], |outpoints| {
             outpoints
@@ -944,6 +956,7 @@ impl ApiServerInMemoryStorage {
                             .clone(),
                     ))
                 })
+                .take(max_rows as usize)
                 .collect()
         });
         Ok(result)
@@ -952,6 +965,7 @@ impl ApiServerInMemoryStorage {
     fn get_address_all_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
         let result = self
             .address_utxos
@@ -976,6 +990,7 @@ impl ApiServerInMemoryStorage {
                     ))
                 }
             })
+            .take(max_rows as usize)
             .collect();
         Ok(result)
     }
@@ -1003,6 +1018,7 @@ impl ApiServerInMemoryStorage {
     fn get_delegations_from_address(
         &self,
         address: &Destination,
+        max_rows: u32,
     ) -> Result<Vec<(DelegationId, Delegation)>, ApiServerStorageError> {
         Ok(self
             .delegation_table
@@ -1012,6 +1028,7 @@ impl ApiServerInMemoryStorage {
                 (last.spend_destination() == address)
                     .then_some((delegation_id.to_owned(), last.clone()))
             })
+            .take(max_rows as usize)
             .collect())
     }
 

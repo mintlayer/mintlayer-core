@@ -73,8 +73,9 @@ impl ApiServerStorageRead for ApiServerInMemoryStorageTransactionalRo<'_> {
     async fn get_address_transactions(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<Id<Transaction>>, ApiServerStorageError> {
-        self.transaction.get_address_transactions(address)
+        self.transaction.get_address_transactions(address, max_rows)
     }
 
     async fn get_token_transactions(
@@ -157,8 +158,9 @@ impl ApiServerStorageRead for ApiServerInMemoryStorageTransactionalRo<'_> {
     async fn get_pool_delegations(
         &self,
         pool_id: PoolId,
+        max_rows: u32,
     ) -> Result<BTreeMap<DelegationId, Delegation>, ApiServerStorageError> {
-        self.transaction.get_pool_delegations(pool_id)
+        self.transaction.get_pool_delegations(pool_id, max_rows)
     }
 
     async fn get_pool_delegations_at_or_below_height(
@@ -265,15 +267,17 @@ impl ApiServerStorageRead for ApiServerInMemoryStorageTransactionalRo<'_> {
     async fn get_address_available_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
-        self.transaction.get_address_available_utxos(address)
+        self.transaction.get_address_available_utxos(address, max_rows)
     }
 
     async fn get_address_all_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
-        self.transaction.get_address_all_utxos(address)
+        self.transaction.get_address_all_utxos(address, max_rows)
     }
 
     async fn get_locked_utxos_until_now(
@@ -287,8 +291,9 @@ impl ApiServerStorageRead for ApiServerInMemoryStorageTransactionalRo<'_> {
     async fn get_delegations_from_address(
         &self,
         address: &Destination,
+        max_rows: u32,
     ) -> Result<Vec<(DelegationId, Delegation)>, ApiServerStorageError> {
-        self.transaction.get_delegations_from_address(address)
+        self.transaction.get_delegations_from_address(address, max_rows)
     }
 
     async fn get_fungible_tokens_by_authority(

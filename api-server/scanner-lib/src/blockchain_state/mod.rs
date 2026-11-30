@@ -3505,7 +3505,7 @@ mod backfill_tests {
             .expect("encoding");
         {
             let tx = catching_up.storage().transaction_ro().await.unwrap();
-            let history = tx.get_address_transactions(anyone.as_str()).await.unwrap();
+            let history = tx.get_address_transactions(anyone.as_str(), u32::MAX).await.unwrap();
             assert!(
                 history.is_empty(),
                 "history rows must be deferred in catch-up mode"
@@ -3537,8 +3537,8 @@ mod backfill_tests {
             let full_tx = full.storage().transaction_ro().await.unwrap();
             let cu_tx = catching_up.storage().transaction_ro().await.unwrap();
             (
-                full_tx.get_address_transactions(anyone.as_str()).await.unwrap(),
-                cu_tx.get_address_transactions(anyone.as_str()).await.unwrap(),
+                full_tx.get_address_transactions(anyone.as_str(), u32::MAX).await.unwrap(),
+                cu_tx.get_address_transactions(anyone.as_str(), u32::MAX).await.unwrap(),
             )
         };
         assert_eq!(full_history, catchup_history);
