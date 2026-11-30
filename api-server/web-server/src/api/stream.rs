@@ -20,7 +20,7 @@ use std::{collections::BTreeSet, convert::Infallible, str::FromStr, sync::Arc, t
 use api_server_common::storage::storage_api::ApiServerStorage;
 use api_server_common::streaming::{StreamEvent, StreamEventType, StreamEventTypeParseError};
 use axum::{
-    extract::{Query, State},
+    extract::{ConnectInfo, Query, State},
     http::HeaderValue,
     response::{
         IntoResponse, Response,
@@ -81,6 +81,7 @@ pub async fn stream_events<
     R: TxSubmitClient + Send + Sync + 'static,
 >(
     State(state): State<ApiServerWebServerState<Arc<T>, Arc<R>>>,
+    ConnectInfo(peer_addr): ConnectInfo<std::net::SocketAddr>,
     Query(query): Query<StreamQuery>,
 ) -> Result<Response, ApiServerWebServerError> {
     let filter = match query.types.as_deref() {
@@ -90,11 +91,12 @@ pub async fn stream_events<
         None => StreamEventsFilter::default(),
     };
 
-    // Note: the subscription holds one of the bounded subscriber slots; when the limit has been
-    // reached, the client is rejected instead of accumulating unbounded per-connection state.
+    // Note: the subscription holds one of the bounded subscriber slots, globally and
+    // per client address; when a limit has been reached, the client is rejected instead
+    // of accumulating unbounded per-connection state.
     let subscription = state
         .stream_events
-        .try_subscribe()
+        .try_subscribe(peer_addr.ip())
         .ok_or(ApiServerWebServerError::TooManyStreamConnections)?;
     let event_stream = sse_event_stream(subscription, filter);
 

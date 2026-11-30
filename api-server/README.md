@@ -158,11 +158,22 @@ The API web server will immediately start and connect to the database locally. A
 The [real-time event stream](#real-time-event-stream) works out of the box, with no configuration changes needed for existing deployments. Four options are available for tuning:
 
 - `--stream-events-broadcast-capacity` (default 1024): how many events are buffered per connected client before the client receives a `lag` advisory event instead of the missed events.
-- `--stream-events-max-subscribers` (default 128): the maximum number of concurrently served stream connections; further clients are rejected with `429 Too Many Requests`.
+- `--stream-events-max-subscribers` (default 128): the maximum number of concurrently served stream connections; further clients are rejected with `429 Too Many Requests`. In addition to this global cap, a single client IP address can hold at most 16 subscriber slots.
 - `--stream-events-poll-interval-secs` (default 30): how often the event pump polls the database for new events, as a safety net for missed notifications.
 - `--stream-events-keepalive-interval-secs` (default 30): how often keepalive comments are sent to connected stream clients.
 
 Note that the event pump behind the stream uses the PostgreSQL LISTEN/NOTIFY mechanism on a dedicated connection, so the real-time stream requires the PostgreSQL backend.
+
+#### Browser access and cross-origin requests
+
+The API serves no web pages of its own, so a request that carries an `Origin` header is a browser request issued by some other site. To protect the default localhost-bound deployment against drive-by requests from visited web pages (and against DNS rebinding), the web server rejects such requests:
+
+- Requests with an `Origin` header are only accepted from the origin of the server itself (derived from `--bind-address`) or from other loopback addresses (local tools running on the same machine). Requests naming any other origin are answered with `403 Forbidden`.
+- When the server is bound to a loopback address, the `Host` header must name a loopback host on the listening port (`127.0.0.1:3000`, `localhost:3000`, `[::1]:3000` for the default binding), which defeats DNS rebinding. For other bindings the check is skipped, since such deployments may be reached through operator-chosen domain names.
+
+Requests that carry no `Origin` header (curl, server-to-server clients, same-origin tools) are not affected.
+
+If you intentionally expose the API to browser applications served from another origin (for example, an explorer front end on a different domain), front the web server with a reverse proxy that strips or rewrites the `Origin` header of the requests it forwards (and serves the API on the same origin as the front end, or as a path of it). Barring that, the browser clients of such a deployment receive `403` responses to every cross-origin request.
 
 ### Testing the API web server
 

@@ -16,8 +16,12 @@
 //! Real-time event streaming support: the stream event channel handle used by the web server
 //! state, the database event pump, and the bridge from the node's mempool events.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use api_server_common::streaming::{
     DEFAULT_STREAM_EVENTS_BROADCAST_CAPACITY, DEFAULT_STREAM_EVENTS_KEEPALIVE_INTERVAL,
@@ -51,6 +55,12 @@ const MEMPOOL_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
 /// The upper bound of the mempool subscription retry delay.
 const MEMPOOL_RESUBSCRIBE_DELAY_MAX: Duration = Duration::from_secs(60);
 
+/// The maximum number of concurrently served stream subscriptions from a single client
+/// IP address, in addition to the global [`StreamingConfig::max_subscribers`] cap: without
+/// a per-client bound, a single host could hold every global slot with idle connections
+/// and lock all other clients out of the stream.
+const MAX_STREAM_SUBSCRIBERS_PER_IP: usize = 16;
+
 /// Streaming-related configuration of the web server.
 #[derive(Debug, Clone)]
 pub struct StreamingConfig {
@@ -73,6 +83,7 @@ pub struct StreamEventsHandle {
     pub channel: StreamEventsChannel,
     pub config: StreamingConfig,
     subscriber_slots: Arc<tokio::sync::Semaphore>,
+    subscribers_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
 impl Default for StreamEventsHandle {
@@ -89,29 +100,70 @@ impl StreamEventsHandle {
         Self {
             channel,
             subscriber_slots: Arc::new(tokio::sync::Semaphore::new(config.max_subscribers)),
+            subscribers_per_ip: Arc::new(Mutex::new(HashMap::new())),
             config,
         }
     }
 
     /// Subscribe to the stream events, unless the configured maximum number of concurrently
-    /// served stream clients has been reached; the returned subscription holds the subscriber
-    /// slot for its whole lifetime.
-    pub fn try_subscribe(&self) -> Option<StreamEventsSubscription> {
+    /// served stream clients has been reached, globally or from the given client address;
+    /// the returned subscription holds both slots for its whole lifetime.
+    pub fn try_subscribe(&self, client_ip: IpAddr) -> Option<StreamEventsSubscription> {
+        let _ip_slot = self.try_acquire_ip_slot(client_ip)?;
         let permit = Arc::clone(&self.subscriber_slots).try_acquire_owned().ok()?;
         Some(StreamEventsSubscription {
             receiver: self.channel.subscribe(),
             _permit: permit,
+            _ip_slot,
+        })
+    }
+
+    /// Reserve one per-client-IP subscriber slot, unless
+    /// [`MAX_STREAM_SUBSCRIBERS_PER_IP`] subscriptions from this address are already
+    /// being served. The reservation is released when the returned slot is dropped.
+    fn try_acquire_ip_slot(&self, client_ip: IpAddr) -> Option<SubscriberIpSlot> {
+        let mut subscribers_per_ip =
+            self.subscribers_per_ip.lock().unwrap_or_else(PoisonError::into_inner);
+        let subscriber_count = subscribers_per_ip.entry(client_ip).or_default();
+        if *subscriber_count >= MAX_STREAM_SUBSCRIBERS_PER_IP {
+            return None;
+        }
+        *subscriber_count += 1;
+        Some(SubscriberIpSlot {
+            subscribers_per_ip: Arc::clone(&self.subscribers_per_ip),
+            ip: client_ip,
         })
     }
 }
 
 /// A stream event subscription: the broadcast receiver paired with the subscriber slot.
 ///
-/// Note: the slot is held (and the subscriber counted) until the subscription is dropped, i.e.
+/// Note: the slots are held (and the subscriber counted) until the subscription is dropped, i.e.
 /// until the client disconnects and axum drops the response stream.
 pub struct StreamEventsSubscription {
     pub receiver: tokio::sync::broadcast::Receiver<StreamEvent>,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    _ip_slot: SubscriberIpSlot,
+}
+
+/// The per-client-IP subscriber slot: releases the reservation when dropped.
+struct SubscriberIpSlot {
+    subscribers_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for SubscriberIpSlot {
+    fn drop(&mut self) {
+        let mut subscribers_per_ip =
+            self.subscribers_per_ip.lock().unwrap_or_else(PoisonError::into_inner);
+        // Note: the entry is always present here, since the slot's existence keeps it.
+        if let Some(subscriber_count) = subscribers_per_ip.get_mut(&self.ip) {
+            *subscriber_count -= 1;
+            if *subscriber_count == 0 {
+                subscribers_per_ip.remove(&self.ip);
+            }
+        }
+    }
 }
 
 /// Run the database event pump: forward the stream events committed by the scanner into the
@@ -441,5 +493,26 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    /// The per-client-IP subscriber cap must be enforced alongside the global one, and
+    /// the slots must be released when the subscriptions are dropped.
+    #[test]
+    fn subscriber_ip_slots_are_bounded_and_released() {
+        let handle = StreamEventsHandle::default();
+        let ip = IpAddr::from([192, 168, 0, 1]);
+
+        let mut subscriptions = Vec::new();
+        for _ in 0..MAX_STREAM_SUBSCRIBERS_PER_IP {
+            subscriptions.push(handle.try_subscribe(ip).expect("the per-ip cap is not reached"));
+        }
+        assert!(handle.try_subscribe(ip).is_none());
+
+        // Another address is not affected by the exhausted slots of the first one.
+        assert!(handle.try_subscribe(IpAddr::from([192, 168, 0, 2])).is_some());
+
+        // Dropping a subscription releases its slot.
+        drop(subscriptions.pop());
+        assert!(handle.try_subscribe(ip).is_some());
     }
 }

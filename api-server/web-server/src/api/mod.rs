@@ -18,13 +18,23 @@ pub mod json_helpers;
 pub mod stream;
 pub mod v2;
 
-use std::sync::Arc;
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
-use axum::{Json, Router, http::Method, response::IntoResponse, routing::get};
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    routing::get,
+};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tower_http::catch_panic::CatchPanicLayer;
-use tower_http::cors::{AllowMethods, Any, CorsLayer};
+use tower_http::cors::{AllowMethods, AllowOrigin, Any, CorsLayer};
 
 use api_server_common::storage::storage_api::ApiServerStorage;
 
@@ -32,6 +42,173 @@ use crate::{
     ApiServerWebServerState, MempoolQueryClient, TxSubmitClient, api,
     error::{ApiServerWebServerClientError, ApiServerWebServerError},
 };
+
+/// The browser request policy: which `Origin` headers a browser client is allowed to
+/// present, and (when the server is bound to a loopback address) which `Host` headers
+/// are accepted.
+///
+/// The API serves no web pages of its own, so a request carrying an `Origin` header
+/// is a browser request issued by some other site. Allowing arbitrary origins would
+/// let any web page the operator's machine visits read the API responses (and fire
+/// POSTs) cross-origin — a drive-by RPC into the localhost-bound API. Therefore only
+/// the origins of this server itself and of other loopback addresses (local tools
+/// running on the same machine) are accepted, and requests naming any other origin
+/// are rejected.
+///
+/// When the server is bound to a loopback address, the `Host` header is validated
+/// against the loopback names of the listening port as well: a DNS rebinding attack
+/// makes a browser send requests with an attacker-chosen `Host` header, which cannot
+/// be a loopback name of the listening port. For a non-loopback binding the check is
+/// skipped, since such a deployment may be reached through operator-chosen domain
+/// names that the server cannot know; operators exposing the API beyond the loopback
+/// (or serving a browser application from another origin) are expected to front the
+/// server with a reverse proxy that strips or rewrites the `Origin` header.
+#[derive(Clone)]
+struct BrowserRequestPolicy {
+    /// The `scheme://host:port` origins of this server, lowercased (e.g.
+    /// `http://127.0.0.1:3000`), derived from the listening address.
+    own_origins: Arc<[String]>,
+    /// Whether the server is bound to a loopback address; only then is the `Host`
+    /// header validated (see the type documentation).
+    strict_host_validation: bool,
+    /// The listening port, accepted in the `Host` header in the strict mode.
+    listen_port: u16,
+}
+
+impl BrowserRequestPolicy {
+    fn new(listener_addr: SocketAddr) -> Self {
+        let address_string = listener_addr.ip().to_string();
+        let mut origins = vec![format!("http://{address_string}:{}", listener_addr.port())];
+        // A loopback-bound server is reachable through the well-known loopback names
+        // too, so those origins belong to this server as well.
+        if listener_addr.ip().is_loopback() {
+            origins.push(format!("http://localhost:{}", listener_addr.port()));
+            if listener_addr.ip() != IpAddr::from([127, 0, 0, 1]) {
+                origins.push(format!("http://127.0.0.1:{}", listener_addr.port()));
+            }
+        }
+        Self {
+            own_origins: origins.into(),
+            strict_host_validation: listener_addr.ip().is_loopback(),
+            listen_port: listener_addr.port(),
+        }
+    }
+
+    /// Whether the browser request described by the headers (and, for HTTP/2, by the
+    /// URI authority) is allowed.
+    fn request_allowed(
+        &self,
+        headers: &HeaderMap,
+        uri_host: Option<&str>,
+        uri_port: Option<u16>,
+    ) -> bool {
+        for origin in headers.get_all(header::ORIGIN) {
+            let Some(origin) = origin.to_str().ok() else {
+                return false;
+            };
+            if !self.origin_allowed(origin) {
+                return false;
+            }
+        }
+        if self.strict_host_validation {
+            let mut host_seen = false;
+            for host in headers.get_all(header::HOST) {
+                let Some(host) = host.to_str().ok() else {
+                    return false;
+                };
+                host_seen = true;
+                if !self.host_allowed(host) {
+                    return false;
+                }
+            }
+            // In HTTP/2 the authority is carried by the URI instead of a Host header.
+            if !host_seen && let Some(uri_host) = uri_host {
+                let authority = match uri_port {
+                    Some(port) => format!("{uri_host}:{port}"),
+                    None => uri_host.to_owned(),
+                };
+                if !self.host_allowed(&authority) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether the given `Origin` header value names an origin a browser request may
+    /// come from: an origin of this server itself, or any loopback origin (a tool
+    /// running on the same machine).
+    fn origin_allowed(&self, origin: &str) -> bool {
+        if self.own_origins.iter().any(|own| own.eq_ignore_ascii_case(origin)) {
+            return true;
+        }
+        match parse_authority(origin) {
+            Some((host, _port)) => is_loopback_host(&host),
+            None => false,
+        }
+    }
+
+    /// Whether the given `Host` header value (or URI authority) names this server:
+    /// a loopback host on the listening port.
+    fn host_allowed(&self, authority: &str) -> bool {
+        match parse_authority(authority) {
+            Some((host, port)) => {
+                is_loopback_host(&host) && port.is_none_or(|port| port == self.listen_port)
+            }
+            None => false,
+        }
+    }
+}
+
+/// Splits an `Origin` (`scheme://host[:port][/...]`) or `Host` (`host[:port]`) header
+/// value into its lowercased host and optional port. Any userinfo, path or query
+/// suffix is not part of the authority and is dropped; an unparseable value yields
+/// `None`, which the checks treat as "not allowed".
+fn parse_authority(value: &str) -> Option<(String, Option<u16>)> {
+    let authority = value.split_once("://").map(|(_scheme, rest)| rest).unwrap_or(value);
+    // Any path/query suffix and the userinfo are not part of the host.
+    let authority = authority.split(['/', '?']).next()?;
+    let authority = authority.rsplit_once('@').map(|(_userinfo, host)| host).unwrap_or(authority);
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        // An IPv6 authority carries the host in brackets, followed by an optional port.
+        let (host, after) = rest.split_once(']')?;
+        let port = match after.strip_prefix(':') {
+            Some(port) => Some(port.parse::<u16>().ok()?),
+            None => None,
+        };
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port.parse::<u16>().ok()?)),
+            None => (authority, None),
+        }
+    };
+    Some((host.to_ascii_lowercase(), port))
+}
+
+/// The loopback hosts a browser can use to reach an API bound to the loopback
+/// interface, compared without the port.
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Rejects browser requests from origins the [`BrowserRequestPolicy`] does not allow.
+#[allow(clippy::unused_async)]
+async fn reject_disallowed_browser_requests(
+    State(policy): State<BrowserRequestPolicy>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if policy.request_allowed(
+        request.headers(),
+        request.uri().host(),
+        request.uri().port_u16(),
+    ) {
+        next.run(request).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
 
 #[allow(clippy::unused_async)]
 async fn bad_request() -> Result<(), ApiServerWebServerError> {
@@ -46,6 +223,10 @@ async fn server_status() -> Result<impl IntoResponse, ApiServerWebServerError> {
     })))
 }
 
+/// Runs the web server on the given listener until an error occurs.
+///
+/// Note: the serving type also carries the per-connection address info the stream
+/// endpoint needs, hence the inner service type.
 #[allow(dead_code)]
 pub fn web_server<
     T: ApiServerStorage + Send + Sync + 'static,
@@ -54,11 +235,27 @@ pub fn web_server<
     socket: TcpListener,
     state: ApiServerWebServerState<Arc<T>, Arc<R>>,
     enable_post_endpoints: bool,
-) -> axum::serve::Serve<Router, Router> {
+) -> axum::serve::Serve<
+    axum::extract::connect_info::IntoMakeServiceWithConnectInfo<Router, SocketAddr>,
+    axum::middleware::AddExtension<Router, axum::extract::ConnectInfo<SocketAddr>>,
+> {
+    // The per-client address of the connection is required by the per-client address
+    // bound of the stream subscribers.
+    let listener_addr = socket.local_addr().expect("the web server listener is bound");
+    let policy = BrowserRequestPolicy::new(listener_addr);
+
+    // Note: cross-origin browser requests are rejected by the middleware below; the
+    // CORS layer only matters for the allowed (local) origins, where it lets such a
+    // client read the responses.
     let cors_layer = CorsLayer::new()
         .allow_methods(AllowMethods::list([Method::GET, Method::POST]))
         .allow_headers(Any)
-        .allow_origin(Any);
+        .allow_origin(AllowOrigin::predicate({
+            let policy = policy.clone();
+            move |origin: &HeaderValue, _parts: &axum::http::request::Parts| {
+                policy.origin_allowed(origin.to_str().unwrap_or_default())
+            }
+        }));
 
     let routes = Router::new()
         .route("/", get(server_status))
@@ -66,10 +263,132 @@ pub fn web_server<
         .fallback(bad_request)
         .with_state(state)
         .layer(cors_layer)
+        .layer(axum::middleware::from_fn_with_state(
+            policy,
+            reject_disallowed_browser_requests,
+        ))
         // Defense-in-depth: map an unexpected handler panic to a 500 response
         // instead of tearing down the serving task. Note this only takes effect
         // when the process is built with an unwinding panic strategy.
         .layer(CatchPanicLayer::new());
 
-    axum::serve(socket, routes)
+    axum::serve(
+        socket,
+        routes.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loopback_policy(port: u16) -> BrowserRequestPolicy {
+        BrowserRequestPolicy::new(SocketAddr::from(([127, 0, 0, 1], port)))
+    }
+
+    fn public_policy(port: u16) -> BrowserRequestPolicy {
+        BrowserRequestPolicy::new(SocketAddr::from(([192, 168, 1, 5], port)))
+    }
+
+    fn headers(entries: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in entries {
+            headers.insert(
+                header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn authority_parsing() {
+        assert_eq!(
+            parse_authority("http://127.0.0.1:3000"),
+            Some(("127.0.0.1".to_owned(), Some(3000)))
+        );
+        assert_eq!(
+            parse_authority("https://localhost"),
+            Some(("localhost".to_owned(), None))
+        );
+        assert_eq!(
+            parse_authority("http://[::1]:1234/x?y"),
+            Some(("::1".to_owned(), Some(1234)))
+        );
+        assert_eq!(
+            parse_authority("EVIL.example:80"),
+            Some(("evil.example".to_owned(), Some(80)))
+        );
+        // Userinfo and a trailing path are not part of the host.
+        assert_eq!(
+            parse_authority("http://user@localhost:3000/path"),
+            Some(("localhost".to_owned(), Some(3000)))
+        );
+        // Unparseable ports and malformed values are rejected.
+        assert_eq!(parse_authority("localhost:not-a-port"), None);
+        assert_eq!(parse_authority("http://[::1"), None);
+    }
+
+    #[test]
+    fn loopbound_policy_accepts_local_origins_only() {
+        let policy = loopback_policy(3000);
+        assert!(policy.origin_allowed("http://localhost:5500"));
+        assert!(policy.origin_allowed("http://127.0.0.1:3000"));
+        assert!(policy.origin_allowed("http://LOCALHOST:3000"));
+        assert!(!policy.origin_allowed("http://evil.example"));
+        assert!(!policy.origin_allowed("http://evil.example:3000"));
+        assert!(!policy.origin_allowed("null"));
+        assert!(!policy.origin_allowed("not an origin"));
+    }
+
+    #[test]
+    fn loopbound_policy_validates_the_host_header() {
+        let policy = loopback_policy(3000);
+        assert!(policy.host_allowed("127.0.0.1:3000"));
+        assert!(policy.host_allowed("localhost:3000"));
+        assert!(policy.host_allowed("LOCALHOST:3000"));
+        assert!(policy.host_allowed("[::1]:3000"));
+        // A portless loopback Host header is tolerated; anything else is a
+        // rebinding-shaped request and is rejected.
+        assert!(policy.host_allowed("localhost"));
+        assert!(!policy.host_allowed("evil.example:3000"));
+        assert!(!policy.host_allowed("localhost:3001"));
+        assert!(!policy.host_allowed("192.168.1.5:3000"));
+        assert!(!policy.host_allowed("garbage"));
+    }
+
+    #[test]
+    fn public_policy_skips_the_host_check_but_keeps_the_origin_check() {
+        let policy = public_policy(3000);
+        // Without an Origin header (non-browser traffic, possibly through the
+        // operator's proxy setup) the Host header may name the operator's domain:
+        // it is not checked in the non-strict mode.
+        assert!(policy.request_allowed(
+            &headers(&[("host", "api.operator.example")]),
+            Some("api.operator.example"),
+            None,
+        ));
+        // A cross-origin browser request naming another site is rejected regardless
+        // of the Host header value (an operator serving a browser client from another
+        // origin is expected to strip the Origin header at the proxy).
+        assert!(!policy.request_allowed(
+            &headers(&[("host", "api.operator.example"), ("origin", "http://evil.example")]),
+            Some("api.operator.example"),
+            None,
+        ));
+        // The origin of the server itself is accepted.
+        assert!(policy.request_allowed(
+            &headers(&[("host", "api.operator.example"), ("origin", "http://192.168.1.5:3000")]),
+            Some("api.operator.example"),
+            None,
+        ));
+    }
+
+    #[test]
+    fn requests_without_an_origin_header_are_not_browser_requests() {
+        let policy = loopback_policy(3000);
+        assert!(policy.request_allowed(&headers(&[("host", "127.0.0.1:3000")]), None, None));
+        let policy = public_policy(3000);
+        assert!(policy.request_allowed(&headers(&[]), None, None));
+    }
 }
