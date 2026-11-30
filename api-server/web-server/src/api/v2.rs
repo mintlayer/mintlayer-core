@@ -43,8 +43,8 @@ use common::{
     Uint256,
     address::Address,
     chain::{
-        Block, ChainConfig, Destination, OutPointSourceId, SignedTransaction, Transaction,
-        TxOutput, UtxoOutPoint,
+        AccountCommand, Block, ChainConfig, Destination, OutPointSourceId, SignedTransaction,
+        Transaction, TxInput, TxOutput, UtxoOutPoint,
         block::timestamp::BlockTimestamp,
         make_token_id,
         tokens::{IsTokenFreezable, IsTokenFrozen, IsTokenUnfreezable, TokenId},
@@ -527,10 +527,11 @@ impl FromStr for TxOrdering {
 /// entries carry no utxo details; the number of the input entries still matches the
 /// number of the transaction inputs.
 ///
-/// The decimals of the tokens transferred by the outputs are resolved from the
-/// api-server storage or, if the issuance of the token is part of the pending listing
-/// itself, from the issuing transaction; tokens whose decimals cannot be known are
-/// rendered with zero decimals.
+/// The decimals of the tokens transferred by the outputs or referenced by the
+/// inputs (like a token minted by the transaction without being transferred by
+/// any output) are resolved from the api-server storage or, if the issuance of
+/// the token is part of the pending listing itself, from the issuing transaction;
+/// tokens whose decimals cannot be known are rendered with zero decimals.
 async fn pending_tx_additional_info<S: ApiServerStorageRead>(
     db_tx: &S,
     tx: &SignedTransaction,
@@ -611,9 +612,36 @@ fn pending_issuance_decimals(
     decimals
 }
 
-/// The ids of the version 1 tokens transferred by the outputs of the transaction.
+/// The ids of the version 1 tokens referenced by the transaction: the ones
+/// transferred by the outputs and the ones referenced by the account command
+/// inputs, like a token minted by the transaction without being transferred
+/// by any of its outputs.
 fn tx_token_ids(tx: &SignedTransaction) -> BTreeSet<TokenId> {
-    common::chain::output_values_holder::collect_token_v1_ids_from_output_values_holder(tx)
+    let mut token_ids =
+        common::chain::output_values_holder::collect_token_v1_ids_from_output_values_holder(tx);
+    for input in tx.transaction().inputs() {
+        if let TxInput::AccountCommand(_, cmd) = input {
+            match cmd {
+                AccountCommand::MintTokens(token_id, _)
+                | AccountCommand::UnmintTokens(token_id)
+                | AccountCommand::FreezeToken(token_id, _)
+                | AccountCommand::UnfreezeToken(token_id)
+                | AccountCommand::LockTokenSupply(token_id)
+                | AccountCommand::ChangeTokenAuthority(token_id, _)
+                | AccountCommand::ChangeTokenMetadataUri(token_id, _) => {
+                    token_ids.insert(*token_id);
+                }
+                // The tokens of an order-referencing command are those of the
+                // referenced order, which may not be indexed yet (it can be
+                // created by a transaction still pending in the same mempool),
+                // and the rendered responses of these commands carry no decimal
+                // amounts, so unlike the confirmed-path collection in the
+                // scanner, the orders are not looked up here.
+                AccountCommand::ConcludeOrder(_) | AccountCommand::FillOrder(..) => {}
+            }
+        }
+    }
+    token_ids
 }
 
 pub async fn mempool_transactions<
@@ -941,12 +969,13 @@ pub async fn transaction<
                 .ok_or(ApiServerWebServerError::NotFound(
                     ApiServerWebServerNotFoundError::TransactionNotFound,
                 ))?;
-            // If the transaction transfers tokens whose issuance is pending as
-            // well, the decimals are taken from the mempool listing, like in
-            // the listing endpoint; otherwise the storage is the only source.
-            // The listing (bounded by the query permits) is only fetched if
-            // some of the transferred tokens is not indexed yet, i.e. it may
-            // be an issuance pending in the mempool itself, so that the cost
+            // If the transaction transfers or references (e.g. mints) tokens
+            // whose issuance is pending as well, the decimals are taken from
+            // the mempool listing, like in the listing endpoint; otherwise the
+            // storage is the only source. The listing (bounded by the query
+            // permits) is only fetched if some of the referenced tokens is not
+            // indexed yet, i.e. it may be an issuance pending in the mempool
+            // itself, so that the cost
             // of the request does not scale with the size of the mempool for
             // the transactions transferring the already known tokens.
             //
@@ -2884,5 +2913,29 @@ mod tests {
             obj.contains_key("fee"),
             "tx_to_json must emit the `fee` key: {obj:?}"
         );
+    }
+
+    /// A transaction that mints a token without transferring it by any output
+    /// references the token from the account command input alone: the pending
+    /// rendering must resolve the decimals of such a token too, like it does
+    /// for the tokens transferred by the outputs.
+    #[test]
+    fn tx_token_ids_include_the_tokens_of_the_account_command_inputs() {
+        use common::chain::{AccountCommand, AccountNonce, tokens::TokenId};
+
+        let minted_token_id = TokenId::new(H256::zero());
+        let tx = TransactionBuilder::new()
+            .add_input(
+                TxInput::from_command(
+                    AccountNonce::new(0),
+                    AccountCommand::MintTokens(minted_token_id, Amount::from_atoms(1000)),
+                ),
+                InputWitness::NoSignature(None),
+            )
+            .build();
+
+        let token_ids = tx_token_ids(&tx);
+
+        assert_eq!(token_ids.iter().collect::<Vec<_>>(), vec![&minted_token_id]);
     }
 }

@@ -44,10 +44,15 @@ pub enum TokenDecimals<'a> {
 }
 
 impl TokenDecimals<'_> {
+    /// The decimals are presentational: the atoms amounts of the responses are
+    /// authoritative regardless of the decimals, so a token whose decimals are
+    /// not known (e.g. a token minted by a transaction without being transferred
+    /// by any output, or referenced before its issuance is indexed) is rendered
+    /// with zero decimals instead of failing the rendering of the response.
     fn get(&self, token_id: &TokenId) -> u8 {
         match self {
-            Self::Single(decimals) => decimals.expect("must exist"),
-            Self::Map(map) => *map.get(token_id).expect("must exist"),
+            Self::Single(decimals) => decimals.unwrap_or(0),
+            Self::Map(map) => map.get(token_id).copied().unwrap_or(0),
         }
     }
 }
