@@ -46,13 +46,15 @@ mod collect_search_data {
         },
         primitives::{Amount, BlockCount, BlockHeight, H256, Idable},
     };
-    use consensus::calculate_target_required_from_block_index;
+    use consensus::{PoSTimestampSearchInputData, calculate_target_required_from_block_index};
     use crypto::{
         key::{KeyKind, PrivateKey},
         vrf::{VRFKeyKind, VRFPrivateKey},
     };
 
     use crate::detail::utils::make_ancestor_getter;
+
+    use crate::find_timestamps_for_staking;
 
     use super::*;
 
@@ -82,7 +84,7 @@ mod collect_search_data {
             make_block_builder(&mut tf).build_and_process(&mut rng).unwrap();
         }
 
-        let (pool_id, pool_pledge, _pool_stake_outpoint) =
+        let (pool_id, pool_pledge, _pool_stake_outpoint, _vrf_sk) =
             create_pool(&mut tf, &mut rng, &mut utxo_for_spending);
         let pool_creation_height = tf.best_block_index().block_height();
 
@@ -341,7 +343,7 @@ mod collect_search_data {
             make_block_builder(&mut tf).build_and_process(&mut rng).unwrap();
         }
 
-        let (pool_id, pool_pledge, stake_outpoint) =
+        let (pool_id, pool_pledge, stake_outpoint, vrf_sk) =
             create_pool(&mut tf, &mut rng, &mut utxo_for_spending);
         let pool_creation_height = tf.best_block_index().block_height();
 
@@ -446,6 +448,19 @@ mod collect_search_data {
             None,
         );
         assert_eq!(search_data, expected_data);
+
+        // The search results must be keyed by the block heights carried by the search data,
+        // i.e. only by the heights where the pool had a balance; a regression to an
+        // index-based keying over the requested (mostly skipped) range would produce keys
+        // outside of pool_creation_height + 1..=decommission_height.
+        let secret_input_data = PoSTimestampSearchInputData::new(pool_id, vrf_sk);
+        let timestamps = find_timestamps_for_staking(secret_input_data, search_data).await.unwrap();
+        assert!(
+            timestamps
+                .keys()
+                .all(|height| *height > pool_creation_height && *height <= decommission_height),
+            "Timestamps must be keyed by the heights where the pool had a balance: {timestamps:?}"
+        );
     }
 
     #[rstest]
@@ -608,8 +623,8 @@ mod collect_search_data {
         tf: &mut TestFramework,
         rng: &mut impl CryptoRng,
         utxo_for_spending: &mut UtxoForSpending,
-    ) -> (PoolId, Amount, UtxoOutPoint) {
-        let (_, vrf_pk) = VRFPrivateKey::new_from_rng(rng, VRFKeyKind::Schnorrkel);
+    ) -> (PoolId, Amount, UtxoOutPoint, VRFPrivateKey) {
+        let (vrf_sk, vrf_pk) = VRFPrivateKey::new_from_rng(rng, VRFKeyKind::Schnorrkel);
         let min_stake_pool_pledge =
             tf.chainstate.get_chain_config().min_stake_pool_pledge().into_atoms();
         let pledge = Amount::from_atoms(
@@ -627,7 +642,7 @@ mod collect_search_data {
             UtxoOutPoint::new(OutPointSourceId::Transaction(tx.transaction().get_id()), 0);
         make_block_builder(tf).add_transaction(tx).build_and_process(rng).unwrap();
 
-        (pool_id, pledge, stake_outpoint)
+        (pool_id, pledge, stake_outpoint, vrf_sk)
     }
 
     fn decommission_pool(
@@ -781,5 +796,122 @@ mod search {
         let result2 = find_timestamps_for_staking(secret_input_data, search_data2).await.unwrap();
 
         assert_eq!(result1, result2);
+    }
+}
+
+mod search_height_range {
+    use common::primitives::BlockHeight;
+
+    use crate::{
+        BlockProductionError,
+        detail::timestamp_searcher::{
+            MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE, validate_and_clamp_search_height_range,
+        },
+    };
+
+    // A range far below the tip must be rejected even though its own length is small:
+    // collecting the search data rewinds the chain in memory from the tip down to the
+    // range start, so the rewind depth must be bounded as well.
+    #[test]
+    fn rewind_depth_too_large_is_rejected() {
+        let min_height = BlockHeight::one();
+        let best_height_plus_one = BlockHeight::new(MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE + 2);
+
+        let err = validate_and_clamp_search_height_range(
+            min_height,
+            Some(BlockHeight::new(2)),
+            best_height_plus_one,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BlockProductionError::HeightRangeTooLarge(min_height, best_height_plus_one)
+        );
+
+        // The same must hold for the default, tip-derived max_height.
+        let err = validate_and_clamp_search_height_range(min_height, None, best_height_plus_one)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BlockProductionError::HeightRangeTooLarge(min_height, best_height_plus_one)
+        );
+    }
+
+    // The caps are exclusive: a range spanning exactly MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE
+    // heights down from the tip is rejected, while the largest allowed distance from the
+    // tip is accepted, with the default max_height returned unmodified.
+    #[test]
+    fn rewind_depth_cap_boundaries() {
+        let best_height_plus_one = BlockHeight::new(1_000_000);
+        let min_height_too_far =
+            BlockHeight::new(best_height_plus_one.into_int() - MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE);
+
+        let err =
+            validate_and_clamp_search_height_range(min_height_too_far, None, best_height_plus_one)
+                .unwrap_err();
+        assert_eq!(
+            err,
+            BlockProductionError::HeightRangeTooLarge(min_height_too_far, best_height_plus_one)
+        );
+
+        let min_height_closest_allowed = BlockHeight::new(
+            best_height_plus_one.into_int() - (MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE - 1),
+        );
+        let clamped_max_height = validate_and_clamp_search_height_range(
+            min_height_closest_allowed,
+            None,
+            best_height_plus_one,
+        )
+        .unwrap();
+        assert_eq!(clamped_max_height, best_height_plus_one);
+    }
+
+    // An oversized requested range is rejected before clamping, with the caller-supplied
+    // max_height echoed in the error.
+    #[test]
+    fn requested_range_too_large_is_rejected_before_clamping() {
+        let min_height = BlockHeight::one();
+        let requested_max_height = BlockHeight::new(MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE + 2);
+
+        let err = validate_and_clamp_search_height_range(
+            min_height,
+            Some(requested_max_height),
+            BlockHeight::one(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BlockProductionError::HeightRangeTooLarge(min_height, requested_max_height)
+        );
+    }
+
+    // WrongHeightRange must echo the caller-supplied max_height rather than the clamped
+    // one, so that the error reflects what was actually sent.
+    #[test]
+    fn wrong_height_range_reports_requested_max_height() {
+        let requested_max_height = BlockHeight::new(105);
+
+        let err = validate_and_clamp_search_height_range(
+            BlockHeight::new(100),
+            Some(requested_max_height),
+            BlockHeight::new(50),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BlockProductionError::WrongHeightRange(BlockHeight::new(100), requested_max_height)
+        );
+
+        // A zero min_height is rejected the same way.
+        let err = validate_and_clamp_search_height_range(
+            BlockHeight::zero(),
+            Some(requested_max_height),
+            BlockHeight::new(50),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BlockProductionError::WrongHeightRange(BlockHeight::zero(), requested_max_height)
+        );
     }
 }

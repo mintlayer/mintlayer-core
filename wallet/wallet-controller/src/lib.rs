@@ -916,6 +916,10 @@ where
     ///
     /// `min_height` must not be zero; `max_height` must not exceed the best block height plus one.
     ///
+    /// The length of the height range, its distance from the chain tip and
+    /// `seconds_to_check_for_height` are capped; the call fails with an error if the caps
+    /// are exceeded.
+    ///
     /// If `check_all_timestamps_between_blocks` is `false`, `seconds_to_check_for_height + 1` is the number
     /// of seconds that will be checked at each height in the range.
     /// If `check_all_timestamps_between_blocks` is `true`, `seconds_to_check_for_height` only applies to the

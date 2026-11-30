@@ -119,6 +119,18 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
       significantly increases its speed at the cost of a potential db corruption if the
       system crashes in the meantime; the node automatically switches back to the normal
       mode of operation when the download/bootstrapping finishes.
+    - the timestamp search request parameters are now capped: besides the height range
+      length and `seconds_to_check_for_height` caps, the distance from the chain tip to
+      the requested range is capped as well, because collecting the search data rewinds
+      the chain in memory down to the oldest requested height while holding the
+      chainstate lock. Oversized requests fail with `Timestamp search height range is
+      too large` or `Too many seconds to check for height` errors instead of stalling
+      the node.
+    - the `TimestampSearchData` structure returned by
+      `blockprod_collect_timestamp_search_data_e2e` now carries the block height of
+      every entry and has a new encoding: a node and a wallet built from different sides
+      of this change fail to decode each other's search data with an opaque decode
+      error.
 
   - Node CLI:
     - the help text now documents the accepted values and defaults of the constrained
@@ -130,6 +142,14 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
       likewise now require an explicit `true`/`false` value. This makes the absence of an
       option distinguishable from an explicit opt-out, so a value from the configuration
       file is no longer silently overridden by the command line or the environment.
+
+### Fixed
+  - Node:
+    - the timestamp search (`node_find_timestamps_for_staking` and
+      `blockprod_collect_timestamp_search_data_e2e`) no longer panics on pools that have
+      no balance at some of the requested heights (e.g. pools that were decommissioned
+      within the range or didn't exist yet at its start); such heights are skipped and
+      the resulting timestamps are keyed by the actual block heights.
 
 ## [1.4.5] - 2026-11-10
 

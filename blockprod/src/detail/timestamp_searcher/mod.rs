@@ -130,32 +130,8 @@ impl TimestampSearchData {
         let best_block_index = get_best_block_index(chainstate)?;
         let best_height_plus_one = best_block_index.block_height().next_height();
 
-        // Reject an oversized requested range before clamping, so that a caller passing a
-        // max_height far beyond the chain tip gets a validation error rather than a request
-        // that is silently truncated to the tip.
-        if let Some(max_height) = max_height {
-            ensure!(
-                max_height.into_int().saturating_sub(min_height.into_int())
-                    < MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE,
-                BlockProductionError::HeightRangeTooLarge(min_height, max_height)
-            );
-        }
-
-        let max_height = max_height.unwrap_or(best_height_plus_one);
-        let max_height = std::cmp::min(max_height, best_height_plus_one);
-
-        ensure!(
-            min_height.into_int() > 0 && min_height <= max_height,
-            BlockProductionError::WrongHeightRange(min_height, max_height)
-        );
-
-        // The default max_height is derived from the best block height, so the effective
-        // range must be capped as well. The range of a single height is allowed, i.e. the
-        // range length (the difference plus one) must not exceed the cap.
-        ensure!(
-            max_height.into_int() - min_height.into_int() < MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE,
-            BlockProductionError::HeightRangeTooLarge(min_height, max_height)
-        );
+        let max_height =
+            validate_and_clamp_search_height_range(min_height, max_height, best_height_plus_one)?;
 
         let pool_balances = {
             let _on_scope_exit = log_scope_exec_time("Obtaining pool balances");
@@ -266,6 +242,58 @@ impl TimestampSearchData {
     }
 }
 
+/// Validate the requested height range against the chain tip and return the effective
+/// max_height to use.
+///
+/// Both the requested range length and the distance from the chain tip to the range are
+/// capped by MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE: collecting the search data rewinds the
+/// chain in memory from the tip down to the oldest requested height while holding the
+/// chainstate lock, so even a tiny range far below the tip would otherwise make a single
+/// request stall block processing for as long as an unbounded rewind takes.
+fn validate_and_clamp_search_height_range(
+    min_height: BlockHeight,
+    max_height: Option<BlockHeight>,
+    best_height_plus_one: BlockHeight,
+) -> Result<BlockHeight, BlockProductionError> {
+    // Reject an oversized requested range before clamping, so that a caller passing a
+    // max_height far beyond the chain tip gets a validation error rather than a request
+    // that is silently truncated to the tip.
+    if let Some(max_height) = max_height {
+        ensure!(
+            max_height.into_int().saturating_sub(min_height.into_int())
+                < MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE,
+            BlockProductionError::HeightRangeTooLarge(min_height, max_height)
+        );
+    }
+
+    let clamped_max_height = max_height.unwrap_or(best_height_plus_one);
+    let clamped_max_height = std::cmp::min(clamped_max_height, best_height_plus_one);
+
+    ensure!(
+        min_height.into_int() > 0 && min_height <= clamped_max_height,
+        // Echo the caller-supplied max_height, if any, rather than the clamped one, so
+        // that the error reflects what was actually sent.
+        BlockProductionError::WrongHeightRange(
+            min_height,
+            max_height.unwrap_or(clamped_max_height)
+        )
+    );
+
+    // The distance from the tip to the range must be capped even when the requested range
+    // itself is small; this bounds the rewind depth of the balance collection below.
+    // Together with the requested-range check above, this also caps the effective range
+    // length, because the clamped max_height never exceeds the requested one. The range of
+    // a single height is allowed, i.e. the distance (the difference) must be strictly
+    // below the cap.
+    ensure!(
+        best_height_plus_one.into_int().saturating_sub(min_height.into_int())
+            < MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE,
+        BlockProductionError::HeightRangeTooLarge(min_height, best_height_plus_one)
+    );
+
+    Ok(clamped_max_height)
+}
+
 /// Collect search data that can be subsequently passed into find_timestamps_for_staking
 /// to perform timestamps search.
 ///
@@ -275,8 +303,12 @@ impl TimestampSearchData {
 ///
 /// `min_height` must not be zero; `max_height` must not exceed the best block height plus one
 /// (this value is assumed if `None` is passed). The length of the range must not exceed
-/// MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE heights and `seconds_to_check_for_height` must not exceed
-/// MAX_SECONDS_TO_CHECK_FOR_HEIGHT seconds, otherwise an error is returned.
+/// MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE heights, the distance from the best block height plus one
+/// to `min_height` must not exceed MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE either, and
+/// `seconds_to_check_for_height` must not exceed MAX_SECONDS_TO_CHECK_FOR_HEIGHT seconds,
+/// otherwise an error is returned. The distance from the tip must be capped as well because
+/// collecting the data rewinds the chain in memory down to `min_height` while holding the
+/// chainstate lock, so even a small range far below the tip would stall block processing.
 ///
 /// If `check_all_timestamps_between_blocks` is false, `seconds_to_check_for_height + 1` is
 /// the number of seconds that will be checked at each height in the range.
