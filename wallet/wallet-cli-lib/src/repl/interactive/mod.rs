@@ -18,7 +18,7 @@ pub mod log;
 mod wallet_completions;
 mod wallet_prompt;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Command;
 use itertools::Itertools;
@@ -44,6 +44,20 @@ use crate::{
 };
 
 const HISTORY_MAX_LINES: usize = 1000;
+
+/// The history file stores entered command lines, which can include the seed phrase and
+/// passphrases, so it must not be readable by anyone but the owner.
+#[cfg(unix)]
+fn restrict_history_file_permissions(file_name: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(file_name, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_history_file_permissions(_file_name: &Path) -> std::io::Result<()> {
+    Ok(())
+}
 
 const HISTORY_MENU_NAME: &str = "history_menu";
 const COMPLETION_MENU_NAME: &str = "completion_menu";
@@ -263,8 +277,10 @@ pub fn run<N: NodeInterface>(
     let history = if let Some(file_name) = history_file {
         let h: Box<dyn History> = Box::new(
             FileBackedHistory::with_file(HISTORY_MAX_LINES, file_name.clone())
-                .map_err(|e| WalletCliError::FileError(file_name, e.to_string()))?,
+                .map_err(|e| WalletCliError::FileError(file_name.clone(), e.to_string()))?,
         );
+        restrict_history_file_permissions(&file_name)
+            .map_err(|e| WalletCliError::FileError(file_name, e.to_string()))?;
         Some(h)
     } else {
         None
@@ -600,6 +616,29 @@ mod view_hook_tests {
     use super::*;
     use reedline::Signal;
     use rstest::rstest;
+
+    #[cfg(unix)]
+    #[test]
+    fn history_file_permissions_are_restricted_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wallet_cli_history_test_{}_owner_only",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let history_path = dir.join("history.txt");
+
+        let _history =
+            FileBackedHistory::with_file(HISTORY_MAX_LINES, history_path.clone()).unwrap();
+        restrict_history_file_permissions(&history_path).unwrap();
+
+        let mode = std::fs::metadata(&history_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     // The view lines must answer before the confirmation gate and without
     // touching the event loop, so a dummy channel stands in for it. Grammar
