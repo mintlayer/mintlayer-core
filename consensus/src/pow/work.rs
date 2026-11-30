@@ -134,9 +134,16 @@ where
 
 impl PoW {
     /// The difference (in block time) between the current block and 2016th block before the current one.
+    ///
+    /// Known quirk (CHAINSTATE-10-1): when the retarget anchor timestamp is ahead of the tip
+    /// timestamp (a miner ratcheting timestamps downward across a retarget interval), the effective
+    /// timespan is negative and wraps here to a value near `u64::MAX`, which the clamp below
+    /// saturates to `max_target_timespan_in_secs`, easing the difficulty up to 4x. This matches the
+    /// pre-existing release behavior exactly; switching to Bitcoin-style signed/saturating semantics
+    /// (clamping to the minimum timespan, i.e. a difficulty increase) would be a consensus-visible
+    /// change requiring coordinated activation.
     fn actual_timespan(&self, prev_block_blocktime: u64, retarget_blocktime: u64) -> u64 {
-        // TODO: this needs to be fixed because it could suffer from an underflow
-        let actual_timespan = prev_block_blocktime - retarget_blocktime;
+        let actual_timespan = prev_block_blocktime.wrapping_sub(retarget_blocktime);
 
         num::clamp(
             actual_timespan,
@@ -269,6 +276,8 @@ mod tests {
     use rstest::rstest;
     use std::str::FromStr;
 
+    use super::PoW;
+
     //TODO: add `CalculateNextWorkRequired` test cases from Bitcoin
 
     #[rstest]
@@ -311,5 +320,23 @@ mod tests {
                 .unwrap();
 
         assert!(!check_proof_of_work(hash, bits).unwrap());
+    }
+
+    // CHAINSTATE-10-1: a miner ratcheting timestamps downward across a retarget interval makes the
+    // anchor timestamp exceed the tip timestamp. This must not panic and must not produce a wrapped
+    // in-range timespan; the wrapped value saturates via the clamp to the maximum target timespan,
+    // identical to the pre-existing release behavior.
+    #[test]
+    fn actual_timespan_with_anchor_ahead_of_tip_clamps_to_max_timespan() {
+        let cfg = create_mainnet();
+        let pow = PoW::new(&cfg);
+
+        let retarget_blocktime = 1_700_000_000_u64;
+        let prev_block_blocktime = retarget_blocktime - 10_000;
+
+        assert_eq!(
+            pow.actual_timespan(prev_block_blocktime, retarget_blocktime),
+            pow.max_target_timespan_in_secs()
+        );
     }
 }
