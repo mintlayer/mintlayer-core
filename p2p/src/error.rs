@@ -64,10 +64,10 @@ pub enum ProtocolError {
     DuplicatedTransactionAnnouncement(Id<Transaction>),
     #[error("Announced too many transactions (limit is {0})")]
     TransactionAnnouncementLimitExceeded(usize),
-    #[error("The rate of the requested data serving is exceeded (serving weight {0})")]
+    #[error(
+        "The serving weight {0} of the request exceeds the whole serving budget bucket, so it can never be served (see the SyncServing* protocol config values)"
+    )]
     SyncServingRateLimitExceeded(u32),
-    #[error("The peer doesn't read from its socket fast enough, so its egress queue is full")]
-    EgressQueueFull,
 }
 
 /// Peer state errors (Errors either for an individual peer or for the [`PeerManager`](crate::peer_manager::PeerManager))
@@ -310,10 +310,6 @@ impl BanScore for ProtocolError {
             ProtocolError::DuplicatedTransactionAnnouncement(_) => 20,
             ProtocolError::TransactionAnnouncementLimitExceeded(_) => 20,
             ProtocolError::SyncServingRateLimitExceeded(_) => 20,
-            // A full egress queue means the peer isn't reading the data it asked for, so
-            // it's an offense, though possibly caused by a network problem on the peer's
-            // side; hence the moderate score.
-            ProtocolError::EgressQueueFull => 20,
         }
     }
 }

@@ -47,7 +47,7 @@ use crate::{
     P2pEvent, P2pEventHandler,
     config::P2pConfig,
     disconnection_reason::DisconnectionReason,
-    error::{DialError, P2pError, PeerError, ProtocolError},
+    error::{DialError, P2pError, PeerError},
     net::{
         default_backend::{
             peer,
@@ -356,19 +356,15 @@ where
         match backend_event_sender.try_send(BackendEvent::SendMessage(Box::new(message))) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
-                // The peer's egress queue is full, i.e. the peer doesn't read from its socket
-                // fast enough to keep up with the data it requested. Penalize the peer and
-                // disconnect it instead of buffering the message indefinitely.
-                log::info!(
-                    "The egress queue of peer {peer} is full; penalizing and disconnecting it"
-                );
-                let error = P2pError::ProtocolError(ProtocolError::EgressQueueFull);
-                if let Err(err) = self.conn_event_sender.send(ConnectivityEvent::Misbehaved {
-                    peer_id: peer,
-                    error,
-                }) {
-                    log::debug!("Cannot report the misbehavior of peer {peer}: {err}");
-                }
+                // The peer's event queue is full, i.e. its peer task consumes the messages
+                // slower than they are produced (the peer task itself applies backpressure
+                // by awaiting the capacity of the socket writer queue). This isn't
+                // misbehavior: e.g. a peer on a slow link builds up such a backlog while
+                // being served a large batch of blocks. Destroy the connection without
+                // adjusting the ban score; a peer that doesn't read from its socket at all
+                // is punished by the socket write timeout instead (see the peer's
+                // `writer_loop`).
+                log::info!("The event queue of peer {peer} is full; disconnecting it");
                 self.destroy_peer(peer)
             }
             Err(TrySendError::Closed(_)) => Err(P2pError::ChannelClosed),

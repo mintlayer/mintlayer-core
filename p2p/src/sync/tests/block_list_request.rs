@@ -316,14 +316,97 @@ async fn request_same_block_while_downloading(#[case] seed: Seed) {
 }
 
 // Check that the peer's requests for blocks are metered: once the peer exhausts its
-// serving budget, further requests are refused and accrue ban score, eventually leading
-// to the peer's discouragement. See the `SyncServing*` protocol config values.
+// serving budget, further requests are paced until the budget refills, instead of being
+// refused with a ban score. See the `SyncServing*` protocol config values.
 #[tracing::instrument(skip(seed))]
 #[rstest::rstest]
 #[trace]
 #[case(Seed::from_entropy())]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn block_request_serving_rate_limit_exceeded(#[case] seed: Seed) {
+async fn block_request_serving_rate_limit_paces_requests(#[case] seed: Seed) {
+    for_each_protocol_version(|protocol_version| async move {
+        let mut rng = test_utils::random::make_seedable_rng(seed);
+
+        let chain_config = Arc::new(create_unit_test_config());
+        let mut tf = TestFramework::builder(&mut rng)
+            .with_chain_config(chain_config.as_ref().clone())
+            .build();
+        // Process two blocks to finish the initial block download.
+        let block1_index = tf.make_block_builder().build_and_process(&mut rng).unwrap().unwrap();
+        let block2_index = tf.make_block_builder().build_and_process(&mut rng).unwrap().unwrap();
+        let block1 = tf.block(*block1_index.block_id());
+        let block2 = tf.block(*block2_index.block_id());
+
+        // A budget that a single requested block exhausts entirely; refilling it takes
+        // a second of (mocked) time, which is what paces the second request.
+        let p2p_config = Arc::new(test_p2p_config_with_protocol_config(ProtocolConfig {
+            sync_serving_bucket_size: SyncServingBucketSize::new(100),
+            sync_serving_refill_rate: SyncServingRefillRate::new(100),
+            sync_serving_block_cost: SyncServingBlockCost::new(100),
+            ..Default::default()
+        }));
+
+        // The node's block manager reads the (mocked) clock, so the test can advance it
+        // to make the serving budget refill.
+        let time_getter = BasicTestTimeGetter::new();
+
+        let mut node = TestNode::builder(protocol_version)
+            .with_chain_config(chain_config)
+            .with_p2p_config(Arc::clone(&p2p_config))
+            .with_chainstate(tf.into_chainstate())
+            .with_common_time_getter(&time_getter)
+            .build()
+            .await;
+
+        let peer = node.connect_peer(PeerId::new(), protocol_version).await;
+
+        // The first request fits the budget, so the block is served.
+        peer.send_block_sync_message(BlockSyncMessage::BlockListRequest(BlockListRequest::new(
+            vec![block1.get_id()],
+        )))
+        .await;
+
+        let (sent_to, message) = node.get_sent_block_sync_message().await;
+        assert_eq!(peer.get_id(), sent_to);
+        assert_eq!(
+            message,
+            BlockSyncMessage::BlockResponse(BlockResponse::new(block1.clone()))
+        );
+
+        // The second request exceeds the remaining budget, so the node waits for the
+        // budget to refill instead of refusing the request.
+        peer.send_block_sync_message(BlockSyncMessage::BlockListRequest(BlockListRequest::new(
+            vec![block2.get_id()],
+        )))
+        .await;
+
+        // Give the budget enough time to refill and check that the block is served.
+        time_getter.advance_time(std::time::Duration::from_secs(1));
+        let (sent_to, message) = node.get_sent_block_sync_message().await;
+        assert_eq!(peer.get_id(), sent_to);
+        assert_eq!(
+            message,
+            BlockSyncMessage::BlockResponse(BlockResponse::new(block2.clone()))
+        );
+
+        // Pacing must not accrue any ban score.
+        node.assert_no_peer_manager_event().await;
+        node.assert_no_sync_message().await;
+
+        node.join_subsystem_manager().await;
+    })
+    .await;
+}
+
+// Check that a block request whose serving weight exceeds the whole serving budget
+// bucket can never be served; such a request is refused with a ban score. See the
+// `SyncServing*` protocol config values.
+#[tracing::instrument(skip(seed))]
+#[rstest::rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_request_exceeding_serving_bucket_is_refused(#[case] seed: Seed) {
     for_each_protocol_version(|protocol_version| async move {
         let mut rng = test_utils::random::make_seedable_rng(seed);
 
@@ -335,10 +418,10 @@ async fn block_request_serving_rate_limit_exceeded(#[case] seed: Seed) {
         let block = tf.make_block_builder().build(&mut rng);
         tf.process_block(block.clone(), BlockSource::Local).unwrap().unwrap();
 
-        // A budget that a single requested block exhausts entirely.
+        // A budget that a single requested block exceeds entirely.
         let p2p_config = Arc::new(test_p2p_config_with_protocol_config(ProtocolConfig {
-            sync_serving_bucket_size: SyncServingBucketSize::new(100),
-            sync_serving_refill_rate: SyncServingRefillRate::new(1),
+            sync_serving_bucket_size: SyncServingBucketSize::new(99),
+            sync_serving_refill_rate: SyncServingRefillRate::new(100),
             sync_serving_block_cost: SyncServingBlockCost::new(100),
             ..Default::default()
         }));
@@ -352,20 +435,6 @@ async fn block_request_serving_rate_limit_exceeded(#[case] seed: Seed) {
 
         let peer = node.connect_peer(PeerId::new(), protocol_version).await;
 
-        // The first request fits the budget, so the block is served.
-        peer.send_block_sync_message(BlockSyncMessage::BlockListRequest(BlockListRequest::new(
-            vec![block.get_id()],
-        )))
-        .await;
-
-        let (sent_to, message) = node.get_sent_block_sync_message().await;
-        assert_eq!(peer.get_id(), sent_to);
-        assert_eq!(
-            message,
-            BlockSyncMessage::BlockResponse(BlockResponse::new(block.clone()))
-        );
-
-        // The second request exceeds the remaining budget, so it's refused with a ban score.
         peer.send_block_sync_message(BlockSyncMessage::BlockListRequest(BlockListRequest::new(
             vec![block.get_id()],
         )))

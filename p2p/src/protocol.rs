@@ -107,8 +107,12 @@ make_config_setting!(
 // (`SyncServingBucketSize`) and then up to 100 blocks or 10000 headers per second
 // (`SyncServingRefillRate`) on a sustained basis. These amounts are far above the needs of
 // honest synchronization (a peer can only request data it intends to store, and its own
-// processing limits its request rate), while a peer that exceeds the limits is refused data
-// and accrues ban score, eventually leading to its discouragement.
+// processing limits its request rate). Once the budget is exhausted, further responses are
+// delayed (paced) until enough budget accrues, which throttles peers that honestly
+// synchronize faster than the refill rate instead of punishing them, while still bounding
+// the sustained serving rate. Only a request whose serving weight exceeds the whole bucket
+// can never be served; it's refused with a ban score, eventually leading to the peer's
+// discouragement.
 make_config_setting!(SyncServingBucketSize, u32, 200_000);
 make_config_setting!(SyncServingRefillRate, u32, 10_000);
 make_config_setting!(SyncServingBlockCost, u32, 100);

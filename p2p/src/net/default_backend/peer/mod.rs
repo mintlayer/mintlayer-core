@@ -23,7 +23,7 @@ use std::{
 };
 
 use tokio::{
-    sync::mpsc::{self, error::TrySendError, unbounded_channel},
+    sync::mpsc::{self, unbounded_channel},
     task::JoinHandle,
 };
 
@@ -62,12 +62,14 @@ use super::types::{CategorizedMessage, HandshakeNonce, Message, can_send_will_di
 
 /// The capacity of the queue of messages waiting to be written to the peer's socket.
 ///
-/// This bounds the amount of data the node buffers for a peer that reads from its socket
-/// slower than the node produces messages for it (every queued message can be as large as
-/// the maximum message size; in practice such messages are mostly block responses).
-/// When the queue is full, the peer is considered a slow reader: it's penalized and
-/// disconnected instead of being buffered indefinitely. The value is generous enough for
-/// any honest peer, for which the queue only absorbs short bursts of outbound messages.
+/// This bounds the amount of data the node buffers for a peer (every queued message can
+/// be as large as the maximum message size; in practice such messages are mostly block
+/// responses). When the queue is full, the peer task awaits its capacity, so the
+/// resulting backpressure throttles the message producers (e.g. block serving) to the
+/// rate at which the peer reads from its socket, instead of buffering messages
+/// indefinitely or punishing a peer that is merely slow. A peer that stops reading from
+/// its socket altogether is punished by the socket write timeout instead (see
+/// `writer_loop`).
 pub(crate) const WRITER_MSG_QUEUE_CAPACITY: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,38 +298,29 @@ where
                     },
                     BackendEvent::SendMessage(message) => {
                         let message_tag: MessageTag = (&*message).into();
-                        match writer_cmd_sender.try_send(WriterCommand::SendMessage(message)) {
-                            Ok(()) => {},
-                            Err(TrySendError::Full(_)) => {
-                                // The peer is not reading from its socket fast enough, so its
-                                // egress queue has filled up. Penalize the peer and disconnect
-                                // it instead of buffering the messages indefinitely.
-                                log::info!(
-                                    "Egress queue of peer {peer_id} is full; the peer is a slow reader; penalizing and disconnecting"
-                                );
-                                let error = P2pError::ProtocolError(ProtocolError::EgressQueueFull);
-                                if peer_event_sender
-                                    .send(PeerEvent::Misbehaved { error })
-                                    .await
-                                    .is_err()
-                                {
-                                    log::warn!("Cannot send PeerEvent::Misbehaved");
-                                }
-                                connection_end = Some(ConnectionEnd::local(
-                                    "the peer is a slow reader, its egress queue is full",
-                                ));
-                                break None;
-                            },
-                            Err(TrySendError::Closed(_)) => {
-                                log::debug!(
-                                    "Socket writer task already closed when trying to send a message with tag {:?}",
-                                    message_tag
-                                );
-                                connection_end = Some(ConnectionEnd::local(format!(
-                                    "socket writer task already closed when trying to send a message with tag {message_tag:?}"
-                                )));
-                                break None;
-                            },
+                        // Note: await the queue capacity instead of failing on a full queue,
+                        // so that the backpressure throttles the message producers (e.g.
+                        // block serving) to the rate at which the peer reads from its socket.
+                        // Punishing the peer here would penalize honest peers with slow
+                        // links, because the queue bounds the number of buffered messages,
+                        // not the time it takes to drain it. A peer that doesn't read from
+                        // its socket at all is punished by the socket write timeout instead
+                        // (see `writer_loop`).
+                        if writer_cmd_sender
+                            .send(WriterCommand::SendMessage(message))
+                            .await
+                            .is_err()
+                        {
+                            // The writer task closes its command channel only after sending
+                            // its final event, so the event has already been buffered; handle
+                            // it just like the `writer_event_receiver` branch below does.
+                            log::debug!(
+                                "Socket writer task already closed when trying to send a message with tag {message_tag:?}"
+                            );
+                            let event = writer_event_receiver.recv().await;
+                            connection_end =
+                                Some(handle_writer_event(event, &peer_event_sender).await);
+                            break None;
                         }
                     },
                     BackendEvent::Disconnect { reason } => {
@@ -338,47 +331,8 @@ where
                     },
                 },
                 event = writer_event_receiver.recv() => {
-                    match event {
-                        Some(WriterEvent::WriterClosed(result)) => {
-                            match result {
-                                Err(err) => {
-                                    // A writer failure can be the peer's fault (e.g. it may have
-                                    // stopped reading from its socket, making the write time out),
-                                    // so report the offense if the error carries a ban score.
-                                    let ban_score = err.ban_score();
-                                    if ban_score > 0 {
-                                        log::debug!(
-                                            "Socket writer task failed: {err} (ban score: {ban_score})"
-                                        );
-                                        if peer_event_sender
-                                            .send(PeerEvent::Misbehaved { error: err.clone() })
-                                            .await
-                                            .is_err()
-                                        {
-                                            log::warn!("Cannot send PeerEvent::Misbehaved");
-                                        }
-                                    }
-                                    connection_end = Some(ConnectionEnd::from_p2p_error(&err));
-                                }
-                                Ok(()) => {
-                                    // Note: this shouldn't really happen.
-                                    log::warn!("Socket writer task closed without disconnection request");
-                                    connection_end = Some(ConnectionEnd::local(
-                                        "socket writer task closed without disconnection request",
-                                    ));
-                                }
-                            }
-                            break None;
-                        },
-                        None => {
-                            // Note: this can happen if the writer task has panicked.
-                            log::warn!("Socket writer task closed unexpectedly");
-                            connection_end = Some(ConnectionEnd::local(
-                                "socket writer task closed unexpectedly",
-                            ));
-                            break None;
-                        },
-                    }
+                    connection_end = Some(handle_writer_event(event, &peer_event_sender).await);
+                    break None;
                 }
                 event = socket_reader.recv(), if sync_msg_senders_opt.is_some() => match event {
                     Ok(message) => {
@@ -608,6 +562,43 @@ fn log_connection_closed(
         uptime,
         connection_end.reason,
     );
+}
+
+/// Handle the final (and only) event of the socket writer task.
+///
+/// A writer failure can be the peer's fault (e.g. it may have stopped reading from its
+/// socket, making the write time out), so the peer's misbehavior is reported if the
+/// error carries a ban score. The returned value describes how the connection ended.
+async fn handle_writer_event(
+    event: Option<WriterEvent>,
+    peer_event_sender: &mpsc::Sender<PeerEvent>,
+) -> ConnectionEnd {
+    match event {
+        Some(WriterEvent::WriterClosed(Err(err))) => {
+            let ban_score = err.ban_score();
+            if ban_score > 0 {
+                log::debug!("Socket writer task failed: {err} (ban score: {ban_score})");
+                if peer_event_sender
+                    .send(PeerEvent::Misbehaved { error: err.clone() })
+                    .await
+                    .is_err()
+                {
+                    log::warn!("Cannot send PeerEvent::Misbehaved");
+                }
+            }
+            ConnectionEnd::from_p2p_error(&err)
+        }
+        Some(WriterEvent::WriterClosed(Ok(()))) => {
+            // Note: this shouldn't really happen.
+            log::warn!("Socket writer task closed without disconnection request");
+            ConnectionEnd::local("socket writer task closed without disconnection request")
+        }
+        None => {
+            // Note: this can happen if the writer task has panicked.
+            log::warn!("Socket writer task closed unexpectedly");
+            ConnectionEnd::local("socket writer task closed unexpectedly")
+        }
+    }
 }
 
 async fn maybe_send_will_disconnect<S: PeerStream>(

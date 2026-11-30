@@ -117,10 +117,13 @@ pub struct PeerBlockSyncManager<T: NetworkingService> {
     /// larger response) and the associated egress memory growth caused by peers that spam
     /// requests without reading the responses. The bucket starts full and its parameters
     /// (`sync_serving_bucket_size`, `sync_serving_refill_rate`, `sync_serving_block_cost`
-    /// protocol config values) are generous enough for any honest peer, so exceeding the
-    /// limit is a punishable offense (see `ProtocolError::SyncServingRateLimitExceeded`).
-    /// Each served header costs one token; each served block costs
-    /// `sync_serving_block_cost` tokens.
+    /// protocol config values) are generous enough for any honest peer. When the budget is
+    /// exhausted, serving is paced to the refill rate (see `acquire_serving_budget`)
+    /// instead of being refused, so that peers that honestly synchronize faster than the
+    /// refill rate are throttled rather than punished. Only a request whose serving weight
+    /// exceeds the whole bucket can never be served; it's refused with a ban score (see
+    /// `ProtocolError::SyncServingRateLimitExceeded`). Each served header costs one token;
+    /// each served block costs `sync_serving_block_cost` tokens.
     sync_serve_rate_limiter: RateLimiter,
 }
 
@@ -128,6 +131,12 @@ pub struct PeerBlockSyncManager<T: NetworkingService> {
 /// Only the due-ness is checked against the (possibly mocked) clock; the interval itself
 /// is fixed so that the check cannot be postponed by other main loop activity.
 const FORK_BUDGET_RETRY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often the serving budget is re-checked while waiting for it to refill enough to
+/// serve a request (see `acquire_serving_budget`). The waiting itself is what paces the
+/// serving rate to `sync_serving_refill_rate`, so the interval only bounds the extra
+/// latency added on top of the theoretical wait.
+const SERVING_BUDGET_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct IncomingDataState {
     /// A list of headers received via the `HeaderList` message that we haven't yet
@@ -174,10 +183,17 @@ where
             *p2p_config.protocol_config.fork_download_refill_interval,
             time_getter.get_time(),
         );
-        let sync_serving_bucket_size = *p2p_config.protocol_config.sync_serving_bucket_size;
+        // The serving rate limiter settings are protocol config values that only tests
+        // modify; clamp them so that a misconfiguration (a zero bucket or refill rate)
+        // results in deterministic refusals (see `acquire_serving_budget`) instead of a
+        // panicking or eternally waiting peer task.
+        let sync_serving_bucket_size =
+            (*p2p_config.protocol_config.sync_serving_bucket_size).max(1);
+        let sync_serving_refill_rate =
+            (*p2p_config.protocol_config.sync_serving_refill_rate).max(1);
         let sync_serve_rate_limiter = RateLimiter::new(
             time_getter.get_time(),
-            f64::from(*p2p_config.protocol_config.sync_serving_refill_rate),
+            f64::from(sync_serving_refill_rate),
             sync_serving_bucket_size,
             sync_serving_bucket_size,
         );
@@ -515,6 +531,36 @@ where
         handle_message_processing_result(&self.peer_mgr_event_sender, self.id(), res).await
     }
 
+    /// Waits until the serving rate limiter accepts the given weight, pacing the
+    /// response to `sync_serving_refill_rate`.
+    ///
+    /// Waiting instead of refusing an over-budget request keeps peers that honestly
+    /// synchronize faster than the refill rate unpenalized, while the sustained serving
+    /// rate stays bounded by the refill rate all the same. The wait is bounded by
+    /// `weight / sync_serving_refill_rate` (at most `sync_serving_bucket_size /
+    /// sync_serving_refill_rate` for a valid request), which stays well below the peers'
+    /// sync stalling timeouts.
+    ///
+    /// Returns an error if the weight exceeds the whole bucket and thus can never be
+    /// accepted (a misconfiguration of the `SyncServing*` protocol config values; see
+    /// `ProtocolError::SyncServingRateLimitExceeded`).
+    async fn acquire_serving_budget(&mut self, weight: u32) -> Result<()> {
+        if weight > *self.p2p_config.protocol_config.sync_serving_bucket_size {
+            return Err(P2pError::ProtocolError(
+                ProtocolError::SyncServingRateLimitExceeded(weight),
+            ));
+        }
+
+        while !self
+            .sync_serve_rate_limiter
+            .accept_weighted(self.time_getter.get_time(), weight)
+        {
+            tokio::time::sleep(SERVING_BUDGET_POLL_INTERVAL).await;
+        }
+
+        Ok(())
+    }
+
     /// Processes a header request by sending requested data to the peer.
     async fn handle_header_request(&mut self, locator: Locator) -> Result<()> {
         log::debug!("Handling header request");
@@ -576,17 +622,13 @@ where
         // all headers that were available at the moment.
         self.have_sent_all_headers = headers.len() < header_count_limit;
 
-        // Meter the served data to bound the amplification a request-spamming peer can cause.
-        // See `sync_serve_rate_limiter` for details.
+        // Meter the served data to bound the amplification a request-spamming peer can
+        // cause; see `sync_serve_rate_limiter` for details. This paces the response to
+        // `sync_serving_refill_rate` instead of refusing it, so a fast honest requester
+        // is throttled rather than punished.
         let served_weight = u32::try_from(headers.len()).expect("The header count fits u32");
-        if served_weight > 0
-            && !self
-                .sync_serve_rate_limiter
-                .accept_weighted(self.time_getter.get_time(), served_weight)
-        {
-            return Err(P2pError::ProtocolError(
-                ProtocolError::SyncServingRateLimitExceeded(served_weight),
-            ));
+        if served_weight > 0 {
+            self.acquire_serving_budget(served_weight).await?;
         }
 
         self.send_headers(HeaderList::new(headers))
@@ -680,19 +722,14 @@ where
 
         // Note: we've already checked that the total number of elements in the queue
         // won't exceed max_request_blocks_count.
-        // Meter the requested data to bound the amplification a request-spamming peer can
-        // cause. See `sync_serve_rate_limiter` for details.
+        // Meter the requested data to bound the amplification a request-spamming peer
+        // can cause; see `sync_serve_rate_limiter` for details. This paces the response
+        // to `sync_serving_refill_rate` instead of refusing it, so a fast honest
+        // requester is throttled rather than punished.
         let requested_weight = u32::try_from(block_ids.len())
             .expect("The block request size is limited")
             .saturating_mul(*self.p2p_config.protocol_config.sync_serving_block_cost);
-        if !self
-            .sync_serve_rate_limiter
-            .accept_weighted(self.time_getter.get_time(), requested_weight)
-        {
-            return Err(P2pError::ProtocolError(
-                ProtocolError::SyncServingRateLimitExceeded(requested_weight),
-            ));
-        }
+        self.acquire_serving_budget(requested_weight).await?;
 
         // TODO: we might want to overwrite the queue here instead of extending it, see
         // https://github.com/mintlayer/mintlayer-core/issues/1324

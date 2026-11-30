@@ -119,6 +119,12 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
       significantly increases its speed at the cost of a potential db corruption if the
       system crashes in the meantime; the node automatically switches back to the normal
       mode of operation when the download/bootstrapping finishes.
+    - p2p: the data served in response to block and header requests is metered per peer:
+      requests beyond the serving budget are served once the budget refills (throttled,
+      not punished), and only a request that exceeds the whole budget bucket is refused
+      with a ban score. A peer that stops reading from its socket is punished and
+      disconnected when the node's socket writes to it time out, and a peer whose egress
+      backlog exceeds the pipeline capacity is disconnected without punishment.
 
   - Node CLI:
     - the help text now documents the accepted values and defaults of the constrained
