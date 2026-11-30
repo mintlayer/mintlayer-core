@@ -47,12 +47,27 @@ use crate::{
     },
     types::peer_id::PeerId,
     types::socket_address::SocketAddress,
+    utils::rate_limiter::RateLimiter,
 };
 
 use super::requested_transactions::RequestedTransactions;
 
 pub const TX_RELAY_DELAY_INTERVAL_INBOUND: Duration = Duration::from_secs(5);
 pub const TX_RELAY_DELAY_INTERVAL_OUTBOUND: Duration = Duration::from_secs(2);
+
+/// The rate of unsolicited `TransactionResponse` messages tolerated from a peer without a
+/// punishment (in tokens per second).
+///
+/// We can't punish unsolicited responses outright, because we purge
+/// `requested_transactions` from time to time, so a response can be "solicited" but
+/// forgotten. This rate bounds the volume of such forgotten responses that is tolerated
+/// while keeping a flood of these messages (one per ~40-byte frame) from being processed
+/// and logged at an unbounded rate.
+const UNSOLICITED_TX_RESPONSES_RATE_PER_SECOND: f64 = 0.1;
+/// The initial token count of the unsolicited `TransactionResponse` rate limiter.
+pub const UNSOLICITED_TX_RESPONSES_INITIAL_TOKENS: u32 = 10;
+/// The bucket size of the unsolicited `TransactionResponse` rate limiter.
+const UNSOLICITED_TX_RESPONSES_BUCKET_SIZE: u32 = 10;
 
 #[derive(Debug, Clone)]
 pub enum PeerTransactionSyncManagerLocalEvent {
@@ -90,6 +105,7 @@ pub struct PeerTransactionSyncManager<T: NetworkingService> {
     local_event_receiver: UnboundedReceiver<PeerTransactionSyncManagerLocalEvent>,
     local_notification_sender: PeerTransactionSyncManagerLocalNotificationSender,
     monotonic_time_getter: MonotonicTimeGetter,
+    time_getter: TimeGetter,
 
     /// A rolling filter of all known transactions (sent to us or sent by us)
     known_transactions: KnownTransactions,
@@ -97,6 +113,11 @@ pub struct PeerTransactionSyncManager<T: NetworkingService> {
     /// This tracks transactions that we've requested from this peer but for which we haven't
     /// received a response yet.
     requested_transactions: RequestedTransactions,
+
+    /// Token bucket bounding the rate of unsolicited `TransactionResponse` messages that
+    /// is tolerated without a ban score penalty; see
+    /// `UNSOLICITED_TX_RESPONSES_RATE_PER_SECOND` for details.
+    unsolicited_tx_responses_rate_limiter: RateLimiter,
 
     /// Txs aren't announced immediately but rather put into a collection. The announcements
     /// happen in batches at random time intervals, this makes tracing transactions' origin harder.
@@ -152,7 +173,14 @@ where
             local_notification_sender,
             monotonic_time_getter,
             known_transactions,
-            requested_transactions: RequestedTransactions::new(time_getter),
+            requested_transactions: RequestedTransactions::new(time_getter.clone()),
+            unsolicited_tx_responses_rate_limiter: RateLimiter::new(
+                time_getter.get_time(),
+                UNSOLICITED_TX_RESPONSES_RATE_PER_SECOND,
+                UNSOLICITED_TX_RESPONSES_INITIAL_TOKENS,
+                UNSOLICITED_TX_RESPONSES_BUCKET_SIZE,
+            ),
+            time_getter,
             transactions_to_announce: BTreeSet::new(),
             remote_address,
             observer,
@@ -358,24 +386,22 @@ where
         };
 
         if self.requested_transactions.remove(&id).is_none() {
-            // Don't punish peers for unsolicited tx responses.
-            //
-            // Note that in bitcoin they handle unsolicited tx responses for now, but there was
-            // a proposal to start ignoring them.
-            // E.g. see here https://lists.linuxfoundation.org/pipermail/bitcoin-dev/2021-February/018391.html
-            // and here https://github.com/bitcoin/bitcoin/pull/21224
-            // Basically, the guys who proposed this wanted to enforce the existing INV/GETDATA
-            // sequence for all nodes over the network (i.e. for wallets too).
-            // One of the reasons behind it was to be able to mitigate CPU DoS due to some heavy
-            // txs being sent. There were counterarguments though that it wouldn't help anyway.
-            //
-            // In our case this is mostly for consistency - if we already have the request/response
-            // mechanism, we should enforce it.
-            // On the other hand, we can't punish peers for sending unsolicited responses,
-            // because we purge "requested_transactions" from time to time. So it's technically
-            // possible for such a response to be "solicited" but forgotten later.
-            // So we just ignore the response.
-            log::warn!("Ignoring unsolicited TransactionResponse for tx {id:x}");
+            // We don't punish a peer for an unsolicited tx response right away, because we
+            // purge "requested_transactions" from time to time. So it's technically possible
+            // for such a response to be "solicited" but forgotten later. Instead, the volume
+            // of unsolicited responses is bounded by a token bucket: responses that exceed
+            // the tolerated rate accrue ban score through the error below, so a peer that
+            // keeps sending them is eventually discouraged.
+            // (Note that in bitcoin they handle unsolicited tx responses for now, but there
+            // was a proposal to start ignoring them, see
+            // https://lists.linuxfoundation.org/pipermail/bitcoin-dev/2021-February/018391.html
+            // and https://github.com/bitcoin/bitcoin/pull/21224)
+            log::debug!("Ignoring unsolicited TransactionResponse for tx {id:x}");
+            if !self.unsolicited_tx_responses_rate_limiter.accept(self.time_getter.get_time()) {
+                return Err(P2pError::ProtocolError(
+                    ProtocolError::UnsolicitedTransactionResponse(id),
+                ));
+            }
             return Ok(());
         }
 
@@ -460,7 +486,7 @@ where
             // want to re-broadcast a tx; and since the rolling bloom filter used to track known
             // txs can have false negatives, it's possible for a well-functioning peer to announce
             // the same tx twice.
-            log::info!("Ignoring duplicate announcement for tx {tx:x}");
+            log::debug!("Ignoring duplicate announcement for tx {tx:x}");
             return Ok(());
         }
 
@@ -476,7 +502,7 @@ where
             // in such a situation. Note that after certain time, older requests will be purged
             // from requested_transactions, after which we'll start to handle peer's tx
             // announcements again.
-            log::warn!(
+            log::debug!(
                 "Ignoring announcement for tx {tx:x} because requested_transactions is over the limit"
             );
             return Ok(());

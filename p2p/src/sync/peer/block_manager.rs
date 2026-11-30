@@ -651,12 +651,15 @@ where
         if self.chainstate_handle.is_initial_block_download().await? {
             // Note: currently this is not a normal situation, because a node in IBD wouldn't
             // send block headers to the peer in the first place, which means that the peer won't
-            // be able to ask it for blocks.
-            // TODO: return an error with a non-zero ban score instead?
-            log::warn!(
+            // be able to ask it for blocks. Requests that keep arriving in this state accrue
+            // ban score through the error below, so a peer that keeps spamming them is
+            // eventually discouraged instead of being able to produce a warn log per request.
+            log::debug!(
                 "The node is in initial block download, but the peer is asking us for blocks"
             );
-            return Ok(());
+            return Err(P2pError::ProtocolError(
+                ProtocolError::BlockRequestDuringInitialBlockDownload,
+            ));
         }
 
         // Check that a peer doesn't exceed the blocks limit.

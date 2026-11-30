@@ -104,6 +104,20 @@ pub const ADDR_RATE_INITIAL_SIZE: u32 = 1;
 /// Bucket size used to rate limit address announcements from a peer.
 pub const ADDR_RATE_BUCKET_SIZE: u32 = 10;
 
+/// The rate of repeated (or otherwise unexpected) address list requests tolerated from a
+/// peer without a punishment (in tokens per second), mirroring `MAX_ADDR_RATE_PER_SECOND`.
+/// A peer is allowed only one address list request per connection, but the bucket below
+/// absorbs stray repeats, while a sustained flood of these empty-struct messages gets
+/// punished instead of being able to produce a log entry per frame.
+const REPEATED_ADDR_LIST_REQUESTS_RATE_PER_SECOND: f64 = 0.1;
+/// The initial token count of the repeated address list requests rate limiter.
+/// Use 1 to tolerate one stray repeated request right after the first one.
+const REPEATED_ADDR_LIST_REQUESTS_INITIAL_TOKENS: u32 = 1;
+/// The bucket size of the repeated address list requests rate limiter.
+const REPEATED_ADDR_LIST_REQUESTS_BUCKET_SIZE: u32 = 10;
+/// The ban score of a repeated address list request that exceeds the tolerated rate.
+const REPEATED_ADDR_LIST_REQUESTS_BAN_SCORE: u32 = 20;
+
 /// To how many peers resend received address
 const PEER_ADDRESS_RESEND_COUNT: usize = 2;
 
@@ -482,6 +496,14 @@ where
         score: u32,
         adjustment_reason: &(impl std::fmt::Display + ?Sized),
     ) {
+        // Note: adjustments for a peer that is already being disconnected are pointless,
+        // so skip them. This also bounds the volume of score adjustment logs and
+        // (already pending) disconnection attempts that a message flood can produce after
+        // the peer got discouraged.
+        if self.pending_disconnects.contains_key(&peer_id) {
+            return;
+        }
+
         let peer = match self.peers.get(&peer_id) {
             Some(peer) => peer,
             None => return,
@@ -504,7 +526,10 @@ where
 
         peer.score = peer.score.saturating_add(score);
 
-        log::info!(
+        // Note: this log is at debug level, because a peer can trigger score adjustments
+        // at message rate (e.g. by spamming messages that carry a ban score each), which
+        // would otherwise allow it to produce an info log per message.
+        log::debug!(
             "[peer id = {}] Adjusting peer score by {}, new score: {}, reason: {}",
             peer_id,
             score,
@@ -1128,6 +1153,13 @@ where
             ADDR_RATE_BUCKET_SIZE,
         );
 
+        let repeated_addr_list_requests_rate_limiter = RateLimiter::new(
+            self.time_getter.get_time(),
+            REPEATED_ADDR_LIST_REQUESTS_RATE_PER_SECOND,
+            REPEATED_ADDR_LIST_REQUESTS_INITIAL_TOKENS,
+            REPEATED_ADDR_LIST_REQUESTS_BUCKET_SIZE,
+        );
+
         // Inherit (part of) the recent offenses of the peer's address, so that a rapid
         // reconnect can't reset the ban score accumulated before the disconnection.
         // See `PeerDb::record_recent_offense`.
@@ -1171,6 +1203,7 @@ where
             addr_list_resp_received: SetFlag::new(),
             announced_addresses,
             address_rate_limiter,
+            repeated_addr_list_requests_rate_limiter,
             discovered_own_address,
             last_tip_block_time: None,
             last_tx_time: None,
@@ -1753,7 +1786,20 @@ where
         if !Self::should_send_addresses_to(peer.peer_role)
             || peer.addr_list_req_received.test_and_set()
         {
-            log::warn!("Ignore unexpected address list request from peer {peer_id}");
+            // The volume of such requests is bounded by a token bucket: requests that
+            // exceed the tolerated rate accrue ban score, so a peer that keeps spamming
+            // this message is eventually discouraged.
+            log::debug!("Ignore unexpected address list request from peer {peer_id}");
+            let over_rate = !peer
+                .repeated_addr_list_requests_rate_limiter
+                .accept(self.time_getter.get_time());
+            if over_rate {
+                self.adjust_peer_score(
+                    peer_id,
+                    REPEATED_ADDR_LIST_REQUESTS_BAN_SCORE,
+                    "Too many unexpected address list requests",
+                );
+            }
             return;
         }
 

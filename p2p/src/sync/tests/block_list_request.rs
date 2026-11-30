@@ -19,11 +19,11 @@ use chainstate::{BlockSource, ban_score::BanScore};
 use chainstate_test_framework::TestFramework;
 use common::{
     chain::{Block, config::create_unit_test_config},
-    primitives::{Id, Idable},
+    primitives::{H256, Id, Idable},
 };
 use logging::log;
 use p2p_test_utils::create_n_blocks;
-use randomness::RngExt;
+use randomness::{Rng as _, RngExt};
 use test_utils::{BasicTestTimeGetter, random::Seed};
 
 use crate::{
@@ -448,6 +448,52 @@ async fn block_request_exceeding_serving_bucket_is_refused(#[case] seed: Seed) {
         );
 
         node.assert_no_sync_message().await;
+
+        node.join_subsystem_manager().await;
+    })
+    .await;
+}
+
+// Check that a block request received while this node is in initial block download
+// accrues ban score instead of just being ignored, so that a peer that keeps sending
+// such requests gets discouraged.
+#[tracing::instrument(skip(seed))]
+#[rstest::rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_request_during_initial_block_download(#[case] seed: Seed) {
+    for_each_protocol_version(|protocol_version| async move {
+        let mut rng = test_utils::random::make_seedable_rng(seed);
+
+        let chain_config = Arc::new(create_unit_test_config());
+        // No blocks are processed, so the node is in initial block download.
+        let mut node = TestNode::builder(protocol_version)
+            .with_chain_config(Arc::clone(&chain_config))
+            .build()
+            .await;
+
+        let peer = node.connect_peer(PeerId::new(), protocol_version).await;
+
+        let mut block_id_bytes = [0u8; 32];
+        rng.fill_bytes(&mut block_id_bytes);
+        let block_id = Id::new(H256(block_id_bytes));
+
+        peer.send_block_sync_message(BlockSyncMessage::BlockListRequest(BlockListRequest::new(
+            vec![block_id],
+        )))
+        .await;
+
+        let (adjusted_peer, score) = node.receive_adjust_peer_score_event().await;
+        assert_eq!(peer.get_id(), adjusted_peer);
+        assert_eq!(
+            score,
+            P2pError::ProtocolError(ProtocolError::BlockRequestDuringInitialBlockDownload)
+                .ban_score()
+        );
+
+        node.assert_no_sync_message().await;
+        node.assert_no_error().await;
 
         node.join_subsystem_manager().await;
     })

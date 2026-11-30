@@ -68,6 +68,10 @@ pub enum ProtocolError {
         "The serving weight {0} of the request exceeds the whole serving budget bucket, so it can never be served (see the SyncServing* protocol config values)"
     )]
     SyncServingRateLimitExceeded(u32),
+    #[error("A peer sent an unsolicited transaction response ({0})")]
+    UnsolicitedTransactionResponse(Id<Transaction>),
+    #[error("A peer requested blocks while this node is in initial block download")]
+    BlockRequestDuringInitialBlockDownload,
 }
 
 /// Peer state errors (Errors either for an individual peer or for the [`PeerManager`](crate::peer_manager::PeerManager))
@@ -310,6 +314,8 @@ impl BanScore for ProtocolError {
             ProtocolError::DuplicatedTransactionAnnouncement(_) => 20,
             ProtocolError::TransactionAnnouncementLimitExceeded(_) => 20,
             ProtocolError::SyncServingRateLimitExceeded(_) => 20,
+            ProtocolError::UnsolicitedTransactionResponse(_) => 20,
+            ProtocolError::BlockRequestDuringInitialBlockDownload => 20,
         }
     }
 }
