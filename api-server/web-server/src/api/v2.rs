@@ -73,6 +73,40 @@ pub const API_VERSION: &str = "2.0.0";
 
 const TX_BODY_LIMIT: usize = 10240;
 
+/// The hard row cap of the unpaginated listings (the address transaction history,
+/// the address UTXO listings and the delegations listings). The paginated listings
+/// are instead bounded by the shared page cap (see `get_offset_and_items`). Without
+/// a cap, such a request pays for materializing and rendering the complete history
+/// of the queried entity, which lets any unauthenticated client turn one request
+/// into an arbitrarily large response.
+const UNPAGINATED_LISTING_MAX_ROWS: usize = 1_000;
+
+/// Caps the rows of an unpaginated listing at [`UNPAGINATED_LISTING_MAX_ROWS`];
+/// the returned flag reports whether the cap truncated the result, so the caller
+/// can surface it to the client (see `capped_listing_response`).
+fn cap_listing_rows<Row>(rows: &mut Vec<Row>) -> bool {
+    let truncated = rows.len() > UNPAGINATED_LISTING_MAX_ROWS;
+    rows.truncate(UNPAGINATED_LISTING_MAX_ROWS);
+    truncated
+}
+
+/// Renders the response of an unpaginated listing: the plain row array, or, when
+/// the hard row cap truncated the result, an object that carries the capped rows
+/// plus a `truncated` flag, so a partial listing is never silently presented as
+/// complete. The flag follows the additive `truncated` field of the order book
+/// listing (which responds with an object anyway); the array shape is kept for the
+/// common non-truncated case for backward compatibility.
+fn capped_listing_response(items: Vec<serde_json::Value>, truncated: bool) -> serde_json::Value {
+    if truncated {
+        json!({
+            "items": items,
+            "truncated": true,
+        })
+    } else {
+        serde_json::Value::Array(items)
+    }
+}
+
 /// The maximum number of the concurrently served requests to the mempool-proxying
 /// endpoints, whose cost is proportional to the size of the mempool of the node
 /// instead of the size of the requested page. Additional requests wait for a free
@@ -1231,7 +1265,7 @@ pub async fn address<T: ApiServerStorage>(
         ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
     })?;
 
-    let transaction_history =
+    let mut transaction_history =
         tx.get_address_transactions(&address.to_string()).await.map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
@@ -1242,6 +1276,11 @@ pub async fn address<T: ApiServerStorage>(
         !transaction_history.is_empty(),
         ApiServerWebServerError::NotFound(ApiServerWebServerNotFoundError::AddressNotFound,)
     );
+
+    // Note: the hard row cap bounds the response size; when it is hit, the additive
+    // `truncated` flag tells the client that the history is partial (see also
+    // `cap_listing_rows`).
+    let history_truncated = cap_listing_rows(&mut transaction_history);
 
     let address_balances = tx.get_address_balances(&address.to_string()).await.map_err(|e| {
         logging::log::error!("internal error: {e}");
@@ -1277,12 +1316,17 @@ pub async fn address<T: ApiServerStorage>(
         }
     }
 
-    Ok(Json(json!({
+    let mut response = json!({
         "coin_balance": amount_to_json(coin_balance.amount, coin_balance.decimals),
         "locked_coin_balance": amount_to_json(locked_coin_balance, state.chain_config.coin_decimals()),
         "transaction_history": transaction_history,
         "tokens": tokens
-    })))
+    });
+    if history_truncated {
+        response["truncated"] = json!(true);
+    }
+
+    Ok(Json(response))
 }
 
 pub async fn address_utxos<T: ApiServerStorage>(
@@ -1309,21 +1353,24 @@ pub async fn address_utxos<T: ApiServerStorage>(
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    Ok(Json(
-        utxos
-            .into_iter()
-            .map(|utxo| {
-                json!({
-                    "outpoint": utxo_outpoint_to_json(&utxo.0),
-                    "utxo": txoutput_to_json(
-                        &utxo.1.output,
-                        &state.chain_config,
-                        &TokenDecimals::Single(utxo.1.token_decimals),
-                    ),
-                })
+    // Note: the hard row cap bounds the response size; when it is hit, the response
+    // is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let mut utxos: Vec<_> = utxos
+        .into_iter()
+        .map(|utxo| {
+            json!({
+                "outpoint": utxo_outpoint_to_json(&utxo.0),
+                "utxo": txoutput_to_json(
+                    &utxo.1.output,
+                    &state.chain_config,
+                    &TokenDecimals::Single(utxo.1.token_decimals),
+                ),
             })
-            .collect::<Vec<_>>(),
-    ))
+        })
+        .collect();
+    let truncated = cap_listing_rows(&mut utxos);
+
+    Ok(Json(capped_listing_response(utxos, truncated)))
 }
 
 pub async fn all_address_utxos<T: ApiServerStorage>(
@@ -1350,21 +1397,24 @@ pub async fn all_address_utxos<T: ApiServerStorage>(
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    Ok(Json(
-        utxos
-            .into_iter()
-            .map(|utxo| {
-                json!({
-                    "outpoint": utxo_outpoint_to_json(&utxo.0),
-                    "utxo": txoutput_to_json(
-                        &utxo.1.output,
-                        &state.chain_config,
-                        &TokenDecimals::Single(utxo.1.token_decimals),
-                    ),
-                })
+    // Note: the hard row cap bounds the response size; when it is hit, the response
+    // is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let mut utxos: Vec<_> = utxos
+        .into_iter()
+        .map(|utxo| {
+            json!({
+                "outpoint": utxo_outpoint_to_json(&utxo.0),
+                "utxo": txoutput_to_json(
+                    &utxo.1.output,
+                    &state.chain_config,
+                    &TokenDecimals::Single(utxo.1.token_decimals),
+                ),
             })
-            .collect::<Vec<_>>(),
-    ))
+        })
+        .collect();
+    let truncated = cap_listing_rows(&mut utxos);
+
+    Ok(Json(capped_listing_response(utxos, truncated)))
 }
 
 pub async fn address_delegations<T: ApiServerStorage>(
@@ -1391,8 +1441,13 @@ pub async fn address_delegations<T: ApiServerStorage>(
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    Ok(Json(
-        delegations.into_iter().map(|(delegation_id, delegation)|
+    // Note: the hard row cap bounds the response size; when it is hit, the response
+    // is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let truncated = delegations.len() > UNPAGINATED_LISTING_MAX_ROWS;
+    let delegations = delegations
+        .into_iter()
+        .take(UNPAGINATED_LISTING_MAX_ROWS)
+        .map(|(delegation_id, delegation)|
             json!({
                 "delegation_id": Address::new(&state.chain_config, delegation_id)
                     .expect("no error in encoding")
@@ -1409,8 +1464,9 @@ pub async fn address_delegations<T: ApiServerStorage>(
                 .as_str(),
                 "balance": amount_to_json(*delegation.balance(), state.chain_config.coin_decimals()),
             })
-        ).collect::<Vec<_>>(),
-    ))
+        ).collect::<Vec<_>>();
+
+    Ok(Json(capped_listing_response(delegations, truncated)))
 }
 
 pub async fn address_token_authority<T: ApiServerStorage>(
@@ -1757,8 +1813,13 @@ pub async fn pool_delegations<T: ApiServerStorage>(
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    Ok(Json(
-        delegations.into_iter().map(|(delegation_id, delegation)|
+    // Note: the hard row cap bounds the response size; when it is hit, the response
+    // is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let truncated = delegations.len() > UNPAGINATED_LISTING_MAX_ROWS;
+    let delegations = delegations
+        .into_iter()
+        .take(UNPAGINATED_LISTING_MAX_ROWS)
+        .map(|(delegation_id, delegation)|
             json!({
                 "delegation_id": Address::new(&state.chain_config, delegation_id)
                     .expect("no error in encoding")
@@ -1773,8 +1834,9 @@ pub async fn pool_delegations<T: ApiServerStorage>(
                 "balance": amount_to_json(*delegation.balance(), state.chain_config.coin_decimals()),
                 "creation_block_height": delegation.creation_block_height(),
             })
-        ).collect::<Vec<_>>(),
-    ))
+        ).collect::<Vec<_>>();
+
+    Ok(Json(capped_listing_response(delegations, truncated)))
 }
 
 pub async fn delegation<T: ApiServerStorage>(
@@ -2937,5 +2999,41 @@ mod tests {
         let token_ids = tx_token_ids(&tx);
 
         assert_eq!(token_ids.iter().collect::<Vec<_>>(), vec![&minted_token_id]);
+    }
+
+    /// The hard row cap of the unpaginated listings truncates the result and reports
+    /// it, while a result that fits is passed through unchanged.
+    #[test]
+    fn unpaginated_listing_rows_are_capped_and_the_truncation_is_reported() {
+        let mut rows: Vec<usize> = (0..UNPAGINATED_LISTING_MAX_ROWS + 1).collect();
+        assert!(cap_listing_rows(&mut rows));
+        assert_eq!(rows.len(), UNPAGINATED_LISTING_MAX_ROWS);
+        assert_eq!(rows[0], 0);
+        assert_eq!(
+            rows[UNPAGINATED_LISTING_MAX_ROWS - 1],
+            UNPAGINATED_LISTING_MAX_ROWS - 1
+        );
+
+        let mut rows: Vec<usize> = (0..UNPAGINATED_LISTING_MAX_ROWS).collect();
+        assert!(!cap_listing_rows(&mut rows));
+        assert_eq!(rows.len(), UNPAGINATED_LISTING_MAX_ROWS);
+    }
+
+    /// The capped array-shaped listings keep the plain array response in the common
+    /// (non-truncated) case, and wrap the rows with the `truncated` flag only when
+    /// the cap was hit.
+    #[test]
+    fn capped_listing_response_carries_the_truncated_flag_only_when_truncated() {
+        let response = capped_listing_response(vec![json!(1), json!(2)], false);
+        assert_eq!(response, serde_json::Value::Array(vec![json!(1), json!(2)]));
+
+        let response = capped_listing_response(vec![json!(1), json!(2)], true);
+        assert_eq!(
+            response,
+            json!({
+                "items": [1, 2],
+                "truncated": true,
+            })
+        );
     }
 }

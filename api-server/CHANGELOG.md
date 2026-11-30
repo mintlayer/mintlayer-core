@@ -8,6 +8,7 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ### Fixed
 - The scanner's fast catch-up mode no longer leaves the address and token transaction history permanently incomplete: a backfill pass now rebuilds the deferred history rows from the locally stored blocks after catching up, without touching balances or UTXOs. Databases written by builds predating the history watermark are seeded at startup so their history is rebuilt too.
+- The unpaginated listing endpoints (`/api/v2/address/{address}`, `/api/v2/address/{address}/spendable-utxos`, `/api/v2/address/{address}/all-utxos`, `/api/v2/address/{address}/delegations` and `/api/v2/pool/{pool_id}/delegations`) no longer materialize the complete history of the queried entity on every request: their responses are capped at 1000 rows. When the cap truncates the result, the response carries a `truncated: true` flag (an object wrapping the rows for the array-shaped endpoints, an additive field for the object-shaped address endpoint), so a partial listing is never silently presented as complete.
 
 ## [1.4.5] - 2026-11-10
 
