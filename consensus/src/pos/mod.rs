@@ -49,7 +49,11 @@ use utxo::UtxosView;
 
 use crate::{
     PoSFinalizeBlockInputData,
-    pos::{block_sig::check_block_signature, error::ConsensusPoSError, kernel::get_kernel_output},
+    pos::{
+        block_sig::check_block_signature,
+        error::ConsensusPoSError,
+        kernel::{check_kernel_witnesses, get_kernel_output},
+    },
 };
 
 pub use effective_pool_balance::{
@@ -139,6 +143,11 @@ where
     U: UtxosView,
     P: PoSAccountingView<Error = pos_accounting::Error>,
 {
+    // The kernel witness vector comes from the attacker-controlled block header. Check its
+    // length against the kernel inputs before anything else, so that a mismatched block is
+    // rejected here instead of crashing the node later on the block connect path.
+    check_kernel_witnesses(pos_data)?;
+
     let target = target::calculate_target_required(
         chain_config,
         pos_status,

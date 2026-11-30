@@ -174,6 +174,7 @@ impl BanScore for tx_verifier::error::InputCheckErrorPayload {
             Self::PoolNotFound(_) => 100,
             Self::OrderNotFound(_) => 100,
             Self::NonUtxoKernelInput(_) => 100,
+            Self::InputsAndSignaturesCountMismatch { .. } => 100,
             Self::UtxoView(e) => e.ban_score(),
             Self::UtxoInfoProvider(e) => e.ban_score(),
             Self::PoolInfoProvider(e) => e.ban_score(),
@@ -479,6 +480,7 @@ impl BanScore for ConsensusPoSError {
             ConsensusPoSError::FailedToCalculateCappedBalance => 100,
             ConsensusPoSError::InvalidOutputTypeInStakeKernel(_) => 100,
             ConsensusPoSError::PoolIdsInKernelUtxoAndPoSDataMismatch { .. } => 100,
+            ConsensusPoSError::KernelWitnessesAndInputsCountMismatch { .. } => 100,
         }
     }
 }

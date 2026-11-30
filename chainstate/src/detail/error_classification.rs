@@ -350,7 +350,8 @@ impl BlockProcessingErrorClassification for tx_verifier::error::InputCheckErrorP
             Self::MissingUtxo(_)
             | Self::PoolNotFound(_)
             | Self::OrderNotFound(_)
-            | Self::NonUtxoKernelInput(_) => BlockProcessingErrorClass::BadBlock,
+            | Self::NonUtxoKernelInput(_)
+            | Self::InputsAndSignaturesCountMismatch { .. } => BlockProcessingErrorClass::BadBlock,
             Self::UtxoView(e) => e.classify(),
             Self::UtxoInfoProvider(e) => e.classify(),
             Self::PoolInfoProvider(e) => e.classify(),
@@ -664,7 +665,8 @@ impl BlockProcessingErrorClassification for ConsensusPoSError {
             | ConsensusPoSError::UnsupportedConsensusVersion
             | ConsensusPoSError::FailedToCalculateCappedBalance
             | ConsensusPoSError::InvalidOutputTypeInStakeKernel(_)
-            | ConsensusPoSError::PoolIdsInKernelUtxoAndPoSDataMismatch { .. } => {
+            | ConsensusPoSError::PoolIdsInKernelUtxoAndPoSDataMismatch { .. }
+            | ConsensusPoSError::KernelWitnessesAndInputsCountMismatch { .. } => {
                 BlockProcessingErrorClass::BadBlock
             }
 

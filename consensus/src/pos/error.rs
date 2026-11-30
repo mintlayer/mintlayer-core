@@ -115,4 +115,11 @@ pub enum ConsensusPoSError {
         kernel_utxo_pool_id: PoolId,
         pos_data_pool_id: PoolId,
     },
+    #[error(
+        "Number of kernel witnesses ({kernel_witness_count}) doesn't match the number of kernel inputs ({kernel_inputs_count})"
+    )]
+    KernelWitnessesAndInputsCountMismatch {
+        kernel_inputs_count: usize,
+        kernel_witness_count: usize,
+    },
 }

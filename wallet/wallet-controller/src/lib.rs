@@ -1385,6 +1385,9 @@ where
                 | tx_verifier::error::InputCheckErrorPayload::PoolNotFound(_)
                 | tx_verifier::error::InputCheckErrorPayload::OrderNotFound(_)
                 | tx_verifier::error::InputCheckErrorPayload::NonUtxoKernelInput(_)
+                | tx_verifier::error::InputCheckErrorPayload::InputsAndSignaturesCountMismatch {
+                    ..
+                }
                 | tx_verifier::error::InputCheckErrorPayload::UtxoView(_)
                 | tx_verifier::error::InputCheckErrorPayload::UtxoInfoProvider(_)
                 | tx_verifier::error::InputCheckErrorPayload::PoolInfoProvider(_)
