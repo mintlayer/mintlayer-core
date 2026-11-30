@@ -204,7 +204,8 @@ pub mod test {
     #[rstest]
     #[trace]
     #[case(Seed::from_entropy())]
-    fn password_hash_generation_argon2id(#[case] seed: Seed) {        let password = b"SomeIncrediblyStrong___youGuessedIt___password!";
+    fn password_hash_generation_argon2id(#[case] seed: Seed) {
+        let password = b"SomeIncrediblyStrong___youGuessedIt___password!";
         let kdf_kind = KdfConfig::Argon2id {
             config: Argon2Config {
                 m_cost_memory_size: 200,
@@ -288,11 +289,12 @@ pub mod test {
     /// with a typed error instead of driving a huge allocation or computation.
     #[test]
     fn hash_from_challenge_rejects_absurd_parameters() {
-        let make_challenge = |config: Argon2Config, password_hash_len: u32| KdfChallenge::Argon2id {
-            config,
-            salt: vec![0; 32],
-            password_hash_len,
-        };
+        let make_challenge =
+            |config: Argon2Config, password_hash_len: u32| KdfChallenge::Argon2id {
+                config,
+                salt: vec![0; 32],
+                password_hash_len,
+            };
 
         // A huge password hash length
         let challenge = make_challenge(Argon2Config::new(1024, 4, 1), u32::MAX);

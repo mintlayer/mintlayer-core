@@ -91,10 +91,7 @@ pub fn argon2id_hash(
     )?;
     ensure_param_within_bounds(
         "hash length",
-        desired_hash_len
-            .get()
-            .try_into()
-            .map_err(|_| KdfError::InvalidHashSize)?,
+        desired_hash_len.get().try_into().map_err(|_| KdfError::InvalidHashSize)?,
         MAX_HASH_LEN,
     )?;
 
