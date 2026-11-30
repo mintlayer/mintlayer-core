@@ -38,7 +38,13 @@ fn gen_password(rng: &mut impl CryptoRng, len: usize) -> String {
 }
 
 fn write_file_atomically(path: &Path, data: &str) -> Result<(), std::io::Error> {
-    let path_tmp = path.with_extension("tmp");
+    // A random suffix prevents collisions between concurrent processes and rules out a
+    // symlink attack against the previously predictable "<file>.tmp" name.
+    let random_suffix = gen_password(&mut make_true_rng(), 16);
+    let mut tmp_file_name = path.as_os_str().to_os_string();
+    tmp_file_name.push(format!(".{random_suffix}.tmp"));
+    let path_tmp = PathBuf::from(tmp_file_name);
+
     let mut options = std::fs::OpenOptions::new();
 
     #[cfg(unix)]
@@ -48,7 +54,15 @@ fn write_file_atomically(path: &Path, data: &str) -> Result<(), std::io::Error> 
         options.mode(0o600);
     }
 
-    options.create(true).write(true).open(&path_tmp)?.write_all(data.as_bytes())?;
+    // `create_new` never follows a symlink and always starts with an empty file, so the
+    // content can neither be truncated by an attacker nor mixed with stale data.
+    options.write(true).create_new(true);
+
+    let mut file = options.open(&path_tmp)?;
+    if let Err(e) = file.write_all(data.as_bytes()) {
+        let _ = std::fs::remove_file(&path_tmp);
+        return Err(e);
+    }
 
     std::fs::rename(path_tmp, path)
 }
@@ -140,5 +154,81 @@ impl Drop for RpcCreds {
                 log::error!("removing cookie file {cookie_file:?} failed: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mintlayer_rpc_creds_test_{}_{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cookie_file_replaces_stale_content_and_avoids_predictable_temp_name() {
+        let dir = make_temp_dir("stale_content");
+        let cookie_path = dir.join("cookie");
+
+        // A pre-existing longer file must be fully replaced, not partially overwritten
+        std::fs::write(&cookie_path, "stale_user:stale_password_that_is_long").unwrap();
+
+        let creds = RpcCreds::cookie_file(cookie_path.clone()).unwrap();
+        let content = std::fs::read_to_string(&cookie_path).unwrap();
+        assert_eq!(content, format!("{}:{}", COOKIE_USERNAME, creds.password()));
+        assert_eq!(creds.username(), COOKIE_USERNAME);
+        assert_eq!(creds.password().len(), COOKIE_PASSWORD_LEN);
+
+        // The previously predictable "<file>.tmp" name must not be used anymore
+        assert!(!cookie_path.with_extension("tmp").exists());
+
+        // Dropping the creds removes the cookie file
+        drop(creds);
+        assert!(!cookie_path.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cookie_file_is_recreated_on_every_run() {
+        let dir = make_temp_dir("recreation");
+        let cookie_path = dir.join("cookie");
+
+        let first_password = {
+            let creds = RpcCreds::cookie_file(cookie_path.clone()).unwrap();
+            std::fs::read_to_string(&cookie_path).unwrap();
+            creds.password().to_owned()
+        };
+        let second_password = {
+            let creds = RpcCreds::cookie_file(cookie_path.clone()).unwrap();
+            creds.password().to_owned()
+        };
+        assert_ne!(first_password, second_password);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cookie_file_is_only_readable_by_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = make_temp_dir("permissions");
+        let cookie_path = dir.join("cookie");
+
+        {
+            let _creds = RpcCreds::cookie_file(cookie_path.clone()).unwrap();
+            let mode = std::fs::metadata(&cookie_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
