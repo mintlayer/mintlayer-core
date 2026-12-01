@@ -1008,9 +1008,7 @@ Parameters:
 ```
 {
     "tx": hex string,
-    "options": { "trust_policy": EITHER OF
-         1) "Trusted"
-         2) "Untrusted" },
+    "options": { "trust_policy": "Untrusted" },
 }
 ```
 
@@ -1469,9 +1467,7 @@ Parameters:
 ```
 {
     "tx": hex string,
-    "options": { "trust_policy": EITHER OF
-         1) "Trusted"
-         2) "Untrusted" },
+    "options": { "trust_policy": "Untrusted" },
 }
 ```
 

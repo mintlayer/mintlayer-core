@@ -124,6 +124,9 @@ pub(crate) fn is_deterministic_mempool_rejection(err: &mempool::error::Error) ->
                 | OrphanPoolError::NonceGapTooLarge(_)
                 | OrphanPoolError::MempoolConflict
         ),
+        // The node rejects the unsupported Trusted trust policy regardless
+        // of its state, so no retry can change the answer.
+        mempool::error::Error::TrustPolicy(_) => true,
         // Everything else is an interrupted or state-dependent evaluation.
         _ => false,
     }
@@ -336,6 +339,7 @@ mod mempool_rejection_classification_tests {
         Error as MempoolError, MempoolConflictError, MempoolPolicyError, MempoolStoreError,
         MempoolStoreInvariantError, OrphanPoolError, TxValidationError,
     };
+    use mempool::tx_options::TrustedTrustPolicyUnsupported;
 
     fn test_id(n: u64) -> Id<Transaction> {
         H256::from_low_u64_be(n).into()
@@ -369,6 +373,11 @@ mod mempool_rejection_classification_tests {
         assert!(is_deterministic_mempool_rejection(&MempoolError::Orphan(
             OrphanPoolError::TooLarge(1, 2)
         )));
+        // The unsupported Trusted trust policy: no retry can make the node
+        // accept it.
+        assert!(is_deterministic_mempool_rejection(
+            &MempoolError::TrustPolicy(TrustedTrustPolicyUnsupported)
+        ));
         // Validity: genuinely invalid transactions (this one spends a burned
         // amount, which no retry can change).
         assert!(is_deterministic_mempool_rejection(&MempoolError::Validity(
@@ -505,7 +514,7 @@ mod mempool_rejection_classification_tests {
     #[test]
     fn classifier_covers_every_error_variant() {
         use strum::EnumCount as _;
-        assert_eq!(MempoolError::COUNT, 9);
+        assert_eq!(MempoolError::COUNT, 10);
         assert_eq!(TxValidationError::COUNT, 4);
         assert_eq!(MempoolPolicyError::COUNT, 22);
         assert_eq!(OrphanPoolError::COUNT, 9);
@@ -562,6 +571,7 @@ mod mempool_rejection_classification_tests {
             MempoolError::Policy(MempoolPolicyError::NoInputs),
             MempoolError::Policy(MempoolPolicyError::TxSizeExceedsMaxBlockSize),
             MempoolError::Policy(MempoolPolicyError::DescendantOfExpiredTransaction),
+            MempoolError::TrustPolicy(TrustedTrustPolicyUnsupported),
             MempoolError::Orphan(OrphanPoolError::TooLarge(1, 2)),
             MempoolError::Validity(TxValidationError::TxValidation(
                 ConnectTransactionError::AttemptToSpendBurnedAmount,

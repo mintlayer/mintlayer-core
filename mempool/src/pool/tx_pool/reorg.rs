@@ -105,10 +105,8 @@ impl ReorgData {
     /// Split into transactions to re-add to the mempool and transactions connected to the
     /// new tip.
     ///
-    /// Transactions connected (mined) to the new tip are not re-added to the mempool, but
-    /// they are reported to the finalizer (see [`ReorgTxOutcome::ConnectedTransaction`]) so
-    /// that their orphan children are re-checked for promotion immediately instead of
-    /// lingering in the orphan pool until they expire.
+    /// Transactions connected (mined) to the new tip are not re-added to the mempool; they
+    /// are reported to the finalizer, see [`ReorgTxOutcome::ConnectedTransaction`].
     fn into_reorg_transactions(
         self,
         now: Time,
@@ -238,10 +236,8 @@ fn reorg_mempool_transactions<M: MemoryUsageEstimator>(
         }
     }
 
-    // Transactions connected to the new tip are not re-added to the mempool, but their
-    // orphan children may now have all their parents available. Feed them into the same
-    // orphan promotion path as mempool additions so those orphans are re-checked along
-    // with the orphans of the (re-)added transactions.
+    // Connected transactions are not re-added to the mempool; they go to the
+    // finalizer for orphan promotion, see `ReorgTxOutcome::ConnectedTransaction`.
     for tx in connected_txs {
         finalizer(ReorgTxOutcome::ConnectedTransaction(tx), tx_pool);
     }

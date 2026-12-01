@@ -162,6 +162,11 @@ impl MempoolRpcServer for super::MempoolHandle {
         options: TxOptionsOverrides,
     ) -> rpc::RpcResult<()> {
         let origin = LocalTxOrigin::Mempool;
+        // Enforce the trust-policy override rules at the RPC boundary, before the
+        // overrides are merged; the mempool admission path enforces the same rule.
+        if let Err(trust_policy_error) = options.reject_unsupported_trust_policy() {
+            return rpc::handle_result(Err::<(), _>(trust_policy_error));
+        }
         let options = TxOptions::default_for(origin.into()).with_overrides(options);
         let res = self
             .call_mut(move |m| m.add_transaction_local(tx.take(), origin, options).map(|_| ()))

@@ -166,6 +166,9 @@ where
         options: TxOptionsOverrides,
     ) -> crate::Result<()> {
         let origin = LocalTxOrigin::P2p;
+        // Enforce the trust-policy override rules at the p2p RPC boundary, before the
+        // overrides are merged; the mempool admission path enforces the same rule.
+        options.reject_unsupported_trust_policy().map_err(mempool::error::Error::from)?;
         let options = TxOptions::default_for(origin.into()).with_overrides(options);
         let _tx_duplicate_status = self
             .mempool_handle

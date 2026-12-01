@@ -147,11 +147,13 @@ impl TxOptionsOverrides {
     }
 }
 
+/// RPC value hint for [TxOptionsOverrides].
+///
+/// `Trusted` is deliberately not offered as a choice: it is always rejected with
+/// [TrustedTrustPolicyUnsupported], so advertising it would push clients that follow the
+/// hint into a guaranteed runtime rejection.
 impl rpc_description::HasValueHint for TxOptionsOverrides {
-    const HINT_SER: VH = VH::Object(&[(
-        "trust_policy",
-        &VH::Choice(&[&VH::StrLit("Trusted"), &VH::StrLit("Untrusted")]),
-    )]);
+    const HINT_SER: VH = VH::Object(&[("trust_policy", &VH::Choice(&[&VH::StrLit("Untrusted")]))]);
 }
 
 #[cfg(test)]
