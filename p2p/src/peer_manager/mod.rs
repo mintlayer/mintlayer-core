@@ -516,7 +516,11 @@ where
         };
 
         if self.is_whitelisted_node(peer.peer_role, &peer.peer_address) {
-            log::info!(
+            // Note: this log is at debug level, because a peer can trigger score adjustments
+            // at message rate, which would otherwise allow it to produce an info log per
+            // message. A whitelisted peer never reaches a state transition worth reporting,
+            // since its score adjustments are always ignored.
+            log::debug!(
                 "[peer id = {}] Ignoring peer score adjustment because the peer is whitelisted (adjustment: {}, reason: {})",
                 peer_id,
                 score,
@@ -579,7 +583,10 @@ where
 
         if score < *self.p2p_config.ban_config.discouragement_threshold {
             if self.is_whitelisted_node(peer_role, &peer_address) {
-                log::info!(
+                // Note: this log is at debug level, because a peer can trigger this path at
+                // connection attempt rate, which would otherwise allow it to produce an
+                // info log per attempt.
+                log::debug!(
                     concat!(
                         "Ignoring peer score adjustment on {} for peer at address {} ",
                         "because the peer is whitelisted (adjustment: {}, reason: {})"
@@ -596,7 +603,15 @@ where
                 // reset over and over. See `PeerDb::record_recent_offense`.
                 let address = peer_address.as_bannable();
                 let accumulated = self.peerdb.record_recent_offense(address, score);
-                if accumulated >= *self.p2p_config.ban_config.discouragement_threshold {
+                // Note: the already-discouraged check bounds the log volume: a discouraged
+                // address can keep offending at connection attempt rate (inbound
+                // connections from it are still accepted while below the connection cap),
+                // so without it the discouragement would be repeated, producing an info
+                // log per attempt. This mirrors the same check in the disconnection
+                // handler.
+                if accumulated >= *self.p2p_config.ban_config.discouragement_threshold
+                    && !self.peerdb.is_address_discouraged(&address)
+                {
                     log::info!(
                         "Discouraging peer at address {} after repeated offenses (accumulated score: {}, reason: {})",
                         peer_address,
@@ -607,14 +622,16 @@ where
                 } else {
                     // Note: this log is at debug level, because a peer can trigger this
                     // path at connection rate (e.g. by repeating a sub-threshold offense,
-                    // or a zero-score connection rejection like the inbound cap), which
-                    // would otherwise allow it to produce an info log per attempt. The
-                    // discouragement below is the operator-worthy, bounded summary.
+                    // by repeating an offense while already discouraged, or by a zero-score
+                    // connection rejection like the inbound cap), which would otherwise
+                    // allow it to produce an info log per attempt. The discouragement
+                    // transition above is the operator-worthy, bounded summary.
                     log::debug!(
                         concat!(
                             "Remembering a peer score adjustment on {} for peer at address {} ",
-                            "because the adjustment is below the threshold and has no immediate ",
-                            "effect (adjustment: {}, reason: {}, accumulated score: {}, threshold: {})"
+                            "because it has no immediate effect (the accumulated score is below ",
+                            "the threshold or the address is already discouraged) ",
+                            "(adjustment: {}, reason: {}, accumulated score: {}, threshold: {})"
                         ),
                         context,
                         peer_address,
@@ -630,7 +647,10 @@ where
         }
 
         if self.is_whitelisted_node(peer_role, &peer_address) {
-            log::info!(
+            // Note: this log is at debug level, because a peer can trigger this path at
+            // connection attempt rate, which would otherwise allow it to produce an info
+            // log per attempt.
+            log::debug!(
                 concat!(
                     "Ignoring peer score adjustment on {} for peer at address {} ",
                     "because the peer is whitelisted (adjustment: {}, reason: {})"
@@ -641,7 +661,14 @@ where
                 adjustment_reason,
             );
         } else {
-            log::info!(
+            // Note: this log is at debug level, because an offense that reaches the
+            // threshold can repeat at connection attempt rate (e.g. several handshake
+            // offenses carry a ban score equal to the discouragement threshold, and
+            // inbound connections from discouraged addresses are still accepted while
+            // below the connection cap), which would otherwise allow it to produce an
+            // info log per attempt. The discouragement in `discourage` below is logged at
+            // info only on the transition into the discouraged state.
+            log::debug!(
                 "Adjusting peer score of a peer at address {} by {} on {}, reason: {}",
                 peer_address,
                 score,
@@ -720,11 +747,25 @@ where
     fn discourage(&mut self, address: BannableAddress) {
         let to_disconnect = self.bannable_peers_for_addr(address);
 
-        log::info!(
-            "Discouraging {:?}, the following peers will be disconnected: {:?}",
-            address,
-            to_disconnect
-        );
+        // Note: an already discouraged address can keep committing offenses that reach
+        // the threshold (inbound connections from it are still accepted while below the
+        // connection cap), so a repeated discouragement would produce an info log per
+        // connection attempt; only the transition into the discouraged state is logged
+        // at info. The disconnections and the observer notification below still happen
+        // on every call.
+        if self.peerdb.is_address_discouraged(&address) {
+            log::debug!(
+                "Peer address {:?} is already discouraged; the following peers will be disconnected: {:?}",
+                address,
+                to_disconnect
+            );
+        } else {
+            log::info!(
+                "Discouraging {:?}, the following peers will be disconnected: {:?}",
+                address,
+                to_disconnect
+            );
+        }
 
         self.peerdb.discourage(address);
 

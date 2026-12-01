@@ -142,6 +142,28 @@ make_config_setting!(SyncServingBucketSize, u32, 200_000);
 make_config_setting!(SyncServingRefillRate, u32, 10_000);
 make_config_setting!(SyncServingBlockCost, u32, 100);
 
+// The constants below extend the amplification protection of the `SyncServing*` settings
+// to transaction serving: they define the per-peer token bucket that limits the amount of
+// transaction data this node serves in response to the peers' TransactionRequest messages.
+// A transaction request costs the peer almost nothing (37 bytes), while the response
+// carries the whole transaction (which can be up to about a block size with the default
+// chain config values), so an unrestricted request loop yields an amplification of several
+// orders of magnitude. Unlike the `SyncServing*` tokens, which abstractly represent a
+// served header or block, the tokens here are bytes: a response costs its encoded size.
+//
+// The bucket starts with at most the sustained rate's worth of data (`TxServingRefillRate`
+// bytes), so a freshly connected peer cannot instantly draw the whole bucket into its
+// egress queues without reading it. Once the budget is exhausted, further responses are
+// delayed (paced) until enough budget accrues, which throttles peers that honestly relay
+// transactions faster than the refill rate instead of punishing them, while still bounding
+// the sustained serving rate. These amounts are far above the needs of honest transaction
+// relay (peers only request transactions that were announced to them, and they read the
+// responses promptly). Only a response whose size exceeds the whole bucket can never be
+// served; it's refused with a ban score (see
+// `ProtocolError::SyncServingRateLimitExceeded`).
+make_config_setting!(TxServingBucketSize, u32, 32 * 1024 * 1024);
+make_config_setting!(TxServingRefillRate, u32, 2 * 1024 * 1024);
+
 /// Protocol configuration. These values are supposed to be modified in tests only.
 ///
 /// Note that there are basically two kinds of values here:
@@ -190,6 +212,12 @@ pub struct ProtocolConfig {
     pub sync_serving_refill_rate: SyncServingRefillRate,
     /// The token cost of serving a single block. Serving a header costs 1 token.
     pub sync_serving_block_cost: SyncServingBlockCost,
+    /// The size (in bytes) of the per-peer token bucket limiting the amount of transaction
+    /// data served in response to the peers' TransactionRequest messages. See the
+    /// explanation of the `TxServing*` settings above.
+    pub tx_serving_bucket_size: TxServingBucketSize,
+    /// How many bytes of served transaction data per second a peer earns back.
+    pub tx_serving_refill_rate: TxServingRefillRate,
     /// The maximum number of egress bytes that can be simultaneously queued for all
     /// peers. See the explanation of the `NodeEgressByteBudget` setting above.
     pub node_egress_byte_budget: NodeEgressByteBudget,

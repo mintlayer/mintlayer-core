@@ -117,6 +117,12 @@ pub const DEFAULT_MEMPOOL_EXPIRY: Duration = Duration::new(336 * 60 * 60, 0);
 
 pub const ROLLING_FEE_DECAY_INTERVAL: Duration = Duration::new(10, 0);
 
+/// Upper bound for the wall-clock span honored in a single rolling-fee decay event.
+/// A large forward wall-clock step (NTP correction, VM pause/resume) is clamped to
+/// this window, so one decay event reduces the rolling minimum fee rate by at most
+/// one base half-life instead of collapsing it to zero.
+pub const ROLLING_FEE_MAX_DECAY_WINDOW: Duration = ROLLING_FEE_BASE_HALFLIFE;
+
 pub const DEFAULT_ORPHAN_POOL_CAPACITY: usize = 100;
 
 /// A separate, smaller cap for local-origin orphans, so that they cannot starve remote peers'

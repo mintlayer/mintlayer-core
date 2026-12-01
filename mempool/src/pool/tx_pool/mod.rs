@@ -219,8 +219,9 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
         {
             return rolling_fee_rate.rolling_minimum_fee_rate();
         } else if self.clock.get_time()
-            > (rolling_fee_rate.last_rolling_fee_update() + config::ROLLING_FEE_DECAY_INTERVAL)
-                .expect("Both times come from the same clock, so this cannot happen")
+            > rolling_fee_rate
+                .last_rolling_fee_update()
+                .saturating_duration_add(config::ROLLING_FEE_DECAY_INTERVAL)
         {
             // Decay the rolling fee
             self.decay_rolling_fee_rate();

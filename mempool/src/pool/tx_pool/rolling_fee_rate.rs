@@ -19,6 +19,7 @@ use common::primitives::{Amount, time::Time};
 use logging::log;
 
 use super::FeeRate;
+use crate::config;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RollingFeeRate {
@@ -46,8 +47,21 @@ impl RollingFeeRate {
             halflife,
         );
 
-        let time_diff = (current_time - self.last_rolling_fee_update)
-            .expect("Mempool rolling feerate time invariant broken (future before past)");
+        // Saturating time deltas keep the decay immune to wall-clock anomalies: a
+        // step backwards (NTP correction, VM pause/resume, clock skew) clamps the
+        // decay window to zero so no decay is applied instead of underflowing, and
+        // a large forward step is clamped to config::ROLLING_FEE_MAX_DECAY_WINDOW
+        // so one event cannot collapse the rolling minimum fee rate.
+        let time_diff = current_time
+            .saturating_sub(self.last_rolling_fee_update)
+            .min(config::ROLLING_FEE_MAX_DECAY_WINDOW);
+        if current_time < self.last_rolling_fee_update {
+            log::warn!(
+                "Mempool rolling fee decay window clamped to zero: current time {:?} precedes last rolling fee update {:?}",
+                current_time,
+                self.last_rolling_fee_update,
+            );
+        }
         let divisor = (time_diff.as_secs() as f64 / (halflife.as_secs() as f64)).exp2();
         self.rolling_minimum_fee_rate = FeeRate::from_amount_per_kb(Amount::from_atoms(
             (self.rolling_minimum_fee_rate.atoms_per_kb() as f64 / divisor) as u128,
@@ -82,5 +96,69 @@ impl RollingFeeRate {
 
     pub fn last_rolling_fee_update(&self) -> Time {
         self.last_rolling_fee_update
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rolling_fee_rate_at(atoms_per_kb: u128, last_update: Time) -> RollingFeeRate {
+        let mut rolling_fee_rate = RollingFeeRate::new(last_update);
+        rolling_fee_rate.set_rolling_minimum_fee_rate(FeeRate::from_atoms_per_kb(atoms_per_kb));
+        rolling_fee_rate
+    }
+
+    #[test]
+    fn decay_fee_backwards_clock_step_applies_no_decay() {
+        let last_update = Time::from_secs_since_epoch(10_000);
+        let rolling_fee_rate = rolling_fee_rate_at(1_000, last_update);
+
+        // A wall-clock step backwards below the last rolling fee update must not
+        // panic and must leave the fee rate untouched (decay window clamped to zero).
+        let decayed = rolling_fee_rate.decay_fee(
+            config::ROLLING_FEE_BASE_HALFLIFE,
+            Time::from_secs_since_epoch(5_000),
+        );
+
+        assert_eq!(
+            decayed.rolling_minimum_fee_rate(),
+            FeeRate::from_atoms_per_kb(1_000)
+        );
+    }
+
+    #[test]
+    fn decay_fee_huge_forward_jump_clamped_to_max_decay_window() {
+        let last_update = Time::from_secs_since_epoch(1_000);
+        let rolling_fee_rate = rolling_fee_rate_at(1_000, last_update);
+
+        // A forward jump far beyond the maximum decay window is clamped to
+        // config::ROLLING_FEE_MAX_DECAY_WINDOW (one base half-life), so the fee
+        // rate halves instead of collapsing to zero.
+        let decayed = rolling_fee_rate.decay_fee(
+            config::ROLLING_FEE_BASE_HALFLIFE,
+            (last_update + Duration::from_secs(u64::MAX / 2)).unwrap(),
+        );
+
+        assert_eq!(
+            decayed.rolling_minimum_fee_rate(),
+            FeeRate::from_atoms_per_kb(500)
+        );
+    }
+
+    #[test]
+    fn decay_fee_within_half_life_window_is_unchanged() {
+        let last_update = Time::from_secs_since_epoch(1_000);
+        let halflife = Duration::from_secs(4_320);
+        let rolling_fee_rate = rolling_fee_rate_at(1_000, last_update);
+
+        // One half-life forward still decays the rate by exactly half, so the
+        // clamps do not alter normal decay behavior.
+        let decayed = rolling_fee_rate.decay_fee(halflife, (last_update + halflife).unwrap());
+
+        assert_eq!(
+            decayed.rolling_minimum_fee_rate(),
+            FeeRate::from_atoms_per_kb(500)
+        );
     }
 }
