@@ -387,6 +387,16 @@ async fn simulation(
 
             let orders_store = OrderAccountingAdapterToCheckFees::new(tf.chainstate.as_ref());
             let mut new_orders_cache = orders_accounting::OrdersAccountingCache::new(&orders_store);
+            // The cache the statistics oracle replays the block's fill and
+            // conclusion commands on, so the expected deltas of the later
+            // commands of the same block (e.g. a conclusion right after a fill)
+            // derive from the balances including them, mirroring the maker's
+            // sequential replay of the block's transactions. The fee
+            // accumulator below replays each transaction's commands on its own
+            // per-transaction delta over `new_orders_cache`, which must
+            // therefore stay at the post-create state.
+            let mut statistics_orders_cache =
+                orders_accounting::OrdersAccountingCache::new(&orders_store);
 
             let mut all_inputs_utxos = Vec::new();
             for tx in block.transactions() {
@@ -434,6 +444,9 @@ async fn simulation(
                         let _ = new_orders_cache
                             .create_order(order_id, order_data.as_ref().clone().into())
                             .unwrap();
+                        let _ = statistics_orders_cache
+                            .create_order(order_id, order_data.as_ref().clone().into())
+                            .unwrap();
                         order_ids.insert(order_id);
                     }
                 });
@@ -443,7 +456,7 @@ async fn simulation(
                     tx.transaction(),
                     &chain_config,
                     tf.chainstate.as_ref(),
-                    &new_orders_cache,
+                    &mut statistics_orders_cache,
                     inputs_utxos.as_slice(),
                     block_height,
                 );
@@ -579,12 +592,16 @@ fn subtract_open_order_value(
 /// The fill's effect on the open-order bucket: the give amount the fill pays
 /// out leaves the bucket and the taker's ask payment is locked in it until
 /// the conclusion, mirroring the scanner's computation of the filled amount
-/// (original price in orders v1, remaining balances in orders v0).
-fn apply_fill_to_open_order<O: OrdersAccountingView<Error = orders_accounting::Error>>(
+/// (original price in orders v1, remaining balances in orders v0). The fill is
+/// also replayed on the orders cache so the expected deltas of the later
+/// commands of the same block derive from the balances including it.
+fn apply_fill_to_open_order<
+    O: OrdersAccountingView<Error = orders_accounting::Error> + OrdersAccountingOperations,
+>(
     statistics: &mut BTreeMap<CoinOrTokenStatistic, BTreeMap<CoinOrTokenId, Amount>>,
     chain_config: &ChainConfig,
     block_height: BlockHeight,
-    orders_cache: &O,
+    orders_cache: &mut O,
     order_id: &OrderId,
     fill_amount_in_ask_currency: Amount,
 ) {
@@ -594,12 +611,12 @@ fn apply_fill_to_open_order<O: OrdersAccountingView<Error = orders_accounting::E
         .unwrap_or_else(|| panic!("order {order_id:x} filled by the simulation must exist"));
     let ask_balance = orders_cache.get_ask_balance(order_id).unwrap();
     let give_balance = orders_cache.get_give_balance(order_id).unwrap();
-    let filled_amount = match chain_config
+    let orders_version = chain_config
         .chainstate_upgrades()
         .version_at_height(block_height)
         .1
-        .orders_version()
-    {
+        .orders_version();
+    let filled_amount = match orders_version {
         OrdersVersion::V0 => {
             calculate_filled_amount(ask_balance, give_balance, fill_amount_in_ask_currency)
         }
@@ -618,14 +635,22 @@ fn apply_fill_to_open_order<O: OrdersAccountingView<Error = orders_accounting::E
 
     subtract_open_order_value(statistics, give_currency, filled_amount);
     add_open_order_value(statistics, ask_currency, fill_amount_in_ask_currency);
+
+    let _ = orders_cache
+        .fill_order(*order_id, fill_amount_in_ask_currency, orders_version)
+        .unwrap();
 }
 
 /// The conclusion's effect on the open-order bucket: the remaining give
 /// balance and the accumulated ask payments of the fills leave it, mirroring
-/// the scanner's computation of the released amounts.
-fn apply_conclusion_to_open_order<O: OrdersAccountingView<Error = orders_accounting::Error>>(
+/// the scanner's computation of the released amounts. The conclusion is also
+/// replayed on the orders cache so the later commands of the same block see
+/// the order as concluded.
+fn apply_conclusion_to_open_order<
+    O: OrdersAccountingView<Error = orders_accounting::Error> + OrdersAccountingOperations,
+>(
     statistics: &mut BTreeMap<CoinOrTokenStatistic, BTreeMap<CoinOrTokenId, Amount>>,
-    orders_cache: &O,
+    orders_cache: &mut O,
     order_id: &OrderId,
 ) {
     let order_data = orders_cache
@@ -646,6 +671,8 @@ fn apply_conclusion_to_open_order<O: OrdersAccountingView<Error = orders_account
         ask_currency,
         (order_data.ask().amount() - ask_balance).unwrap(),
     );
+
+    let _ = orders_cache.conclude_order(*order_id).unwrap();
 }
 
 fn burn_value(
@@ -676,12 +703,14 @@ fn burn_value(
     *circulating_supply = (*circulating_supply - burn_amount).unwrap();
 }
 
-fn update_statistics<O: OrdersAccountingView<Error = orders_accounting::Error>>(
+fn update_statistics<
+    O: OrdersAccountingView<Error = orders_accounting::Error> + OrdersAccountingOperations,
+>(
     statistics: &mut BTreeMap<CoinOrTokenStatistic, BTreeMap<CoinOrTokenId, Amount>>,
     tx: &Transaction,
     chain_config: &ChainConfig,
     chainstate: &dyn ChainstateInterface,
-    orders_cache: &O,
+    orders_cache: &mut O,
     inputs_utxos: &[Option<TxOutput>],
     block_height: BlockHeight,
 ) {
