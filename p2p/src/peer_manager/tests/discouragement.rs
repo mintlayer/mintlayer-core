@@ -890,6 +890,80 @@ async fn failed_handshake_offenses_accumulate(#[case] seed: Seed) {
     let _peer_mgr = peer_mgr_join_handle.await.unwrap();
 }
 
+// Check that offenses of an already discouraged address don't trigger a new discouragement.
+// Since inbound connections from discouraged addresses are still accepted while below the
+// connection cap, such an address can repeat an offense at connection attempt rate, and
+// each re-discouragement would produce an info log per attempt. Only the transition into
+// the discouraged state (the first discouragement) sets the expiration time.
+#[tracing::instrument(skip(seed))]
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test]
+async fn discouraged_address_repeat_offenses_do_not_re_discourage(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let chain_config = Arc::new(config::create_unit_test_config());
+    let ban_config = BanConfig {
+        discouragement_threshold: 100.into(),
+        discouragement_duration: Duration::from_secs(60 * 60).into(),
+    };
+    let p2p_config = Arc::new(test_p2p_config_with_ban_config(ban_config.clone()));
+
+    let time_getter = BasicTestTimeGetter::new();
+    let bind_addr = TestTransportTcp::make_address().into();
+
+    // The peer manager loop isn't run in this test: the offenses are injected by calling
+    // the failed handshake handler directly, which keeps the assertions deterministic.
+    let (mut peer_mgr, _conn_event_sender, _peer_mgr_event_sender, _cmd_receiver, _) =
+        make_standalone_peer_manager(
+            Arc::clone(&chain_config),
+            Arc::clone(&p2p_config),
+            vec![bind_addr],
+            time_getter.get_time_getter(),
+            make_seedable_rng(rng.random()),
+        );
+
+    let peer_addr = TestAddressMaker::new_random_address(&mut rng).into();
+
+    // Two failed handshakes with a sub-threshold ban score each: the offenses accumulate
+    // in the recent offense memory and the second one crosses the threshold, so the
+    // address becomes discouraged (this is the transition being tested).
+    for _ in 0..2 {
+        peer_mgr.adjust_peer_score_on_failed_handshake(peer_addr, 60, "test offense");
+    }
+    assert!(peer_mgr
+        .peerdb()
+        .is_address_discouraged(&peer_addr.as_bannable()));
+
+    let discouragement_expiries = peer_mgr
+        .peerdb()
+        .list_discouraged()
+        .map(|(_, time)| time.as_duration_since_epoch())
+        .collect::<Vec<_>>();
+    assert_eq!(discouragement_expiries.len(), 1);
+
+    // Further failed handshakes of the already discouraged address (each still carrying
+    // a sub-threshold ban score, with the accumulated score past the threshold) don't
+    // re-discourage it, i.e. don't refresh the discouragement expiration time.
+    for _ in 0..2 {
+        time_getter.advance_time(Duration::from_secs(10));
+        peer_mgr.adjust_peer_score_on_failed_handshake(peer_addr, 60, "test offense");
+
+        assert!(peer_mgr
+            .peerdb()
+            .is_address_discouraged(&peer_addr.as_bannable()));
+        assert_eq!(
+            peer_mgr
+                .peerdb()
+                .list_discouraged()
+                .map(|(_, time)| time.as_duration_since_epoch())
+                .collect::<Vec<_>>(),
+            discouragement_expiries
+        );
+    }
+}
+
 /// Like `query_peer_manager`, but retries the query (with short waits) until it returns
 /// `expected`. This is needed because the connectivity events and the queries travel
 /// through different channels, so the former may not have been processed by the time the
