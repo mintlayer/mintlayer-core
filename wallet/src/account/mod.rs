@@ -2096,31 +2096,28 @@ impl<K: AccountKeyChains> Account<K> {
     ) -> WalletResult<bool> {
         self.mark_created_stake_pool_as_seen(output, db_tx)?;
 
+        let mut found = false;
+        // Process all destinations (without short-circuiting), so that keys used by later
+        // destinations are marked as used too.
         for destination in self.collect_output_destinations(output) {
             match destination {
                 Destination::PublicKeyHash(pkh) => {
-                    let found = self.key_chain.mark_public_key_hash_as_used(db_tx, &pkh)?;
-                    if found || self.key_chain.is_public_key_hash_watched(pkh) {
-                        return Ok(true);
-                    }
+                    found |= self.key_chain.mark_public_key_hash_as_used(db_tx, &pkh)?;
+                    found |= self.key_chain.is_public_key_hash_watched(pkh);
                 }
                 Destination::PublicKey(pk) => {
-                    let found = self.key_chain.mark_public_key_as_used(db_tx, &pk)?;
-                    if found || self.key_chain.is_public_key_watched(pk.clone()) {
-                        return Ok(true);
-                    }
+                    found |= self.key_chain.mark_public_key_as_used(db_tx, &pk)?;
+                    found |= self.key_chain.is_public_key_watched(pk.clone());
                 }
-                Destination::AnyoneCanSpend => return Ok(false),
+                Destination::AnyoneCanSpend => {}
                 Destination::ClassicMultisig(_) => {
-                    if self.key_chain.get_multisig_challenge(&destination).is_some() {
-                        return Ok(true);
-                    }
+                    found |= self.key_chain.get_multisig_challenge(&destination).is_some();
                 }
                 Destination::ScriptHash(_) => {}
             }
         }
 
-        Ok(false)
+        Ok(found)
     }
 
     /// check if the output is a CreateStakePool and check if the VRF key or decommission_key
