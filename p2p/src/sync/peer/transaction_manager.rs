@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    time::Duration,
+};
 
 use tokio::{
     sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender},
@@ -29,6 +32,7 @@ use logging::log;
 use mempool::{MempoolHandle, TxOptions};
 use networking::types::ConnectionDirection;
 use randomness::make_pseudo_rng;
+use serialization::Encode;
 use utils::{const_value::ConstValue, sender_with_id::MpscUnboundedSenderWithId, sync::Arc};
 
 use crate::{
@@ -68,6 +72,104 @@ const UNSOLICITED_TX_RESPONSES_RATE_PER_SECOND: f64 = 0.1;
 pub const UNSOLICITED_TX_RESPONSES_INITIAL_TOKENS: u32 = 10;
 /// The bucket size of the unsolicited `TransactionResponse` rate limiter.
 const UNSOLICITED_TX_RESPONSES_BUCKET_SIZE: u32 = 10;
+
+/// How often the tx serving budget is re-checked while waiting for it to refill (see
+/// `acquire_tx_serving_budget`). The waiting itself is what paces the serving rate to
+/// `tx_serving_refill_rate`, so the interval only bounds the extra latency added on top
+/// of the theoretical wait.
+const TX_SERVING_BUDGET_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The number of recently served transaction ids tracked per peer for duplicate request
+/// detection; see `RecentlyServedTransactions`.
+const RECENTLY_SERVED_TX_IDS_LIMIT: usize = 1000;
+
+/// A bounded FIFO set of the transaction ids recently served to a peer.
+///
+/// It is used to punish repeated requests for the same transaction: an honest peer
+/// requests a transaction at most once per connection (it then has the transaction), so
+/// a repeated request for a recently served id accrues ban score through
+/// `ProtocolError::DuplicatedTransactionRequest`, bounding the request rate of a
+/// transaction-flood peer regardless of its serving budget.
+///
+/// The tracking is exact, unlike the `known_transactions` rolling filter, which may
+/// forget ids, because a punishment must not be evadable. The memory use is still
+/// bounded: once [`RECENTLY_SERVED_TX_IDS_LIMIT`] ids are tracked, the oldest one is
+/// forgotten. Eviction is not cheaply exploitable either: to forget an id it wants to
+/// re-request, a peer first has to get that many other transactions served, which is
+/// metered by the tx serving budget (see `tx_serve_rate_limiter`).
+struct RecentlyServedTransactions {
+    /// Fast membership check over `order`.
+    ids: BTreeSet<Id<Transaction>>,
+    /// The tracked ids in insertion order; bounded to `limit`.
+    order: VecDeque<Id<Transaction>>,
+    /// The maximum number of tracked ids.
+    limit: usize,
+}
+
+impl RecentlyServedTransactions {
+    fn new(limit: usize) -> Self {
+        Self {
+            ids: BTreeSet::new(),
+            order: VecDeque::with_capacity(limit),
+            limit,
+        }
+    }
+
+    fn contains(&self, tx_id: &Id<Transaction>) -> bool {
+        self.ids.contains(tx_id)
+    }
+
+    fn insert(&mut self, tx_id: Id<Transaction>) {
+        if self.ids.insert(tx_id) {
+            if self.order.len() >= self.limit {
+                let evicted = self
+                    .order
+                    .pop_front()
+                    .expect("The order length cannot be smaller than the limit");
+                self.ids.remove(&evicted);
+            }
+            self.order.push_back(tx_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod recently_served_transactions_tests {
+    use super::*;
+
+    fn tx_id(counter: u8) -> Id<Transaction> {
+        let mut id_bytes = [0u8; 32];
+        id_bytes[0] = counter;
+        common::primitives::H256(id_bytes).into()
+    }
+
+    #[test]
+    fn tracks_inserted_ids_without_duplicates() {
+        let mut served = RecentlyServedTransactions::new(RECENTLY_SERVED_TX_IDS_LIMIT);
+        let id = tx_id(1);
+        assert!(!served.contains(&id));
+        served.insert(id);
+        assert!(served.contains(&id));
+        // A repeated insert of an already tracked id is a no-op.
+        served.insert(id);
+        assert!(served.contains(&id));
+        assert_eq!(served.order.len(), 1);
+    }
+
+    #[test]
+    fn forgets_the_oldest_id_once_the_limit_is_reached() {
+        let mut served = RecentlyServedTransactions::new(2);
+        served.insert(tx_id(1));
+        served.insert(tx_id(2));
+        assert!(served.contains(&tx_id(1)));
+        // Inserting a third id evicts the oldest one.
+        served.insert(tx_id(3));
+        assert!(!served.contains(&tx_id(1)));
+        assert!(served.contains(&tx_id(2)));
+        assert!(served.contains(&tx_id(3)));
+        assert_eq!(served.order.len(), 2);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum PeerTransactionSyncManagerLocalEvent {
@@ -119,6 +221,29 @@ pub struct PeerTransactionSyncManager<T: NetworkingService> {
     /// `UNSOLICITED_TX_RESPONSES_RATE_PER_SECOND` for details.
     unsolicited_tx_responses_rate_limiter: RateLimiter,
 
+    /// A per-peer token bucket limiting the amount of transaction data served to the peer
+    /// in response to its `TransactionRequest` messages.
+    ///
+    /// The purpose is to prevent bandwidth amplification (a 37-byte request yields a
+    /// response that carries a whole transaction, which can be up to about a block size)
+    /// and the associated egress memory growth caused by peers that spam requests without
+    /// reading the responses. Each response costs its encoded size in bytes; the bucket
+    /// accrues at `tx_serving_refill_rate` (see the `TxServing*` protocol config values,
+    /// which are only modified by tests and are generous enough for any honest peer). The
+    /// bucket starts with at most the sustained rate's worth of data, so that a freshly
+    /// connected peer cannot instantly draw the whole bucket into its egress queues
+    /// without reading it. When the budget is exhausted, serving is paced to the refill
+    /// rate (see `acquire_tx_serving_budget`) instead of being refused, so peers that
+    /// honestly relay transactions faster than the refill rate are throttled rather than
+    /// punished. Only a response whose cost exceeds the whole bucket can never be served;
+    /// it's refused with a ban score (see
+    /// `ProtocolError::SyncServingRateLimitExceeded`).
+    tx_serve_rate_limiter: RateLimiter,
+
+    /// The ids of the transactions recently served to this peer, used to punish repeated
+    /// requests for the same transaction; see `RecentlyServedTransactions`.
+    recently_served_transactions: RecentlyServedTransactions,
+
     /// Txs aren't announced immediately but rather put into a collection. The announcements
     /// happen in batches at random time intervals, this makes tracing transactions' origin harder.
     /// Note that we don't preserve the original order of the announcements, for the same reason.
@@ -159,6 +284,16 @@ where
     ) -> Self {
         let known_transactions = KnownTransactions::new();
 
+        // The tx serving rate limiter settings are protocol config values that only tests
+        // modify; clamp them so that a misconfiguration (a zero bucket or refill rate)
+        // results in deterministic refusals (see `acquire_tx_serving_budget`) instead of a
+        // panicking or eternally waiting peer task.
+        let tx_serving_bucket_size = (*p2p_config.protocol_config.tx_serving_bucket_size).max(1);
+        let tx_serving_refill_rate = (*p2p_config.protocol_config.tx_serving_refill_rate).max(1);
+        // The bucket starts with at most the sustained rate's worth of data (see the
+        // `tx_serve_rate_limiter` field docs).
+        let tx_serving_initial_tokens = tx_serving_bucket_size.min(tx_serving_refill_rate);
+
         Self {
             id: id.into(),
             p2p_config,
@@ -179,6 +314,15 @@ where
                 UNSOLICITED_TX_RESPONSES_RATE_PER_SECOND,
                 UNSOLICITED_TX_RESPONSES_INITIAL_TOKENS,
                 UNSOLICITED_TX_RESPONSES_BUCKET_SIZE,
+            ),
+            tx_serve_rate_limiter: RateLimiter::new(
+                time_getter.get_time(),
+                f64::from(tx_serving_refill_rate),
+                tx_serving_initial_tokens,
+                tx_serving_bucket_size,
+            ),
+            recently_served_transactions: RecentlyServedTransactions::new(
+                RECENTLY_SERVED_TX_IDS_LIMIT,
             ),
             time_getter,
             transactions_to_announce: BTreeSet::new(),
@@ -348,18 +492,66 @@ where
         handle_message_processing_result(&self.peer_mgr_event_sender, self.id(), res).await
     }
 
-    async fn handle_transaction_request(&mut self, tx_id: Id<Transaction>) -> Result<()> {
-        // TODO: should we handle a request if we haven't actually announced the tx?
-        // Currently we do.
-        // Note that in bitcoin-core they don't answer requests for txs that didn't exist
-        // in mempool before the last INV and which are not in the most recent block
-        // (see PeerManagerImpl::FindTxForGetData), but they don't punish peers for such
-        // requests either.
+    /// Waits until the tx serving rate limiter accepts the given weight, pacing the
+    /// response to `tx_serving_refill_rate`.
+    ///
+    /// Waiting instead of refusing an over-budget request keeps peers that honestly relay
+    /// transactions faster than the refill rate unpenalized, while the sustained serving
+    /// rate stays bounded by the refill rate all the same. The wait is bounded by
+    /// `weight / tx_serving_refill_rate` (at most `tx_serving_bucket_size /
+    /// tx_serving_refill_rate` for a valid response), which stays well below the times
+    /// an honest peer is willing to wait for a requested transaction.
+    ///
+    /// Returns an error if the weight exceeds the whole bucket and thus can never be
+    /// accepted (a misconfiguration of the `TxServing*` protocol config values; see
+    /// `ProtocolError::SyncServingRateLimitExceeded`).
+    async fn acquire_tx_serving_budget(&mut self, weight: u32) -> Result<()> {
+        if weight > *self.p2p_config.protocol_config.tx_serving_bucket_size {
+            return Err(P2pError::ProtocolError(
+                ProtocolError::SyncServingRateLimitExceeded(weight),
+            ));
+        }
 
+        while !self.tx_serve_rate_limiter.accept_weighted(self.time_getter.get_time(), weight) {
+            tokio::time::sleep(TX_SERVING_BUDGET_POLL_INTERVAL).await;
+        }
+
+        Ok(())
+    }
+
+    async fn handle_transaction_request(&mut self, tx_id: Id<Transaction>) -> Result<()> {
         if !self.common_services.has_service(Service::Transactions) {
             return Err(P2pError::ProtocolError(ProtocolError::UnexpectedMessage(
                 "A transaction request is received, but this node doesn't have the corresponding service".to_owned(),
             )));
+        }
+
+        // An honest peer requests a transaction at most once per connection, since after
+        // the first response it has the transaction (or knows it's not in our mempool).
+        // A repeated request is refused with a ban score instead of being served again,
+        // so that a request loop, which is cheap for the requester (37 bytes) but makes
+        // us repeatedly fetch and encode a transaction, cannot drain the serving budget
+        // with legitimate-shaped requests.
+        if self.recently_served_transactions.contains(&tx_id) {
+            return Err(P2pError::ProtocolError(
+                ProtocolError::DuplicatedTransactionRequest(tx_id),
+            ));
+        }
+
+        // Only serve requests for transactions this peer plausibly knows about: the ids
+        // we announced to it, the ids it announced to us and the ids it sent us. This
+        // follows the intent of bitcoin-core's FindTxForGetData, which doesn't answer
+        // requests for txs that weren't recently announced, but unlike bitcoin-core we
+        // also punish such requests (mirroring the `UnknownBlockRequested` policy of the
+        // block sync manager), so that mempool probing by requesting arbitrary tx ids is
+        // discouraged. The punishment is safe: our `known_transactions` filter only
+        // forgets ids after tens of thousands of insertions, and a peer that missed an
+        // announcement must have lost all its tx state (i.e. reconnected, getting a fresh
+        // filter on our side), since the connection itself is reliable.
+        if !self.known_transactions.contains(&tx_id) {
+            return Err(P2pError::ProtocolError(
+                ProtocolError::UnknownTransactionRequested(tx_id),
+            ));
         }
 
         let tx = self.mempool_handle.call(move |m| m.transaction(&tx_id)).await?;
@@ -368,7 +560,19 @@ where
             None => (TransactionResponse::NotFound(tx_id), false),
         };
 
+        // Meter the served data to bound the amplification a request-spamming peer can
+        // cause; see `tx_serve_rate_limiter` for details. This paces the response to
+        // `tx_serving_refill_rate` instead of refusing it, so a fast honest requester is
+        // throttled rather than punished.
+        let served_weight = u32::try_from(response.encoded_size()).unwrap_or(u32::MAX);
+        self.acquire_tx_serving_budget(served_weight).await?;
+
         self.send_message(TransactionSyncMessage::TransactionResponse(response))?;
+
+        // The id is tracked only after the response has been queued for sending, so a
+        // peer that never receives it (a send failure kills this task) isn't punished
+        // for re-requesting it.
+        self.recently_served_transactions.insert(tx_id);
 
         if will_send_tx {
             let _ = self

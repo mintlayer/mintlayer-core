@@ -62,10 +62,14 @@ pub enum ProtocolError {
     AddressListLimitExceeded,
     #[error("A peer tried to announce the same transaction ({0})")]
     DuplicatedTransactionAnnouncement(Id<Transaction>),
+    #[error("A peer requested a transaction ({0}) that was never announced to it or sent by it")]
+    UnknownTransactionRequested(Id<Transaction>),
+    #[error("A peer requested the same transaction ({0}) repeatedly")]
+    DuplicatedTransactionRequest(Id<Transaction>),
     #[error("Announced too many transactions (limit is {0})")]
     TransactionAnnouncementLimitExceeded(usize),
     #[error(
-        "The serving weight {0} of the request exceeds the whole serving budget bucket, so it can never be served (see the SyncServing* protocol config values)"
+        "The serving weight {0} of the request exceeds the whole serving budget bucket, so it can never be served (see the serving protocol config values)"
     )]
     SyncServingRateLimitExceeded(u32),
     #[error("A peer sent an unsolicited transaction response ({0})")]
@@ -315,6 +319,13 @@ impl BanScore for ProtocolError {
             ProtocolError::AddressListLimitExceeded => 100,
             ProtocolError::DuplicatedTransactionAnnouncement(_) => 20,
             ProtocolError::TransactionAnnouncementLimitExceeded(_) => 20,
+            // Requesting a tx id that this peer cannot legitimately know about is the
+            // mempool-probing pattern (mirrors the `UnknownBlockRequested` score).
+            ProtocolError::UnknownTransactionRequested(_) => 20,
+            // A repeated request for an already served transaction is a request flood
+            // pattern; one occurrence is tolerated by the moderate score (mirrors the
+            // `DuplicatedBlockRequest` score).
+            ProtocolError::DuplicatedTransactionRequest(_) => 20,
             ProtocolError::SyncServingRateLimitExceeded(_) => 20,
             ProtocolError::UnsolicitedTransactionResponse(_) => 20,
             ProtocolError::BlockRequestDuringInitialBlockDownload => 20,
