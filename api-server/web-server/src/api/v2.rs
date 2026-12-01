@@ -483,8 +483,15 @@ pub async fn feerate<T: ApiServerStorage>(
         }
     };
 
-    let (min_size, max_feerate) = feerate_points.first_key_value().expect("not empty");
-    let (max_size, min_feerate) = feerate_points.last_key_value().expect("not empty");
+    // Note: the points come from the node's RPC, so an empty set (no usable fee rate
+    // estimate) is a reachable condition, not an internal error: it is reported as a
+    // typed "unavailable" the client can retry, instead of unwrapping into a panic.
+    let Some((min_size, max_feerate)) = feerate_points.first_key_value() else {
+        return Err(ApiServerWebServerError::FeerateUnavailable);
+    };
+    let Some((max_size, min_feerate)) = feerate_points.last_key_value() else {
+        return Err(ApiServerWebServerError::FeerateUnavailable);
+    };
     let feerate = if in_top_x_mb <= *min_size {
         *max_feerate
     } else if in_top_x_mb >= *max_size {
@@ -520,8 +527,11 @@ pub async fn submit_transaction<T: ApiServerStorage>(
     state.rpc.submit_tx(tx).await.map_err(|e| {
         // Note: the node's error text can disclose internal details (its state, its
         // configuration, the exact mempool rejection reasons), so it is kept in the
-        // server log and the client gets a generic error instead.
-        logging::log::error!("transaction submission failed: {e}");
+        // server log and the client gets a generic error instead. The log line is at
+        // the debug level: the endpoint is unauthenticated where it is enabled, so a
+        // hostile client must not be able to flood the log with one line per request
+        // (the same policy as the failed RPC authentication attempts).
+        logging::log::debug!("transaction submission failed: {e}");
         ApiServerWebServerError::ClientError(ApiServerWebServerClientError::TransactionSubmitFailed)
     })?;
 

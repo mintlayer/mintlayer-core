@@ -47,6 +47,10 @@ pub enum ApiServerWebServerError {
     TooManyStreamConnections,
     #[error("Too many concurrent mempool requests")]
     TooManyMempoolRequests,
+    /// The feerate estimation could not be produced from the data of the connected node
+    /// (e.g. it served no fee rate points); the request is safe to retry.
+    #[error("Feerate estimation is unavailable")]
+    FeerateUnavailable,
     /// The scanner is in fast catch-up and the requested data (e.g. the
     /// address history this endpoint tests existence by) has not been
     /// backfilled yet; the request is safe to retry once the catch-up and
@@ -162,6 +166,9 @@ impl IntoResponse for ApiServerWebServerError {
             }
             ApiServerWebServerError::TooManyMempoolRequests => {
                 (StatusCode::TOO_MANY_REQUESTS, self.to_string())
+            }
+            ApiServerWebServerError::FeerateUnavailable => {
+                (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
             }
             ApiServerWebServerError::CatchupInProgress => {
                 (StatusCode::SERVICE_UNAVAILABLE, self.to_string())

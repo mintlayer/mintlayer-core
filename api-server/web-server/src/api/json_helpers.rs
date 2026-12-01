@@ -224,15 +224,20 @@ fn opt_spent_utxo_to_json(
         }
         TxOutput::Htlc(value, htlc) => {
             let secret = if let Some(InputWitness::Standard(sig)) = signature {
-                let htlc_sig =
-                    AuthorizedHashedTimelockContractSpend::decode_all(&mut sig.raw_signature())
-                        .expect("proper signature");
-
-                match htlc_sig {
-                    AuthorizedHashedTimelockContractSpend::Spend(secret, _) => {
+                // Note: the witness is served chain data: a decode failure must degrade
+                // the response (the secret is optional in it) instead of aborting the
+                // rendering of the whole transaction, so it is logged at the debug level
+                // (a hostile client must not be able to flood the log with one line per
+                // request) and the secret is omitted.
+                match AuthorizedHashedTimelockContractSpend::decode_all(&mut sig.raw_signature()) {
+                    Ok(AuthorizedHashedTimelockContractSpend::Spend(secret, _)) => {
                         Some(to_json_string(secret.secret()))
                     }
-                    AuthorizedHashedTimelockContractSpend::Refund(_) => None,
+                    Ok(AuthorizedHashedTimelockContractSpend::Refund(_)) => None,
+                    Err(e) => {
+                        logging::log::debug!("Decoding an HTLC spend witness failed: {e}");
+                        None
+                    }
                 }
             } else {
                 None
@@ -508,6 +513,10 @@ pub fn to_tx_json_with_block_info(
     let mut json = tx_to_json(&tx.tx, &tx.additional_info, chain_config);
     let obj = json.as_object_mut().expect("object");
 
+    // Note: a subtraction underflow (the transaction's block transiently ahead of the
+    // tip, e.g. during a reorg catch-up) is normalized to zero confirmations instead of
+    // the empty string it served before: the field is numeric or null (the single-
+    // transaction endpoint), never an empty string.
     let confirmations = tip_height.sub(block.block_height());
 
     obj.insert(
@@ -520,7 +529,7 @@ pub fn to_tx_json_with_block_info(
     );
     obj.insert(
         "confirmations".into(),
-        confirmations.map_or("".to_string(), |c| c.to_string()).into(),
+        confirmations.map_or("0".to_string(), |c| c.to_string()).into(),
     );
     obj.insert("tx_global_index".into(), tx_global_index.to_string().into());
     json
