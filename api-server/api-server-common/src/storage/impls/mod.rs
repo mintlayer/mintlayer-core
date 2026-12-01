@@ -13,7 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub const CURRENT_STORAGE_VERSION: u32 = 29;
+// Note: bumping this version invalidates the stored data, forcing a full
+// drop-and-rescan; do it whenever a change alters how already-indexed rows
+// are derived (schema changes, new derived columns or statistics), so that
+// databases written by older builds do not keep serving stale derived data.
+pub const CURRENT_STORAGE_VERSION: u32 = 30;
 
 pub mod in_memory;
 pub mod postgres;
