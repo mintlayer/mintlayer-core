@@ -77,16 +77,18 @@ pub(crate) struct RequestRateLimiter {
 struct LimiterInner {
     /// The token bucket of every address seen recently.
     buckets: Mutex<HashMap<IpAddr, Bucket>>,
-    capacity: f64,
-    refill_per_sec: f64,
+    /// Fixed-point budgets in milli-tokens (1000 units = one request); the production
+    /// lint set rejects floating-point arithmetic, so refill accounting stays integral.
+    capacity_milli: u64,
+    refill_per_sec_milli: u64,
     max_tracked_addresses: usize,
     stale_after: Duration,
 }
 
 #[derive(Debug)]
 struct Bucket {
-    /// The requests the bucket can still serve immediately.
-    tokens: f64,
+    /// The milli-tokens the bucket can still serve immediately (1000 = one request).
+    tokens_milli: u64,
     /// The time of the last request of the address (also when refilling happened last).
     last_seen: Instant,
 }
@@ -116,8 +118,8 @@ impl RequestRateLimiter {
         Self {
             inner: Arc::new(LimiterInner {
                 buckets: Mutex::new(HashMap::new()),
-                capacity: f64::from(capacity),
-                refill_per_sec: f64::from(refill_per_sec),
+                capacity_milli: u64::from(capacity) * TOKEN_MILLI,
+                refill_per_sec_milli: u64::from(refill_per_sec) * TOKEN_MILLI,
                 max_tracked_addresses,
                 stale_after,
             }),
@@ -134,7 +136,12 @@ impl RequestRateLimiter {
         // An already tracked address is served from its bucket: its accounting exists, so
         // the request does not grow the tracked set.
         if let Some(bucket) = buckets.get_mut(&client_ip) {
-            return take(bucket, now, inner.capacity, inner.refill_per_sec);
+            return take(
+                bucket,
+                now,
+                inner.capacity_milli,
+                inner.refill_per_sec_milli,
+            );
         }
 
         // A new address is tracked only if the bound allows it: when the bound is hit, the
@@ -149,12 +156,16 @@ impl RequestRateLimiter {
             }
         }
 
-        let capacity = inner.capacity;
         let bucket = buckets.entry(client_ip).or_insert(Bucket {
-            tokens: capacity,
+            tokens_milli: inner.capacity_milli,
             last_seen: now,
         });
-        take(bucket, now, capacity, inner.refill_per_sec)
+        take(
+            bucket,
+            now,
+            inner.capacity_milli,
+            inner.refill_per_sec_milli,
+        )
     }
 }
 
@@ -166,24 +177,30 @@ fn lock(
 }
 
 /// Refill the bucket by the time elapsed since its last use, then take one token from it.
-fn take(bucket: &mut Bucket, now: Instant, capacity: f64, refill_per_sec: f64) -> bool {
+fn take(bucket: &mut Bucket, now: Instant, capacity_milli: u64, refill_per_sec_milli: u64) -> bool {
     // Note: `Instant::now()` is monotonic, so the elapsed time is never negative and the
     // token count can only grow up to the capacity.
-    bucket.tokens = (bucket.tokens
-        + now.duration_since(bucket.last_seen).as_secs_f64() * refill_per_sec)
-        .min(capacity);
+    let elapsed_milli =
+        u64::try_from(now.duration_since(bucket.last_seen).as_millis()).unwrap_or(u64::MAX);
+    bucket.tokens_milli = bucket
+        .tokens_milli
+        .saturating_add(elapsed_milli.saturating_mul(refill_per_sec_milli) / 1000)
+        .min(capacity_milli);
     // Note: the seen-time is updated on rejected requests too, so that a flooding address
     // keeps its (empty) bucket instead of regaining a fresh burst when its idle-since
     // marker would go stale.
     bucket.last_seen = now;
 
-    if bucket.tokens >= 1.0 {
-        bucket.tokens -= 1.0;
+    if bucket.tokens_milli >= TOKEN_MILLI {
+        bucket.tokens_milli -= TOKEN_MILLI;
         true
     } else {
         false
     }
 }
+
+/// One request costs one token; the bucket accounting is in milli-tokens.
+const TOKEN_MILLI: u64 = 1000;
 
 /// Rejects requests from client addresses that exhausted their rate budget; see the
 /// [module documentation](self).
