@@ -4193,9 +4193,7 @@ async fn open_order_statistic_tracks_deprecated_v0_order_commands(#[case] seed: 
 #[trace]
 #[case(test_utils::random::Seed::from_entropy())]
 #[tokio::test]
-async fn genesis_burn_counts_in_burned_statistic(#[case] seed: Seed) {
-    let mut rng = make_seedable_rng(seed);
-
+async fn genesis_burn_counts_in_burned_statistic(#[case] _seed: Seed) {
     let mint_amount = Amount::from_atoms(1_000_000);
     let burned_amount = Amount::from_atoms(5_000);
     let genesis = Genesis::new(
@@ -4207,10 +4205,6 @@ async fn genesis_burn_counts_in_burned_statistic(#[case] seed: Seed) {
         ],
     );
     let chain_config = Arc::new(create_unit_test_config_builder().genesis_custom(genesis).build());
-
-    let mut tf = TestFramework::builder(&mut rng)
-        .with_chain_config((*chain_config).clone())
-        .build();
 
     let storage = {
         let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
