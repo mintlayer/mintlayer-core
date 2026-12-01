@@ -3682,6 +3682,292 @@ where
     Ok(())
 }
 
+/// The expiry lookup must return exactly the locked UTXOs whose latest lock
+/// matches, across re-creations and rollbacks: fresh rows of both lock kinds,
+/// a re-creation with a different lock kind (the reorg path deletes the row
+/// above a height and re-inserts it), and the deletion of that re-created
+/// row. Both backends resolve this lookup through their expiry indexes, so
+/// any index drift shows up as a missing or stale row here.
+pub async fn locked_utxo_expiry_lookups_track_relocks<S, Fut, F>(
+    storage_maker: Arc<F>,
+    _seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(Seed::from_entropy_and_print("locked_utxo_expiry_lookups"));
+    let chain_config = create_unit_test_config();
+    let (_, alice_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let alice_destination = Destination::PublicKeyHash(PublicKeyHash::from(&alice_pk));
+    let alice_address = Address::<Destination>::new(&chain_config, alice_destination.clone())
+        .expect("Unable to encode destination");
+
+    let mut storage = storage_maker().await;
+
+    {
+        let mut tx = storage.transaction_rw().await.unwrap();
+        tx.reinitialize_storage(&chain_config).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let creation_height = BlockHeight::new(100);
+    let base_time = BlockTimestamp::from_int_seconds(1_000_000);
+
+    async fn set_locked<T: ApiServerTransactionRw>(
+        db_tx: &mut T,
+        destination: &Destination,
+        address: &Address<Destination>,
+        amount: u128,
+        outpoint: &UtxoOutPoint,
+        lock: UtxoLock,
+        height: BlockHeight,
+    ) {
+        let locked_utxo = LockedUtxo::new(
+            TxOutput::Transfer(
+                OutputValue::Coin(Amount::from_atoms(amount)),
+                destination.clone(),
+            ),
+            None,
+            lock,
+        );
+        db_tx
+            .set_locked_utxo_at_height(outpoint.clone(), locked_utxo, &[address.as_str()], height)
+            .await
+            .unwrap();
+    }
+
+    let random_outpoint = |rng: &mut _| {
+        UtxoOutPoint::new(
+            OutPointSourceId::Transaction(Id::<Transaction>::random_using(rng)),
+            0,
+        )
+    };
+
+    // The outpoints are stable across the rollbacks below, like the scanner's
+    // reorg path, which re-creates the same row after deleting it.
+    let height_one = random_outpoint(&mut rng);
+    let height_two_a = random_outpoint(&mut rng);
+    let height_two_b = random_outpoint(&mut rng);
+    let time_one = random_outpoint(&mut rng);
+    let time_two = random_outpoint(&mut rng);
+
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+
+        macro_rules! lookup {
+            ($height:expr, $from:expr, $to:expr) => {{
+                db_tx
+                    .get_locked_utxos_until_now($height, ($from, $to))
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|(outpoint, _)| outpoint)
+                    .collect::<BTreeSet<UtxoOutPoint>>()
+            }};
+        }
+
+        let time_at = |seconds| base_time.add_int_seconds(seconds).unwrap();
+
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1001,
+            &height_one,
+            UtxoLock::UntilHeight(BlockHeight::new(101)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1002,
+            &height_two_a,
+            UtxoLock::UntilHeight(BlockHeight::new(102)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1003,
+            &height_two_b,
+            UtxoLock::UntilHeight(BlockHeight::new(102)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1004,
+            &time_one,
+            UtxoLock::UntilTime(time_at(100)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1005,
+            &time_two,
+            UtxoLock::UntilTime(time_at(200)),
+            creation_height,
+        )
+        .await;
+
+        // Fresh rows: each expiry position returns exactly its own rows, at
+        // and around both lock kinds' boundaries.
+        let no_rows = BTreeSet::new();
+        assert_eq!(
+            lookup!(creation_height, base_time, base_time),
+            no_rows,
+            "nothing expires at the creation height/time"
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(101), base_time, base_time),
+            BTreeSet::from_iter([height_one.clone()]),
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(102), base_time, base_time),
+            BTreeSet::from_iter([height_two_a.clone(), height_two_b.clone()]),
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(103), base_time, base_time),
+            no_rows,
+            "the height lookup must not match past its exact expiry height"
+        );
+        assert_eq!(lookup!(creation_height, base_time, time_at(99)), no_rows,);
+        assert_eq!(
+            lookup!(creation_height, base_time, time_at(100)),
+            BTreeSet::from_iter([time_one.clone()]),
+            "the lower time boundary is exclusive"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(100), time_at(200)),
+            BTreeSet::from_iter([time_two.clone()]),
+            "the upper time boundary is inclusive"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(200), time_at(300)),
+            no_rows,
+            "the time lookup must not match past its exact expiry time"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(300), time_at(0)),
+            no_rows,
+            "an inverted time window (the median time past can move backwards) must be empty"
+        );
+
+        // Re-create `height_one` under a time lock after rolling everything
+        // back above the creation height minus one (the reorg path): the
+        // height expiry must stop matching that outpoint and the time expiry
+        // must pick the row up.
+        db_tx
+            .del_locked_utxo_above_height(creation_height.prev_height().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            lookup!(BlockHeight::new(101), base_time, base_time),
+            no_rows,
+            "the rolled-back rows must be gone"
+        );
+
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1006,
+            &height_two_a,
+            UtxoLock::UntilHeight(BlockHeight::new(102)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1007,
+            &height_two_b,
+            UtxoLock::UntilHeight(BlockHeight::new(102)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1008,
+            &time_one,
+            UtxoLock::UntilTime(time_at(100)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1009,
+            &time_two,
+            UtxoLock::UntilTime(time_at(200)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1010,
+            &height_one,
+            UtxoLock::UntilTime(time_at(50)),
+            creation_height.next_height(),
+        )
+        .await;
+
+        assert_eq!(
+            lookup!(BlockHeight::new(101), base_time, base_time),
+            no_rows,
+            "the re-created row must no longer expire by height"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(50), time_at(100)),
+            BTreeSet::from_iter([time_one.clone()]),
+            "a lock expiring exactly at the lower bound is not yet expired"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(49), time_at(100)),
+            BTreeSet::from_iter([height_one.clone(), time_one.clone()]),
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(102), base_time, base_time),
+            BTreeSet::from_iter([height_two_a.clone(), height_two_b.clone()]),
+        );
+
+        // Deleting the re-created row (a rollback above its creation height)
+        // must remove it from the time expiry again.
+        db_tx.del_locked_utxo_above_height(creation_height).await.unwrap();
+        assert_eq!(
+            lookup!(creation_height, time_at(49), time_at(100)),
+            BTreeSet::from_iter([time_one.clone()]),
+            "the deleted re-creation must stop matching its time expiry"
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(102), base_time, base_time),
+            BTreeSet::from_iter([height_two_a.clone(), height_two_b.clone()]),
+            "untouched rows must keep matching"
+        );
+
+        db_tx.rollback().await.unwrap();
+    }
+
+    Ok(())
+}
+
 pub fn build_tests<S, Fut, F: Fn() -> Fut + Send + Sync + 'static>(
     storage_maker: Arc<F>,
 ) -> impl Iterator<Item = libtest_mimic::Trial>
@@ -3692,6 +3978,10 @@ where
     vec![
         make_test!(initialization, storage_maker.clone()),
         make_test!(set_get, storage_maker.clone()),
+        make_test!(
+            locked_utxo_expiry_lookups_track_relocks,
+            storage_maker.clone()
+        ),
         make_test!(token_transactions_offset_paging, storage_maker.clone()),
         make_test!(pool_data_keyset, storage_maker.clone()),
         make_test!(

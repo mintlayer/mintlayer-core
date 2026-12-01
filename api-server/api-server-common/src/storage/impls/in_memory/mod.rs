@@ -18,7 +18,7 @@ pub mod transactional;
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BTreeMap, BTreeSet},
-    ops::Bound::{Excluded, Unbounded},
+    ops::Bound::{Excluded, Included, Unbounded},
     sync::Arc,
 };
 
@@ -93,6 +93,12 @@ struct ApiServerInMemoryStorage {
     address_utxos: BTreeMap<String, BTreeSet<UtxoOutPoint>>,
     locked_utxo_table: BTreeMap<UtxoOutPoint, BTreeMap<BlockHeight, LockedUtxo>>,
     address_locked_utxos: BTreeMap<String, BTreeSet<UtxoOutPoint>>,
+    // expiry indexes over the latest lock of every outpoint in
+    // locked_utxo_table (an outpoint sits in exactly one of them), so the
+    // per-block expiry lookup below narrows candidates by an index range
+    // scan instead of walking the whole locked-utxo table
+    locked_utxo_expiry_by_height: BTreeMap<BlockHeight, BTreeSet<UtxoOutPoint>>,
+    locked_utxo_expiry_by_time: BTreeMap<BlockTimestamp, BTreeSet<UtxoOutPoint>>,
     fungible_token_data: BTreeMap<TokenId, BTreeMap<BlockHeight, FungibleTokenData>>,
     nft_token_issuances: BTreeMap<TokenId, BTreeMap<BlockHeight, NftWithOwner>>,
     statistics:
@@ -125,6 +131,8 @@ impl ApiServerInMemoryStorage {
             address_utxos: BTreeMap::new(),
             locked_utxo_table: BTreeMap::new(),
             address_locked_utxos: BTreeMap::new(),
+            locked_utxo_expiry_by_height: BTreeMap::new(),
+            locked_utxo_expiry_by_time: BTreeMap::new(),
             fungible_token_data: BTreeMap::new(),
             nft_token_issuances: BTreeMap::new(),
             statistics: BTreeMap::new(),
@@ -1004,19 +1012,88 @@ impl ApiServerInMemoryStorage {
         block_height: BlockHeight,
         time_range: (BlockTimestamp, BlockTimestamp),
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
-        let result = self
-            .locked_utxo_table
-            .iter()
-            .map(|(outpoint, by_height)| (outpoint, by_height.values().last().expect("not empty")))
-            .filter_map(|(outpint, locked_utxo)| {
+        // candidates from the expiry indexes: an exact scan for the height
+        // locks and an open-ended range scan for the time locks; an outpoint
+        // is indexed under exactly one lock, so the candidate set is duplicate
+        // free
+        let mut outpoints = BTreeSet::new();
+        if let Some(expired) = self.locked_utxo_expiry_by_height.get(&block_height) {
+            outpoints.extend(expired.iter());
+        }
+        // the median time past can move backwards between blocks (from > to);
+        // like the postgres comparison, the window is then simply empty
+        if time_range.0 < time_range.1 {
+            for (_, expired) in self
+                .locked_utxo_expiry_by_time
+                .range((Excluded(&time_range.0), Included(&time_range.1)))
+            {
+                outpoints.extend(expired.iter());
+            }
+        }
+
+        let result = outpoints
+            .into_iter()
+            // re-check the live row so a lookup can only return what the
+            // locked-utxo table itself holds (the indexes above are kept in
+            // lockstep by the two write paths, this only restates that)
+            .filter_map(|outpoint| {
+                let locked_utxo =
+                    self.locked_utxo_table.get(outpoint)?.values().last().expect("not empty");
                 match locked_utxo.lock() {
                     UtxoLock::UntilHeight(height) => height == block_height,
                     UtxoLock::UntilTime(time) => time > time_range.0 && time <= time_range.1,
                 }
-                .then_some((outpint.clone(), locked_utxo.utxo_with_extra_info().clone()))
+                .then_some((outpoint.clone(), locked_utxo.utxo_with_extra_info().clone()))
             })
             .collect();
         Ok(result)
+    }
+
+    /// The lock of the latest locked-utxo version of `outpoint`, i.e. exactly
+    /// what the expiry lookup keys on.
+    fn latest_locked_utxo_lock(&self, outpoint: &UtxoOutPoint) -> Option<UtxoLock> {
+        self.locked_utxo_table
+            .get(outpoint)
+            .and_then(|by_height| by_height.values().last())
+            .map(|locked_utxo| locked_utxo.lock())
+    }
+
+    fn index_locked_utxo_lock(&mut self, outpoint: &UtxoOutPoint, lock: &UtxoLock) {
+        match lock {
+            UtxoLock::UntilHeight(height) => {
+                self.locked_utxo_expiry_by_height
+                    .entry(*height)
+                    .or_default()
+                    .insert(outpoint.clone());
+            }
+            UtxoLock::UntilTime(time) => {
+                self.locked_utxo_expiry_by_time
+                    .entry(*time)
+                    .or_default()
+                    .insert(outpoint.clone());
+            }
+        }
+    }
+
+    fn unindex_locked_utxo_lock(&mut self, outpoint: &UtxoOutPoint, lock: &UtxoLock) {
+        match lock {
+            UtxoLock::UntilHeight(height) => {
+                if let Some(expired) = self.locked_utxo_expiry_by_height.get_mut(height) {
+                    expired.remove(outpoint);
+                    if expired.is_empty() {
+                        self.locked_utxo_expiry_by_height.remove(height);
+                    }
+                }
+            }
+            UtxoLock::UntilTime(time) => {
+                if let Some(expired) = self.locked_utxo_expiry_by_time.get_mut(time) {
+                    expired.remove(outpoint);
+                    if expired.is_empty() {
+                        self.locked_utxo_expiry_by_time.remove(time);
+                    }
+                }
+            }
+        }
     }
 
     fn get_delegations_from_address(
@@ -1585,10 +1662,23 @@ impl ApiServerInMemoryStorage {
         addresses: &[&str],
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
+        let previous_lock = self.latest_locked_utxo_lock(&outpoint);
         self.locked_utxo_table
             .entry(outpoint.clone())
             .or_default()
             .insert(block_height, utxo);
+        // keep the expiry index on the latest version's lock (a re-creation
+        // after a reorg can carry a different lock than the version it
+        // replaces)
+        let latest_lock = self.latest_locked_utxo_lock(&outpoint);
+        if previous_lock != latest_lock {
+            if let Some(lock) = previous_lock {
+                self.unindex_locked_utxo_lock(&outpoint, &lock);
+            }
+            if let Some(lock) = latest_lock {
+                self.index_locked_utxo_lock(&outpoint, &lock);
+            }
+        }
         for address in addresses {
             self.address_locked_utxos
                 .entry((*address).into())
@@ -1620,7 +1710,13 @@ impl ApiServerInMemoryStorage {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
+        // locks whose indexed latest version changed or disappeared during the
+        // retain, applied to the expiry indexes afterwards (the borrow of
+        // locked_utxo_table must end first)
+        let mut relock_updates: Vec<(UtxoOutPoint, Option<UtxoLock>, Option<UtxoLock>)> =
+            Vec::new();
         self.locked_utxo_table.retain(|outpoint, v| {
+            let previous_lock = v.values().last().map(|locked_utxo| locked_utxo.lock());
             v.retain(|k, _| k <= &block_height);
             if v.is_empty() {
                 self.address_locked_utxos.retain(|_, v| {
@@ -1628,8 +1724,20 @@ impl ApiServerInMemoryStorage {
                     !v.is_empty()
                 });
             }
+            let latest_lock = v.values().last().map(|locked_utxo| locked_utxo.lock());
+            if previous_lock != latest_lock {
+                relock_updates.push((outpoint.clone(), previous_lock, latest_lock));
+            }
             !v.is_empty()
         });
+        for (outpoint, previous_lock, latest_lock) in relock_updates {
+            if let Some(lock) = previous_lock {
+                self.unindex_locked_utxo_lock(&outpoint, &lock);
+            }
+            if let Some(lock) = latest_lock {
+                self.index_locked_utxo_lock(&outpoint, &lock);
+            }
+        }
 
         Ok(())
     }

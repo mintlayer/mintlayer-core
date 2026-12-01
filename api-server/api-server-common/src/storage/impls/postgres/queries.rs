@@ -1317,6 +1317,20 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         )
         .await?;
 
+        // indexes for the per-block expiry lookup of
+        // get_locked_utxos_until_now: every row sets exactly one of the two
+        // columns, so each index holds half the rows and the OR of the two
+        // branches plans as a BitmapOr of an equality scan and a range scan
+        self.just_execute(
+            "CREATE INDEX locked_utxo_lock_until_block_index ON ml.locked_utxo (lock_until_block);",
+        )
+        .await?;
+        self.just_execute(
+            "CREATE INDEX locked_utxo_lock_until_timestamp_index
+                ON ml.locked_utxo (lock_until_timestamp);",
+        )
+        .await?;
+
         self.just_execute(
             "CREATE TABLE ml.utxo_addresses (
                     outpoint bytea NOT NULL,
@@ -3258,6 +3272,14 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
             .collect()
     }
 
+    /// Returns the locked UTXOs whose lock expires at `block_height` or whose
+    /// time lock crossed between the two median times. The scanner re-drives
+    /// this query once per connected block, so it must not degrade into a
+    /// sequential scan of `ml.locked_utxo` (which retains expired rows, see
+    /// the retention note on the storage-api trait method): the
+    /// `locked_utxo_lock_until_block_index` and
+    /// `locked_utxo_lock_until_timestamp_index` indexes serve the OR branches
+    /// directly.
     pub async fn get_locked_utxos_until_now(
         &self,
         block_height: BlockHeight,

@@ -811,7 +811,13 @@ async fn capture_main_chain_block_ids<T: ApiServerStorageRead>(
 // re-drives them from `get_locked_utxos_until_now`; deleting the row would
 // permanently lose the unlock (the balance would stay locked and the UTXO
 // unservable). Expired rows are only removed by the reorg cleanup above the
-// lock's creation height.
+// lock's creation height. This holds for consumed UTXOs as well: the same
+// rollback deletes the unlocked UTXO row written at the expiry height, and
+// the re-driven unlock is what lets the reconnected spending block consume
+// it again, so the retention cannot stop at "already spent". Bounding it to
+// expiry + N blocks needs an agreed reorg-horizon bound; without one, this
+// table is the one storage that grows with every lock ever created (the
+// per-block expiry lookup itself is served from the expiry indexes).
 mod perf_timing;
 
 use perf_timing::{

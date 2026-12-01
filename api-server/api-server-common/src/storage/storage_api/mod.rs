@@ -400,7 +400,7 @@ impl Order {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UtxoLock {
     UntilHeight(BlockHeight),
     UntilTime(BlockTimestamp),
@@ -908,7 +908,10 @@ pub trait ApiServerStorageRead: Sync {
     /// expiry block re-drives them from this query. Deleting expired rows
     /// would permanently lose the unlock (the balance would stay locked and
     /// the UTXO unservable), so rows are only removed by the reorg cleanup
-    /// above the lock's creation height.
+    /// above the lock's creation height. This holds for already-consumed
+    /// locks too: the rollback also deletes the unlocked UTXO row stamped at
+    /// the expiry height, and re-driving the unlock is what lets the
+    /// reconnected spending block consume it again.
     async fn get_locked_utxos_until_now(
         &self,
         block_height: BlockHeight,
