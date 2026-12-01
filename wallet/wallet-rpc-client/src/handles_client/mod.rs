@@ -16,6 +16,7 @@
 use std::{collections::BTreeMap, fmt::Debug, num::NonZeroUsize, path::PathBuf, str::FromStr};
 
 use chainstate::{ChainInfo, rpc::RpcOutputValueIn};
+use common::chain::partially_signed_transaction::PartiallySignedTransactionError;
 use common::{
     address::dehexify::dehexify_all_addresses,
     chain::{
@@ -28,7 +29,6 @@ use common::{
     primitives::{BlockHeight, DecimalAmount, H256, Id, Idable},
 };
 use crypto::key::{PrivateKey, hdkd::u31::U31};
-use common::chain::partially_signed_transaction::PartiallySignedTransactionError;
 use node_comm::node_traits::NodeInterface;
 use p2p_types::{PeerId, bannable_address::BannableAddress, socket_address::SocketAddress};
 use rpc::types::RpcHexString;

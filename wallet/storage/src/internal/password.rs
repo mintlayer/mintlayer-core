@@ -61,8 +61,7 @@ pub fn password_to_sym_key(password: &String) -> crate::Result<(SymmetricKey, Kd
     )
     .expect("must be correct size");
 
-    let challenge =
-        kdf_result.into_challenge().map_err(|_| crate::Error::WalletInvalidPassword)?;
+    let challenge = kdf_result.into_challenge().map_err(|_| crate::Error::WalletInvalidPassword)?;
 
     Ok((sym_key, challenge))
 }

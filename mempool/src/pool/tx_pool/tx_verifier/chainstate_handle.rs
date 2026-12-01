@@ -93,9 +93,7 @@ impl From<Error> for crate::error::TxValidationError {
         match e {
             Error::Chainstate(e) => e.into(),
             Error::Subsystem(e) => e.into(),
-            Error::UnsupportedUndoDataSource(_) => {
-                ConnectTransactionError::UndoFetchFailure.into()
-            }
+            Error::UnsupportedUndoDataSource(_) => ConnectTransactionError::UndoFetchFailure.into(),
         }
     }
 }

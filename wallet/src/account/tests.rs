@@ -127,7 +127,8 @@ fn mark_output_as_seen_processes_all_destinations() {
         .unwrap();
     let mut account = Account::new(config, &mut db_tx, key_chain, None).unwrap();
 
-    let (spend_child_num, spend_address) = account.get_new_address(&mut db_tx, ReceiveFunds).unwrap();
+    let (spend_child_num, spend_address) =
+        account.get_new_address(&mut db_tx, ReceiveFunds).unwrap();
     let (refund_child_num, refund_address) =
         account.get_new_address(&mut db_tx, ReceiveFunds).unwrap();
 

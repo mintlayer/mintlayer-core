@@ -1398,9 +1398,8 @@ impl WalletInterface for ClientWalletRpc {
 
         let bytes = hex::decode(result.hex)
             .map_err(|err| WalletRpcError::MalformedDaemonResponse(err.to_string()))?;
-        let decode_error = |err: serialization::Error| {
-            WalletRpcError::MalformedDaemonResponse(err.to_string())
-        };
+        let decode_error =
+            |err: serialization::Error| WalletRpcError::MalformedDaemonResponse(err.to_string());
         let transaction = if result.is_complete {
             PartialOrSignedTx::Signed(
                 SignedTransaction::decode_all(&mut bytes.as_slice()).map_err(decode_error)?,

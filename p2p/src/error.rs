@@ -72,7 +72,9 @@ pub enum ProtocolError {
     UnsolicitedTransactionResponse(Id<Transaction>),
     #[error("A peer requested blocks while this node is in initial block download")]
     BlockRequestDuringInitialBlockDownload,
-    #[error("The peer doesn't read from its socket fast enough, so the data queued for it exceeds the node's egress limits")]
+    #[error(
+        "The peer doesn't read from its socket fast enough, so the data queued for it exceeds the node's egress limits"
+    )]
     EgressQueueFull,
 }
 

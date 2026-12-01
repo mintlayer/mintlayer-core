@@ -189,37 +189,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn absent_and_untrusted_overrides_pass() {
-        let absent = TxOptionsOverrides::default();
-        assert_eq!(absent.trust_policy(), None);
-        assert_eq!(absent.reject_unsupported_trust_policy(), Ok(()));
-
-        let untrusted = TxOptionsOverrides {
-            trust_policy: Some(TxTrustPolicy::Untrusted),
-        };
-        assert_eq!(untrusted.trust_policy(), Some(TxTrustPolicy::Untrusted));
-        assert_eq!(untrusted.reject_unsupported_trust_policy(), Ok(()));
-    }
-
-    #[test]
-    fn trusted_override_is_rejected() {
-        let overrides = TxOptionsOverrides {
-            trust_policy: Some(TxTrustPolicy::Trusted),
-        };
-        assert_eq!(overrides.trust_policy(), Some(TxTrustPolicy::Trusted));
-        assert_eq!(
-            overrides.reject_unsupported_trust_policy(),
-            Err(TrustedTrustPolicyUnsupported)
-        );
-        assert_eq!(
-            TrustedTrustPolicyUnsupported.to_string(),
-            "Trusted mempool trust policy is not supported"
-        );
-    }
-}

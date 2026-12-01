@@ -1298,12 +1298,14 @@ where
             self.additional_info_for_order_update_tx(order_id, &order_info).await?;
 
         let ask_currency_decimals = match order_info.initially_asked.token_id() {
-            Some(token_id) => tx_additional_info
-                .get_token_info(token_id)
-                // Note: the token info is fetched from the node above; a response without it
-                // is malformed and must not abort the wallet.
-                .ok_or(ControllerError::InvalidTokenId)?
-                .num_decimals,
+            Some(token_id) => {
+                tx_additional_info
+                    .get_token_info(token_id)
+                    // Note: the token info is fetched from the node above; a response without it
+                    // is malformed and must not abort the wallet.
+                    .ok_or(ControllerError::InvalidTokenId)?
+                    .num_decimals
+            }
             None => self.chain_config.coin_decimals(),
         };
 

@@ -453,10 +453,8 @@ where
             return Ok(false);
         }
 
-        if let Some((hoarder, hoarded_bytes)) =
-            largest_account.filter(|&(account_peer, bytes)| {
-                account_peer != target && bytes > significant_share
-            })
+        if let Some((hoarder, hoarded_bytes)) = largest_account
+            .filter(|&(account_peer, bytes)| account_peer != target && bytes > significant_share)
         {
             // Another peer holds a significant share of the budget, so it's the likely
             // culprit; disconnect it instead of the (probably innocent) target, which

@@ -59,7 +59,9 @@ use crate::{
         OutboundFullRelayCount, OutboundFullRelayExtraCount, PeerManagerConfig,
     },
     protocol::{NodeEgressByteBudget, ProtocolConfig, ProtocolVersion, SupportedProtocolVersion},
-    test_helpers::{test_p2p_config, test_p2p_config_with_peer_mgr_config, test_p2p_config_with_protocol_config},
+    test_helpers::{
+        test_p2p_config, test_p2p_config_with_peer_mgr_config, test_p2p_config_with_protocol_config,
+    },
     types::peer_id::PeerId,
 };
 
@@ -1079,7 +1081,10 @@ async fn full_event_queue_disconnects_peer_with_ban_score() {
             assert_eq!(misbehaved_peer_id, peer_id);
             // Check the exact error variant, because many protocol errors share the ban
             // score (and so a wrong error could pass the score check below).
-            assert_matches!(&error, P2pError::ProtocolError(ProtocolError::EgressQueueFull));
+            assert_matches!(
+                &error,
+                P2pError::ProtocolError(ProtocolError::EgressQueueFull)
+            );
             assert_eq!(
                 error.ban_score(),
                 P2pError::ProtocolError(ProtocolError::EgressQueueFull).ban_score()
@@ -1215,7 +1220,10 @@ async fn egress_byte_budget_exhaustion_disconnects_budget_hogging_peer_with_ban_
             assert_eq!(misbehaved_peer_id, peer_id);
             // Check the exact error variant, because many protocol errors share the ban
             // score (and so a wrong error could pass the score check below).
-            assert_matches!(&error, P2pError::ProtocolError(ProtocolError::EgressQueueFull));
+            assert_matches!(
+                &error,
+                P2pError::ProtocolError(ProtocolError::EgressQueueFull)
+            );
             assert_eq!(
                 error.ban_score(),
                 P2pError::ProtocolError(ProtocolError::EgressQueueFull).ban_score()
@@ -1250,10 +1258,7 @@ async fn connect_non_reading_remote(
 ) {
     let remote_transport = MpscChannelTransport::new();
     let local_addresses = local_srv.local_addresses().to_vec();
-    let remote_socket = remote_transport
-        .connect(local_addresses[0].socket_addr())
-        .await
-        .unwrap();
+    let remote_socket = remote_transport.connect(local_addresses[0].socket_addr()).await.unwrap();
     let (mut remote_reader, mut remote_writer) = new_message_stream(
         remote_socket,
         Some(*p2p_config.protocol_config.max_message_size),
@@ -1393,7 +1398,10 @@ async fn egress_budget_exhaustion_disconnects_the_hoarder_instead_of_the_bystand
             assert_eq!(misbehaved_peer_id, hoarder_peer_id);
             // Check the exact error variant, because many protocol errors share the ban
             // score (and so a wrong error could pass the score check below).
-            assert_matches!(&error, P2pError::ProtocolError(ProtocolError::EgressQueueFull));
+            assert_matches!(
+                &error,
+                P2pError::ProtocolError(ProtocolError::EgressQueueFull)
+            );
             assert_eq!(
                 error.ban_score(),
                 P2pError::ProtocolError(ProtocolError::EgressQueueFull).ban_score()
@@ -1425,16 +1433,14 @@ async fn egress_budget_exhaustion_disconnects_the_hoarder_instead_of_the_bystand
                 ConnectivityEvent::Misbehaved { peer_id, error } => panic!(
                     "peer {peer_id} must not be reported as misbehaved on the budget exhaustion: {error:?}"
                 ),
-                ConnectivityEvent::ConnectionClosed { peer_id } => panic!(
-                    "peer {peer_id} must not be disconnected on the budget exhaustion"
-                ),
+                ConnectivityEvent::ConnectionClosed { peer_id } => {
+                    panic!("peer {peer_id} must not be disconnected on the budget exhaustion")
+                }
                 _ => {}
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(1), no_punishments)
-        .await
-        .unwrap_err();
+    tokio::time::timeout(Duration::from_secs(1), no_punishments).await.unwrap_err();
 }
 
 // Check that the budget exhaustion disconnects a peer without a ban score when neither
@@ -1572,16 +1578,14 @@ async fn egress_budget_exhaustion_disconnects_peer_with_negligible_share_without
                 ConnectivityEvent::Misbehaved { peer_id, error } => panic!(
                     "peer {peer_id} must not be reported as misbehaved on the budget exhaustion: {error:?}"
                 ),
-                ConnectivityEvent::ConnectionClosed { peer_id } => panic!(
-                    "peer {peer_id} must not be disconnected on the budget exhaustion"
-                ),
+                ConnectivityEvent::ConnectionClosed { peer_id } => {
+                    panic!("peer {peer_id} must not be disconnected on the budget exhaustion")
+                }
                 _ => {}
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(1), no_punishments)
-        .await
-        .unwrap_err();
+    tokio::time::timeout(Duration::from_secs(1), no_punishments).await.unwrap_err();
 }
 
 // Check that the bytes of the messages that have been written out to a reading peer are
@@ -1645,10 +1649,7 @@ async fn egress_byte_budget_is_freed_by_the_successful_writes() {
     let mut rng = make_pseudo_rng();
     for _ in 0..batch_message_count {
         messaging_handle
-            .send_block_sync_message(
-                peer_id,
-                make_test_block_request(&mut rng, 500),
-            )
+            .send_block_sync_message(peer_id, make_test_block_request(&mut rng, 500))
             .unwrap();
     }
 
@@ -1666,10 +1667,7 @@ async fn egress_byte_budget_is_freed_by_the_successful_writes() {
     // the writes of the first batch, and read it as well.
     for _ in 0..batch_message_count {
         messaging_handle
-            .send_block_sync_message(
-                peer_id,
-                make_test_block_request(&mut rng, 500),
-            )
+            .send_block_sync_message(peer_id, make_test_block_request(&mut rng, 500))
             .unwrap();
     }
     for _ in 0..batch_message_count {
@@ -1688,14 +1686,12 @@ async fn egress_byte_budget_is_freed_by_the_successful_writes() {
                 ConnectivityEvent::Misbehaved { peer_id, error } => panic!(
                     "peer {peer_id} must not be reported as misbehaved for reading its messages: {error:?}"
                 ),
-                ConnectivityEvent::ConnectionClosed { peer_id } => panic!(
-                    "peer {peer_id} must not be disconnected while it reads its messages"
-                ),
+                ConnectivityEvent::ConnectionClosed { peer_id } => {
+                    panic!("peer {peer_id} must not be disconnected while it reads its messages")
+                }
                 _ => {}
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(1), no_punishments)
-        .await
-        .unwrap_err();
+    tokio::time::timeout(Duration::from_secs(1), no_punishments).await.unwrap_err();
 }
