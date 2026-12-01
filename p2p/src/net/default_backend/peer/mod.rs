@@ -192,7 +192,10 @@ where
 
         match msg.categorize() {
             CategorizedMessage::Handshake(_) => {
-                log::error!("Peer sent unexpected handshake message");
+                // Note: this log is at debug level, because a peer can trigger it at
+                // message rate; the per-message ban score sent below (leading to the
+                // peer's discouragement and disconnection) is the actual response.
+                log::debug!("Peer sent unexpected handshake message");
 
                 peer_event_sender
                     .send(PeerEvent::Misbehaved {
@@ -434,13 +437,20 @@ where
 
         if let Some(connection_end) = connection_end {
             // The peer has completed the handshake, so its closing the connection is an
-            // operator-worthy event in both directions.
+            // operator-worthy event; but an inbound connection end is adversary-triggerable
+            // at connection rate, so it is reported at debug (see the logging TODO comment
+            // in the backend's connection accept loop), while the outbound one stays at
+            // info.
+            let level = match connection_info.as_direction() {
+                ConnectionDirection::Inbound => log::Level::Debug,
+                ConnectionDirection::Outbound => log::Level::Info,
+            };
             log_connection_closed(
                 peer_id,
                 &peer_address,
                 connection_info.as_direction(),
                 &connection_end,
-                log::Level::Info,
+                level,
                 Some(connected_at.elapsed()),
             );
         }
@@ -550,7 +560,9 @@ impl ConnectionEnd {
 ///
 /// The peer manager only learns the peer id of a closed connection from the
 /// `ConnectionClosed` event, and the lines inside the message loop are at debug, so this is
-/// the line that carries the reason at the default verbosity.
+/// the line that carries the reason at the default verbosity (for outbound connections; the
+/// inbound ones are reported at debug to keep the adversary-triggerable volume out of the
+/// default logs).
 fn log_connection_closed(
     peer_id: PeerId,
     peer_address: &PeerAddress,

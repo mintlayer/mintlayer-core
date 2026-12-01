@@ -179,3 +179,84 @@ pub struct PingResponse {
 pub struct WillDisconnectMessage {
     pub reason: String,
 }
+
+impl WillDisconnectMessage {
+    /// The protocol bound on the length (in characters) of the peer-supplied disconnection
+    /// reason. The string is otherwise only bounded by the message size limit, while its
+    /// purpose is to carry a short human-readable note (see `DisconnectionReason`, whose
+    /// representations are all far shorter than this bound), so a longer reason is treated
+    /// as a protocol abuse: it accrues a ban score (see
+    /// `PeerManager::handle_will_disconnect_messgae` and the outbound handshake handler in
+    /// `net/default_backend/peer/handshake_handler.rs`) and is truncated for logging.
+    pub const REASON_MAX_CHARS: usize = 200;
+
+    /// Whether the reason exceeds the protocol bound.
+    pub fn oversized_reason(&self) -> bool {
+        self.reason.chars().count() > Self::REASON_MAX_CHARS
+    }
+
+    /// The reason truncated to the protocol bound for logging, with the dropped tail
+    /// summarized, so that a peer-supplied string can't produce an oversized log entry.
+    pub fn reason_for_log(&self) -> String {
+        let char_count = self.reason.chars().count();
+        if char_count <= Self::REASON_MAX_CHARS {
+            return self.reason.clone();
+        }
+        format!(
+            "{} ({} characters truncated)",
+            self.reason.chars().take(Self::REASON_MAX_CHARS).collect::<String>(),
+            char_count - Self::REASON_MAX_CHARS,
+        )
+    }
+}
+
+#[cfg(test)]
+mod will_disconnect_message_tests {
+    use super::WillDisconnectMessage;
+
+    const REASON_MAX_CHARS: usize = WillDisconnectMessage::REASON_MAX_CHARS;
+
+    fn will_disconnect_message(reason: String) -> WillDisconnectMessage {
+        WillDisconnectMessage { reason }
+    }
+
+    #[test]
+    fn reason_within_the_bound_is_logged_in_full() {
+        let msg = will_disconnect_message("Your address is discouraged".to_owned());
+        assert!(!msg.oversized_reason());
+        assert_eq!(msg.reason_for_log(), "Your address is discouraged");
+    }
+
+    #[test]
+    fn reason_of_exactly_the_bound_size_is_logged_in_full() {
+        let msg = will_disconnect_message("a".repeat(REASON_MAX_CHARS));
+        assert!(!msg.oversized_reason());
+        assert_eq!(msg.reason_for_log(), "a".repeat(REASON_MAX_CHARS));
+    }
+
+    #[test]
+    fn oversized_reason_is_truncated_for_logging() {
+        let msg = will_disconnect_message("a".repeat(REASON_MAX_CHARS + 1));
+        assert!(msg.oversized_reason());
+
+        // The log entry carries the bound-sized prefix plus the fixed-size truncation
+        // note, so it stays bounded no matter how long the peer-supplied string was.
+        assert_eq!(
+            msg.reason_for_log(),
+            format!("{} (1 characters truncated)", "a".repeat(REASON_MAX_CHARS))
+        );
+    }
+
+    #[test]
+    fn oversized_multibyte_reason_is_truncated_on_char_boundaries() {
+        let msg = will_disconnect_message("é🦀".repeat(REASON_MAX_CHARS));
+        assert!(msg.oversized_reason());
+
+        // The truncation must not panic on a multi-byte string and must drop whole chars.
+        let logged = msg.reason_for_log();
+        assert_eq!(
+            logged.chars().take(REASON_MAX_CHARS).count(),
+            REASON_MAX_CHARS
+        );
+    }
+}

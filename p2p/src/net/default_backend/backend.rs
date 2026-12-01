@@ -632,7 +632,17 @@ where
         let (backend_event_sender, backend_event_receiver) =
             mpsc::channel(BACKEND_PEER_EVENT_CHAN_BUF_SIZE);
 
-        log::info!("Assigning peer id {peer_id} to peer at address {peer_address:?}");
+        // The line is peer-triggerable for inbound connections, so it's demoted to debug
+        // for them (see the logging TODO comment in the connection accept loop), while
+        // node-initiated (outbound) connections stay operator-worthy.
+        let assign_log_level = match connection_info.as_direction() {
+            ConnectionDirection::Inbound => log::Level::Debug,
+            ConnectionDirection::Outbound => log::Level::Info,
+        };
+        log::log!(
+            assign_log_level,
+            "Assigning peer id {peer_id} to peer at address {peer_address:?}"
+        );
 
         let (peer_event_sender, peer_event_receiver) = mpsc::channel(PEER_EVENT_CHAN_BUF_SIZE);
         let peer_event_stream = ReceiverStream::new(peer_event_receiver);
@@ -944,7 +954,10 @@ where
         // Do not process remaining messages if the peer has been forcibly disconnected (for example, after being banned).
         // Without this check, the backend might send messages to the sync and peer managers after sending the disconnect notification.
         if !self.peers.contains_key(&peer_id) {
-            log::info!("ignore received messaged from a disconnected peer {peer_id}");
+            // Peer-triggerable once per still-queued message of a peer that has just been
+            // disconnected, so debug; see also the logging TODO comment in the connection
+            // accept loop.
+            log::debug!("ignore received messaged from a disconnected peer {peer_id}");
             return Ok(());
         }
 
