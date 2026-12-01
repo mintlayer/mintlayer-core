@@ -3042,6 +3042,49 @@ where
     assert!(entries.windows(2).all(|pair| pair[0].0 >= pair[1].0));
     assert!(!has_more);
 
+    // REGRESSION GUARD (mixed magnitudes): balances whose TEXT representation
+    // orders differently from their numeric value. The Postgres select casts
+    // the balances to text; a bare name in ORDER BY resolves to the OUTPUT
+    // column first, so an unaliased `ask_balance::text` makes
+    // `ORDER BY ask_balance DESC` sort by the text of the atoms ('99' above
+    // '100' and above '1000000000000000000'), returning a lexicographic book
+    // instead of the numeric balance order both backends must honor — and,
+    // once the cap truncates the book, deciding which live orders are
+    // omitted. 10^18 must rank above 100, which must rank above 99.
+    let mixed_give = Amount::from_atoms(1000);
+    let mixed_orders = [
+        (BlockHeight::new(201), Amount::from_atoms(99)),
+        (BlockHeight::new(202), Amount::from_atoms(100)),
+        (
+            BlockHeight::new(203),
+            Amount::from_atoms(10_000_000_000_000_000_000),
+        ),
+    ];
+    for (creation_height, ask_amount) in mixed_orders {
+        let (order_id, order) = order_with_balances(
+            &mut rng,
+            creation_height,
+            CoinOrTokenId::Coin,
+            CoinOrTokenId::TokenId(token2),
+            ask_amount,
+            mixed_give,
+        );
+        db_tx.set_order_at_height(order_id, &order, creation_height).await.unwrap();
+    }
+    let (mixed_entries, has_more) = db_tx
+        .get_order_book_entries(CoinOrTokenId::Coin, CoinOrTokenId::TokenId(token2))
+        .await
+        .unwrap();
+    assert_eq!(
+        mixed_entries,
+        vec![
+            (Amount::from_atoms(10_000_000_000_000_000_000), mixed_give),
+            (Amount::from_atoms(100), mixed_give),
+            (Amount::from_atoms(99), mixed_give),
+        ]
+    );
+    assert!(!has_more);
+
     db_tx.commit().await.unwrap();
     Ok(())
 }
@@ -3367,6 +3410,35 @@ fn random_order(
     let conclude_destination = Destination::PublicKeyHash(PublicKeyHash::from(&pk));
     let give_amount = Amount::from_atoms(rng.random_range(1000..10000));
     let ask_amount = Amount::from_atoms(rng.random_range(1000..10000));
+    let order = Order {
+        creation_block_height: creation_height,
+        conclude_destination,
+        give_currency,
+        initially_given: give_amount,
+        give_balance: give_amount,
+        ask_currency,
+        initially_asked: ask_amount,
+        ask_balance: ask_amount,
+        is_frozen: false,
+        next_nonce: AccountNonce::new(rng.random::<u64>()),
+    };
+    (order_id, order)
+}
+
+/// `random_order` with pinned balances: the mixed-magnitude order-book
+/// regression below needs ask balances whose text order disagrees with their
+/// numeric order, which random four-digit balances cannot produce.
+fn order_with_balances(
+    rng: &mut impl CryptoRng,
+    creation_height: BlockHeight,
+    ask_currency: CoinOrTokenId,
+    give_currency: CoinOrTokenId,
+    ask_amount: Amount,
+    give_amount: Amount,
+) -> (OrderId, Order) {
+    let order_id = OrderId::random_using(rng);
+    let (_, pk) = PrivateKey::new_from_rng(rng, KeyKind::Secp256k1Schnorr);
+    let conclude_destination = Destination::PublicKeyHash(PublicKeyHash::from(&pk));
     let order = Order {
         creation_block_height: creation_height,
         conclude_destination,

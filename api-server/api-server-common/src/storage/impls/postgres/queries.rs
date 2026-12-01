@@ -4175,11 +4175,20 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         // one extra row detects truncation
         let cap = ORDER_BOOK_MAX_ORDERS as i64 + 1;
 
+        // NOTE: the select ALIASES the text casts (ask_balance_text,
+        // give_balance_text). A bare `ask_balance::text` output column would be
+        // named `ask_balance`, and ORDER BY resolves a bare name to the OUTPUT
+        // column first — sorting by the TEXT representation of the atoms
+        // instead of the numeric value (lexicographic order, e.g. '99' before
+        // '100' or before '1000000000000000000'). The alias keeps `ORDER BY
+        // ask_balance` bound to the numeric input column, matching the
+        // in-memory backend and the ask_balance index ordering (the row
+        // parsing below is positional, so the aliases cannot drift from it).
         let rows = self
             .tx
             .query(
                 r#"
-                    SELECT ask_balance::text, give_balance::text, order_id
+                    SELECT ask_balance::text AS ask_balance_text, give_balance::text AS give_balance_text, order_id
                     FROM ml.latest_orders_cache
                     WHERE ask_currency = $1 AND give_currency = $2
                         AND frozen = FALSE
