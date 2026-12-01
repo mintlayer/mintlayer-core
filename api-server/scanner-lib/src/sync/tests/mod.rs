@@ -3286,6 +3286,111 @@ async fn genesis_burn_counts_in_burned_statistic(#[case] seed: Seed) {
     assert_eq!(coin_reconciliation_gap(&local_state).await, 0);
 }
 
+/// Spending an exotic genesis output (one of the output types the scan does
+/// not index) must fail the batch with a typed error instead of panicking,
+/// so the daemon skips and re-fetches the batch with a loud log rather than
+/// dying and crash-looping on the same block.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn spending_unindexed_genesis_output_fails_the_batch_without_panicking(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let (refund_sk, refund_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let refund_dest = Destination::PublicKey(refund_pk.clone());
+
+    // The genesis carries an HTLC output, which the scan does not index as a
+    // spendable UTXO row (full genesis indexing is out of scope).
+    let genesis = Genesis::new(
+        String::new(),
+        BlockTimestamp::from_int_seconds(1639975460),
+        vec![
+            TxOutput::Transfer(
+                OutputValue::Coin(Amount::from_atoms(1_000_000)),
+                Destination::AnyoneCanSpend,
+            ),
+            TxOutput::Htlc(
+                OutputValue::Coin(Amount::from_atoms(7_000)),
+                Box::new(HashedTimelockContract {
+                    secret_hash: HtlcSecret::new_from_rng(&mut rng).hash(),
+                    spend_key: Destination::AnyoneCanSpend,
+                    refund_key: refund_dest.clone(),
+                    refund_timelock: OutputTimeLock::ForBlockCount(1),
+                }),
+            ),
+        ],
+    );
+    let chain_config = Arc::new(create_unit_test_config_builder().genesis_custom(genesis).build());
+    let genesis_id = chain_config.genesis_block_id();
+
+    let mut tf = TestFramework::builder(&mut rng)
+        .with_chain_config((*chain_config).clone())
+        .build();
+
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+    // Build a transaction that refund-spends the unindexed genesis HTLC
+    // output; the node accepts it (the chainstate indexed the genesis UTXO),
+    // but the scanner has no UTXO row for it.
+    let htlc_outpoint = UtxoOutPoint::new(OutPointSourceId::BlockReward(genesis_id), 1);
+    let htlc_output = tf
+        .chainstate
+        .utxo(&htlc_outpoint)
+        .unwrap()
+        .expect("the chainstate must know the genesis output")
+        .take_output();
+
+    let tx_unsigned = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::BlockReward(genesis_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(7_000)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let sighash = signature_hash(
+        SigHashType::try_from(SigHashType::ALL).unwrap(),
+        &tx_unsigned,
+        &[SighashInputCommitment::Utxo(Cow::Owned(htlc_output))],
+        0,
+    )
+    .unwrap();
+    let refund_sig = sign_public_key_spending(&refund_sk, &refund_pk, &sighash, &mut rng).unwrap();
+    let refund_witness = InputWitness::Standard(StandardInputSignature::new(
+        SigHashType::try_from(SigHashType::ALL).unwrap(),
+        AuthorizedHashedTimelockContractSpend::Refund(refund_sig.encode()).encode(),
+    ));
+    let tx = SignedTransaction::new(tx_unsigned.take_transaction(), vec![refund_witness]).unwrap();
+
+    tf.progress_time_seconds_since_epoch(chain_config.target_block_spacing().as_secs());
+    let block = tf
+        .make_block_builder()
+        .with_parent(genesis_id)
+        .with_transactions(vec![tx])
+        .build(&mut rng);
+    tf.process_block(block.clone(), BlockSource::Local).unwrap();
+
+    // The scan must surface a typed batch error (loudly logged and retried
+    // with backoff by the daemon), not panic.
+    let err = local_state.scan_blocks(BlockHeight::new(1), vec![block]).await.unwrap_err();
+    let err = err.to_string();
+    assert!(
+        err.contains("missing from the storage"),
+        "unexpected scan error: {err}"
+    );
+}
+
 fn create_command_tx(
     nonce: AccountNonce,
     command: AccountCommand,

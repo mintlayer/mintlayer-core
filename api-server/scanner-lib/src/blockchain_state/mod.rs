@@ -1466,10 +1466,16 @@ async fn calculate_tx_fee_and_collect_token_info<T: ApiServerStorageWrite>(
         let mut token_ids = BTreeSet::new();
         for (inp, utxo) in tx.inputs().iter().zip(input_utxos.iter()) {
             match inp {
-                TxInput::Utxo(_) => {
-                    token_ids.extend(get_referenced_token_ids_ignore_issuance(
-                        utxo.as_ref().expect("must be present"),
-                    ));
+                TxInput::Utxo(outpoint) => {
+                    // A missing input UTXO is node-supplied data the index
+                    // cannot explain; report it as a batch error instead of
+                    // panicking (see fetch_utxo).
+                    let utxo = utxo.as_ref().ok_or_else(|| {
+                        ApiServerStorageError::LowLevelStorageError(format!(
+                            "referenced input {outpoint:?} is missing from the storage; rejecting the batch"
+                        ))
+                    })?;
+                    token_ids.extend(get_referenced_token_ids_ignore_issuance(utxo));
                 }
                 TxInput::Account(_) => {}
                 TxInput::AccountCommand(_, cmd) => match cmd {
@@ -1675,7 +1681,11 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
             },
             TxInput::Account(_) => {}
             TxInput::Utxo(outpoint) => {
-                let utxo = db_tx.get_utxo(outpoint.clone()).await?.expect("must be present");
+                let utxo = db_tx.get_utxo(outpoint.clone()).await?.ok_or_else(|| {
+                    ApiServerStorageError::LowLevelStorageError(format!(
+                        "referenced input {outpoint:?} is missing from the storage; rejecting the batch"
+                    ))
+                })?;
                 // The live scan treats most output kinds of a spent input as
                 // history no-ops when the input is block-reward-sourced; only
                 // the pool-decommission pool ids record an address there.
@@ -1788,8 +1798,16 @@ async fn fetch_utxo<T: ApiServerStorageRead>(
 ) -> Result<Option<TxOutput>, ApiServerStorageError> {
     match input {
         TxInput::Utxo(outpoint) => {
-            let utxo =
-                cached_get_utxo(utxo_cache, outpoint, db_tx).await?.expect("must be present");
+            // A missing input UTXO is node-supplied data the index cannot
+            // explain (e.g. a spend of an exotic, unindexed genesis output);
+            // report it as a batch error instead of panicking, so the sync
+            // loop skips and re-fetches the batch with a loud log rather
+            // than crash-looping on it.
+            let utxo = cached_get_utxo(utxo_cache, outpoint, db_tx).await?.ok_or_else(|| {
+                ApiServerStorageError::LowLevelStorageError(format!(
+                    "referenced input {outpoint:?} is missing from the storage; rejecting the batch"
+                ))
+            })?;
             Ok(Some(utxo.into_output()))
         }
         TxInput::Account(_) | TxInput::AccountCommand(_, _) | TxInput::OrderAccountCommand(_) => {
@@ -1806,7 +1824,11 @@ async fn token_decimals<T: ApiServerStorageRead>(
     let decimals = if let Some(decimals) = new_tokens.get(&token_id) {
         *decimals
     } else {
-        db_tx.get_token_num_decimals(token_id).await?.expect("must be present")
+        db_tx.get_token_num_decimals(token_id).await?.ok_or_else(|| {
+            ApiServerStorageError::LowLevelStorageError(format!(
+                "token {token_id} has no decimals row in the storage; rejecting the batch"
+            ))
+        })?
     };
     Ok((token_id, decimals))
 }
@@ -2558,7 +2580,11 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                 OutPointSourceId::BlockReward(_) => {
                     let utxo = cached_get_utxo(utxo_cache, outpoint, db_tx)
                         .await?
-                        .expect("must be present");
+                        .ok_or_else(|| {
+                            ApiServerStorageError::LowLevelStorageError(format!(
+                                "referenced input {outpoint:?} is missing from the storage; rejecting the batch (it may spend an unindexed exotic genesis output)"
+                            ))
+                        })?;
                     set_utxo(
                         outpoint.clone(),
                         utxo.output(),
