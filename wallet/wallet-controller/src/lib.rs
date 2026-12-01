@@ -1774,7 +1774,14 @@ where
                                 log::error!("Mempool notifications channel is closed");
 
                                 // Reset in-mempool transactions to inactive so we can rescan them when we connect again.
-                                self.wallet.reset_inmempool_txs_to_inactive(Some(&self.wallet_events))?;
+                                // Note: an error here must not propagate out of `run()`: the wallet service would
+                                // restart the loop immediately without any backoff, spinning on a persistent
+                                // error. Log it and go through the same ERROR_DELAY as the other error paths.
+                                if let Err(err) =
+                                    self.wallet.reset_inmempool_txs_to_inactive(Some(&self.wallet_events))
+                                {
+                                    log::error!("Failed to reset in-mempool transactions: {err}");
+                                }
                                 self.should_rescan_mempool_txs = true;
 
                                 tokio::time::sleep(ERROR_DELAY).await;
