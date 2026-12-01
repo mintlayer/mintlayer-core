@@ -11,6 +11,10 @@ on:
   schedule:
     - cron: "15 0 * * *" # every day at 00:15 UTC
 
+# Read-only: the jobs check out the code, build and test it, and upload artifacts.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_LOG: debug
@@ -26,12 +30,12 @@ jobs:
         CARGO_HOME: C:\crg
     steps:
       - name: Checkout the repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: recursive
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: "./build-tools/.python-version"
 
@@ -62,7 +66,7 @@ jobs:
       - name: Run functional tests
         run: cargo test --release -p mintlayer-test --test functional -- --ignored
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: windows-functional-test-artifacts
@@ -74,7 +78,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout the repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: recursive
 
@@ -85,7 +89,7 @@ jobs:
         run: sudo apt-get install -yqq --no-install-recommends build-essential podman pkg-config libssl-dev libdbus-1-dev libusb-1.0-0-dev
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: "./build-tools/.python-version"
 
@@ -114,7 +118,7 @@ jobs:
       - name: Run functional tests
         run: cargo test --release -p mintlayer-test --test functional -- --ignored
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: ubuntu-functional-test-artifacts
@@ -124,12 +128,12 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout the repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: recursive
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: "./build-tools/.python-version"
 
@@ -158,7 +162,7 @@ jobs:
       - name: Run functional tests
         run: cargo test --release -p mintlayer-test --test functional -- --ignored
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: macos-functional-test-artifacts
@@ -172,7 +176,7 @@ jobs:
       # will fail to execute archived tests. So we checkout the source code to "./mintlayer-core".
       # (Also note that because of this the resulting path of the source dir will be "/.../mintlayer-core/mintlayer-core/mintlayer-core")
       - name: Checkout the core repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: recursive
           path: ./mintlayer-core
@@ -184,7 +188,7 @@ jobs:
         run: sudo apt-get install -yqq --no-install-recommends build-essential pkg-config libssl-dev libdbus-1-dev libusb-1.0-0-dev
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: "./mintlayer-core/build-tools/.python-version"
 
@@ -206,7 +210,7 @@ jobs:
         working-directory: ./mintlayer-core
 
       - name: Upload archived tests
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: archived-trezor-tests
           path: ./mintlayer-core/tests.tar.zst
@@ -239,13 +243,13 @@ jobs:
 
       # Note: cargo-nextest requires the source code to be present when running archived test binaries.
       - name: Checkout the core repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: recursive
           path: ./mintlayer-core
 
       - name: Download archived tests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: archived-trezor-tests
           path: ./mintlayer-core
@@ -257,7 +261,7 @@ jobs:
         run: sudo apt-get update
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: "./mintlayer-core/build-tools/.python-version"
 
@@ -268,7 +272,7 @@ jobs:
         working-directory: ./mintlayer-core
 
       - name: Checkout mintlayer-trezor-firmware repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: mintlayer/mintlayer-trezor-firmware
           ref: ${{ steps.extract_cargo_info.outputs.TREZOR_REPO_REV }}
@@ -315,7 +319,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout the core repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: recursive
           path: ./mintlayer-core
@@ -327,7 +331,7 @@ jobs:
         run: sudo apt-get install -yqq --no-install-recommends build-essential pkg-config libdbus-1-dev libusb-1.0-0-dev
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: "./mintlayer-core/build-tools/.python-version"
 
@@ -349,7 +353,7 @@ jobs:
         working-directory: ./mintlayer-core
 
       - name: Upload archived tests
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: archived-ledger-tests
           path: ./mintlayer-core/ledger-tests.tar.zst
@@ -372,7 +376,7 @@ jobs:
       LEDGER_APP_DEV_TOOLS_IMAGE: ghcr.io/ledgerhq/ledger-app-builder/ledger-app-dev-tools:5.3.19
     steps:
       - name: Checkout the core repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: recursive
           path: ./mintlayer-core
@@ -384,14 +388,14 @@ jobs:
         working-directory: ./mintlayer-core
 
       - name: Checkout mintlayer-ledger-app repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: mintlayer/mintlayer-ledger-app
           ref: ${{ steps.extract_cargo_info.outputs.LEDGER_REPO_REV }}
           path: ./mintlayer-ledger-app
 
       - name: Download archived tests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: archived-ledger-tests
           path: ./mintlayer-core
