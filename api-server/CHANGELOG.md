@@ -8,6 +8,7 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ### Fixed
 - The scanner's fast catch-up mode no longer leaves the address and token transaction history permanently incomplete: a backfill pass now rebuilds the deferred history rows from the locally stored blocks after catching up, without touching balances or UTXOs. Databases written by builds predating the history watermark are seeded at startup so their history is rebuilt too.
+- A spent block reward (including the genesis premint) now debits the receiving address, the same way a spent transaction output always has: previously the spend was recorded at the UTXO level while `address_amount` kept the stale balance forever, listing spent-out addresses (notably the genesis premint destination) as phantom top holders. The storage version is bumped, so scanners reinitialize and rescan on the next start, rebuilding the address balances and the holders listing from the fixed logic.
 
 ## [1.4.5] - 2026-11-10
 

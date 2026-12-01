@@ -657,6 +657,144 @@ async fn compare_pool_rewards_with_chainstate_real_state(#[case] seed: Seed) {
 }
 
 /// Reads the `Staked` statistic from the scanner state.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn spending_the_genesis_premint_debits_the_address(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let initial_pledge = 40_000 * CoinUnit::ATOMS_PER_COIN + rng.random_range(10000..100000);
+    let (staking_sk, pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let (vrf_sk, vrf_pk) = VRFPrivateKey::new_from_rng(&mut rng, VRFKeyKind::Schnorrkel);
+    let staking_key = Destination::PublicKey(pk.clone());
+    let pool_data = StakePoolData::new(
+        Amount::from_atoms(initial_pledge),
+        staking_key.clone(),
+        vrf_pk,
+        staking_key.clone(),
+        PerThousand::new_from_rng(&mut rng),
+        Amount::from_atoms(rng.random_range(0..100)),
+    );
+    let pool_id = PoolId::new(H256::random_using(&mut rng));
+
+    let chain_config = chainstate_test_framework::create_chain_config_with_staking_pool(
+        &mut rng,
+        Amount::from_atoms(initial_pledge * 2),
+        pool_id,
+        pool_data,
+    )
+    .build();
+    let mut tf = TestFramework::builder(&mut rng).with_chain_config(chain_config).build();
+
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+    // the genesis premint (a Transfer output of the genesis block reward) is credited to
+    // its destination at genesis
+    let (premint_amount, premint_destination) = match &chain_config.genesis_block().utxos()[0] {
+        TxOutput::Transfer(OutputValue::Coin(amount), destination) => {
+            (*amount, destination.clone())
+        }
+        other => panic!("unexpected genesis output 0: {other:?}"),
+    };
+    let premint_address = Address::<Destination>::new(&chain_config, premint_destination)
+        .expect("Unable to encode destination");
+
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let genesis_balance = db_tx
+            .get_address_balance(premint_address.as_str(), CoinOrTokenId::Coin)
+            .await
+            .unwrap()
+            .expect("the genesis premint is credited to its destination");
+        assert_eq!(genesis_balance, premint_amount);
+    }
+
+    // spend the whole premint output to a different destination, so the premint
+    // address does not get re-credited within the same block
+    let (_, spend_pub_key) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let spend_destination = Destination::PublicKey(spend_pub_key);
+    let target_block_time = chain_config.target_block_spacing();
+    let transaction = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(
+                OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+                0,
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(premint_amount),
+            spend_destination.clone(),
+        ))
+        .build();
+    let spend_tx_id = transaction.transaction().get_id();
+
+    let block = create_block(
+        &mut rng,
+        &mut tf,
+        target_block_time,
+        chain_config.genesis_block_id(),
+        staking_sk,
+        vrf_sk,
+        pool_id,
+        vec![transaction],
+    );
+    sync_and_compare(&mut tf, block, &mut local_state, pool_id).await;
+
+    // the spent premint no longer shows on the premint address: no phantom top holder
+    // (issue #2158), and the receiving address holds exactly what was paid to it
+    let db_tx = local_state.storage().transaction_ro().await.unwrap();
+    let balance = db_tx
+        .get_address_balance(premint_address.as_str(), CoinOrTokenId::Coin)
+        .await
+        .unwrap();
+    assert!(
+        balance.is_none_or(|amount| amount == Amount::from_atoms(0)),
+        "the spent genesis premint is still counted on the address balance: {balance:?}"
+    );
+    let spend_address = Address::<Destination>::new(&chain_config, spend_destination)
+        .expect("Unable to encode destination");
+    let spend_balance = db_tx
+        .get_address_balance(spend_address.as_str(), CoinOrTokenId::Coin)
+        .await
+        .unwrap()
+        .expect("the spending transaction credits its destination");
+    assert_eq!(spend_balance, premint_amount);
+
+    // both sides of the spend carry the transaction in their address history
+    let premint_history = db_tx.get_address_transactions(premint_address.as_str()).await.unwrap();
+    assert!(
+        premint_history.contains(&spend_tx_id),
+        "the spend is missing from the premint address history: {premint_history:?}"
+    );
+    let spend_history = db_tx.get_address_transactions(spend_address.as_str()).await.unwrap();
+    assert!(
+        spend_history.contains(&spend_tx_id),
+        "the spend is missing from the recipient address history: {spend_history:?}"
+    );
+    let holders = db_tx
+        .get_top_address_amounts(CoinOrTokenId::Coin, u32::MAX, None)
+        .await
+        .unwrap();
+    assert!(
+        holders.iter().all(|(holder, amount)| holder != premint_address.as_str()
+            || *amount == Amount::from_atoms(0)),
+        "the spent genesis premint is still listed as a holder: {holders:?}"
+    );
+}
+
 async fn staked_statistic(
     local_state: &BlockchainState<TransactionalApiServerInMemoryStorage>,
 ) -> Amount {
