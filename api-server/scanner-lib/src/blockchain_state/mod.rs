@@ -2659,16 +2659,36 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                 .or_default()
                                 .insert(tx.get_id());
 
+                            // The HTLC output leaves the open-HTLC bucket it
+                            // was credited to at creation; see the output arm
+                            // of update_tables_from_transaction_outputs.
                             match output_value {
                                 OutputValue::TokenV0(_) => {}
-                                OutputValue::TokenV1(token_id, _) => {
+                                OutputValue::TokenV1(token_id, amount) => {
                                     transaction_tokens.insert(token_id);
+                                    decrease_statistic_amount(
+                                        acc,
+                                        CoinOrTokenStatistic::OpenHtlc,
+                                        &amount,
+                                        CoinOrTokenId::TokenId(token_id),
+                                        block_height,
+                                    )
+                                    .await?;
                                     // See the spent-NFT comment above: the
                                     // same transaction's outputs may restore
                                     // the owner below.
                                     db_tx.set_nft_token_owner(token_id, block_height, None).await?;
                                 }
-                                OutputValue::Coin(_) => {}
+                                OutputValue::Coin(amount) => {
+                                    decrease_statistic_amount(
+                                        acc,
+                                        CoinOrTokenStatistic::OpenHtlc,
+                                        &amount,
+                                        CoinOrTokenId::Coin,
+                                        block_height,
+                                    )
+                                    .await?;
+                                }
                             }
                         }
                         TxOutput::LockThenTransfer(output_value, destination, _)
@@ -3184,6 +3204,38 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                         .expect("Unable to encode destination");
 
                 address_transactions.entry(refund_address.clone()).or_default().insert(tx_id);
+
+                // The HTLC value is neither an address balance nor a pool/stake
+                // balance while the contract is open, so it is credited to its
+                // own statistic bucket (and spent/refunded from it in the input
+                // arm below); otherwise the circulating supply would exceed the
+                // sum of the served balances by exactly the open HTLC amounts.
+                // (Block-reward-sourced HTLC outputs are not indexed at all, so
+                // their no-op arm in update_tables_from_block_reward stays
+                // symmetric with the block-reward-sourced spend arm.)
+                match output_value {
+                    OutputValue::Coin(amount) => {
+                        increase_statistic_amount(
+                            acc,
+                            CoinOrTokenStatistic::OpenHtlc,
+                            amount,
+                            CoinOrTokenId::Coin,
+                            block_height,
+                        )
+                        .await?;
+                    }
+                    OutputValue::TokenV0(_) => {}
+                    OutputValue::TokenV1(token_id, amount) => {
+                        increase_statistic_amount(
+                            acc,
+                            CoinOrTokenStatistic::OpenHtlc,
+                            amount,
+                            CoinOrTokenId::TokenId(*token_id),
+                            block_height,
+                        )
+                        .await?;
+                    }
+                }
 
                 let token_decimals = match output_value {
                     OutputValue::Coin(_) | OutputValue::TokenV0(_) => None,

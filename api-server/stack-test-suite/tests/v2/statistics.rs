@@ -223,6 +223,7 @@ async fn ok_tokens(#[case] seed: Seed) {
                     "preminted": amount_to_json(Amount::ZERO, token_decimals),
                     "staked": amount_to_json(Amount::ZERO, token_decimals),
                     "burned": amount_to_json(to_burn, token_decimals),
+                    "open_htlc": amount_to_json(Amount::ZERO, token_decimals),
                                 }),
                 )]);
 
@@ -381,6 +382,7 @@ async fn ok_coins(#[case] seed: Seed) {
                 "preminted": amount_to_json(DEFAULT_INITIAL_MINT, decimals),
                 "staked": amount_to_json(staked, decimals),
                 "burned": amount_to_json(amount_to_burn, decimals),
+                "open_htlc": amount_to_json(Amount::ZERO, decimals),
                             })]);
 
                 // chainstate_block_ids
