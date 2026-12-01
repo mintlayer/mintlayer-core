@@ -126,8 +126,7 @@ fn reject_command_line_secrets(
             let arg = command.get_arguments().find(|arg| arg.get_id() == *arg_id);
             let flag = arg
                 .and_then(|arg| arg.get_long())
-                .map(|long| format!("--{long}"))
-                .unwrap_or_else(|| arg_id.to_string());
+                .map_or_else(|| arg_id.to_string(), |long| format!("--{long}"));
             let env_var =
                 arg.and_then(|arg| arg.get_env()).map(|env| env.to_string_lossy().into_owned());
             return Err(match env_var {
