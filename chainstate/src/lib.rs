@@ -35,7 +35,7 @@ use utils::set_flag::SetFlag;
 use crate::{detail::Chainstate, interface::chainstate_interface_impl};
 
 pub use crate::{
-    config::{ChainstateConfig, MaxTipAge},
+    config::{ChainstateConfig, MaxTipAge, warn_on_consensus_affecting_overrides},
     detail::{
         BlockError, BlockProcessingErrorClass, BlockProcessingErrorClassification, BlockSource,
         ChainInfo, CheckBlockError, CheckBlockTransactionsError, ConnectTransactionError,
