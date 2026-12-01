@@ -534,7 +534,7 @@ fn paginate_output(
             PagginationCommand::TerminalResize => {
                 (page_rows, offsets) = compute_page_line_offsets(&body);
                 last_batch = offsets.len() - 1;
-                current_index = std::cmp::min(current_index, last_batch - page_rows);
+                current_index = std::cmp::min(current_index, last_batch.saturating_sub(page_rows));
             }
         }
     }
@@ -544,10 +544,16 @@ fn paginate_output(
 
 fn compute_page_line_offsets(body: &str) -> (usize, Vec<usize>) {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-    let cols = cols as usize;
+    compute_page_line_offsets_for_size(body, cols, rows)
+}
 
-    // make room for the header and prompt
-    let page_rows = (rows - 4) as usize;
+fn compute_page_line_offsets_for_size(body: &str, cols: u16, rows: u16) -> (usize, Vec<usize>) {
+    // Checked arithmetic: tiny terminal sizes must not underflow, hang or produce an
+    // out-of-bounds pagination state; clamp them to sane minimums instead.
+    let cols = usize::from(cols).max(1);
+
+    // make room for the header and prompt, keeping at least one row of the body
+    let page_rows = usize::from(rows).saturating_sub(4).max(1);
 
     let position_offsets = (0..1) // prepend 0 as starting position
         .chain(body.char_indices().peekable().batching(|it| {
@@ -676,6 +682,37 @@ mod view_hook_tests {
                 }
                 other => panic!("`{line}` must print in interactive mode, got {other:?}"),
             }
+        }
+    }
+
+    /// Tiny terminal sizes must not underflow, hang or produce an out-of-bounds
+    /// pagination state.
+    #[test]
+    fn pagination_arithmetic_survives_tiny_terminal_sizes() {
+        let body = "first line\nsecond line\nthird line";
+
+        // fewer rows than the reserved header/prompt lines
+        for rows in [0u16, 1, 2, 3, 4] {
+            let (page_rows, offsets) = compute_page_line_offsets_for_size(body, 80, rows);
+            assert_eq!(page_rows, 1);
+            assert_eq!(offsets.first(), Some(&0));
+            assert_eq!(offsets.last(), Some(&body.len()));
+        }
+
+        // zero columns must still terminate
+        let (page_rows, offsets) = compute_page_line_offsets_for_size(body, 0, 24);
+        assert_eq!(page_rows, 20);
+        assert_eq!(offsets.first(), Some(&0));
+        assert_eq!(offsets.last(), Some(&body.len()));
+
+        // the resize handler's clamp must stay in bounds for any page size
+        for rows in [0u16, 1, 5, 24, 100] {
+            let (page_rows, offsets) = compute_page_line_offsets_for_size(body, 80, rows);
+            let last_batch = offsets.len() - 1;
+            let current_index = last_batch;
+            let clamped = std::cmp::min(current_index, last_batch.saturating_sub(page_rows));
+            assert!(clamped <= last_batch);
+            assert!(clamped < offsets.len());
         }
     }
 }
