@@ -203,7 +203,7 @@ jobs:
             --default-toolchain ${{ steps.extract_cargo_info.outputs.RUST_VERSION }}
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@9ac8eb8524181110c3ce1b7e409e8fee720b6427 # nextest
 
       - name: Build and archive the tests
         run: cargo nextest archive --release --locked -p wallet --features enable-trezor-device-tests --archive-file tests.tar.zst
@@ -255,7 +255,7 @@ jobs:
           path: ./mintlayer-core
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@9ac8eb8524181110c3ce1b7e409e8fee720b6427 # nextest
 
       - name: Update the list of available system packages
         run: sudo apt-get update
@@ -287,7 +287,7 @@ jobs:
       # and there is no way of overriding the working dir for another action (unless the action itself
       # supports it).
       - name: Install nix
-        uses: cachix/install-nix-action@v23
+        uses: cachix/install-nix-action@6a9a9e84a173d90b3ffb42c5ddaf9ea033fad011 # v23
         with:
           nix_path: nixpkgs=channel:nixos-unstable
       - name: Setup trezor repo build dependencies, part 1
@@ -346,7 +346,7 @@ jobs:
             --default-toolchain ${{ steps.extract_cargo_info.outputs.RUST_VERSION }}
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@9ac8eb8524181110c3ce1b7e409e8fee720b6427 # nextest
 
       - name: Build and archive the tests
         run: cargo nextest archive --release --locked -p wallet --features enable-ledger-device-tests --archive-file ledger-tests.tar.zst
@@ -401,7 +401,7 @@ jobs:
           path: ./mintlayer-core
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@9ac8eb8524181110c3ce1b7e409e8fee720b6427 # nextest
 
       - name: Build Ledger app in container
         run: |
