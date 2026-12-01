@@ -160,7 +160,11 @@ impl NodeInterfaceError for WalletHandlesClientError {
                 | BlockProductionError::PoSAccountingError(_)
                 | BlockProductionError::PoSInputDataProvidedWhenIgnoringConsensus
                 | BlockProductionError::PoWInputDataProvidedWhenIgnoringConsensus
-                | BlockProductionError::TaskExitedPrematurely => false,
+                | BlockProductionError::TaskExitedPrematurely
+                | BlockProductionError::SealedEpochDataMissing(_)
+                | BlockProductionError::BlockTimestampNotAfterPrevious(_, _, _)
+                | BlockProductionError::TimestampSearchDataTooManyHeights(_)
+                | BlockProductionError::TimestampSearchDataTooManySeconds(_) => false,
             },
 
             WalletHandlesClientError::CallError(_)
