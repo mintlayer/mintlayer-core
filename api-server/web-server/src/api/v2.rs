@@ -1202,12 +1202,22 @@ pub async fn transaction_merkle_path<T: ApiServerStorage>(
 ) -> Result<impl IntoResponse, ApiServerWebServerError> {
     let (block, transaction) = match get_transaction(&transaction_id, &state).await? {
         (Some(block_data), tx_info) => {
-            let block = get_block(
+            // Note: this second read runs in its own read-only transaction, so a
+            // reorg can commit between the two reads; the first read only proves
+            // membership at its own snapshot. Re-check the main-chain membership
+            // here: a disconnected block row keeps its data but has no height,
+            // so the proof below is never served for a reorged-out block.
+            let block_info = get_block(
                 &block_data.block_id().to_hash().encode_hex::<String>(),
                 &state,
             )
-            .await?
-            .block;
+            .await?;
+            if block_info.height.is_none() {
+                return Err(ApiServerWebServerError::NotFound(
+                    ApiServerWebServerNotFoundError::TransactionNotPartOfBlock,
+                ));
+            }
+            let block = block_info.block;
             (block, tx_info.tx.transaction().clone())
         }
         (None, _) => {
