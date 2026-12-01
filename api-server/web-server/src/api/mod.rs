@@ -215,10 +215,10 @@ impl BrowserRequestPolicy {
 /// suffix is not part of the authority and is dropped; an unparseable value yields
 /// `None`, which the checks treat as "not allowed".
 fn parse_authority(value: &str) -> Option<(String, Option<u16>)> {
-    let authority = value.split_once("://").map(|(_scheme, rest)| rest).unwrap_or(value);
+    let authority = value.split_once("://").map_or(value, |(_scheme, rest)| rest);
     // Any path/query suffix and the userinfo are not part of the host.
     let authority = authority.split(['/', '?']).next()?;
-    let authority = authority.rsplit_once('@').map(|(_userinfo, host)| host).unwrap_or(authority);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_userinfo, host)| host);
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         // An IPv6 authority carries the host in brackets, followed by an optional port.
         let (host, after) = rest.split_once(']')?;
