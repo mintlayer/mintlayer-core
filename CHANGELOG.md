@@ -62,6 +62,18 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
   - node: failed RPC authentication attempts (unauthorized or malformed requests) are
     logged at the debug level instead of the error level, so a hostile client cannot
     flood the log with one line per request.
+  - node: the RPC server rate-limits requests with a global token bucket (burst of 512
+    requests, refilled at 128 requests per second); a request that finds the bucket empty
+    is answered with `429 Too Many Requests` without being processed. This bounds the
+    rate at which authentication attempts can be driven at the cost of the server, in
+    particular against deployments with operator-chosen RPC credentials exposed beyond
+    the loopback (the default cookie password is a random 32-character string and is not
+    guessable regardless). Legitimate bursts of the local clients (web server, wallet,
+    api-server) stay far below the limits.
+  - node: the RPC password hashing (Argon2id) now uses a memory cost of 8192 KiB (was
+    200 KiB, iterations unchanged), making every online authentication attempt far more
+    expensive for the guessing client; deployments exposing the RPC beyond the loopback
+    with a chosen password must keep it high-entropy, as documented.
   - Consensus:
     - the mainnet activation height of the consensus tightening rules (kernel
       utxo and PoS data pool id mismatch, zero-amount token transfers, and
