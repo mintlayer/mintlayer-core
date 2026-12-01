@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use serialization::Encode;
 use storage_core::Data;
 
 use utils::sorted::Sorted;
@@ -199,5 +200,39 @@ fn iteration() {
             assert_eq!(items, test_values_sorted);
             dbtx.close();
         }
+    });
+}
+
+decl_schema! {
+    // Schema over the first map index with a typed value.
+    CorruptDst {
+        TypedMap: Map<Data, u64>,
+    }
+}
+
+#[test]
+fn get_errors_on_undecodable_row() {
+    utils::concurrency::model(|| {
+        // Seed the store with raw bytes that do not decode as a u64. The key is stored in
+        // its SCALE encoding, exactly as the typed API would store it.
+        let key: Data = b"key".to_vec().encode();
+        let mut dump: raw::StorageContents<CorruptDst> = std::collections::BTreeMap::new();
+        dump.insert(
+            raw::DbMapId::<CorruptDst>::from_usize(0).unwrap(),
+            std::collections::BTreeMap::from([(key.clone(), vec![0x01, 0x02])]),
+        );
+        let store =
+            Storage::<_, CorruptDst>::new_from_dump(storage_inmemory::InMemory::new(), dump)
+                .unwrap();
+
+        // Reading the corrupted row through the typed schema must produce a database
+        // corruption error instead of aborting the process.
+        let dbtx = store.transaction_ro().unwrap();
+        let map = dbtx.get::<TypedMap, _>();
+        let res = map.get(&b"key".to_vec());
+        assert_eq!(
+            res.map(|value| value.map(|v| v.decode())),
+            Err(Error::Fatal(storage_core::error::Fatal::DatabaseCorrupted)),
+        );
     });
 }
