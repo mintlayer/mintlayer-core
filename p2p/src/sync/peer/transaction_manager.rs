@@ -86,10 +86,16 @@ const RECENTLY_SERVED_TX_IDS_LIMIT: usize = 1000;
 /// A bounded FIFO set of the transaction ids recently served to a peer.
 ///
 /// It is used to punish repeated requests for the same transaction: an honest peer
-/// requests a transaction at most once per connection (it then has the transaction), so
-/// a repeated request for a recently served id accrues ban score through
+/// requests a transaction at most once per connection (it then has the transaction,
+/// and a re-announced id is untracked again; see `announce_transactions`), so a
+/// repeated request for a recently served id accrues ban score through
 /// `ProtocolError::DuplicatedTransactionRequest`, bounding the request rate of a
 /// transaction-flood peer regardless of its serving budget.
+///
+/// Only ids of transactions actually served (`TransactionResponse::Found`) are tracked.
+/// `NotFound` responses are not: they don't amplify (their encoded size is close to
+/// the request size), so tracking them would only punish a peer that didn't receive
+/// the transaction (e.g. its mempool evicted it) and asked for it again.
 ///
 /// The tracking is exact, unlike the `known_transactions` rolling filter, which may
 /// forget ids, because a punishment must not be evadable. The memory use is still
@@ -117,6 +123,18 @@ impl RecentlyServedTransactions {
 
     fn contains(&self, tx_id: &Id<Transaction>) -> bool {
         self.ids.contains(tx_id)
+    }
+
+    /// Stops tracking `tx_id` (a no-op if it wasn't tracked).
+    fn remove(&mut self, tx_id: &Id<Transaction>) {
+        if self.ids.remove(tx_id) {
+            let index = self
+                .order
+                .iter()
+                .position(|id| id == tx_id)
+                .expect("A tracked id must be present in the order queue");
+            self.order.remove(index);
+        }
     }
 
     fn insert(&mut self, tx_id: Id<Transaction>) {
@@ -165,6 +183,28 @@ mod recently_served_transactions_tests {
         // Inserting a third id evicts the oldest one.
         served.insert(tx_id(3));
         assert!(!served.contains(&tx_id(1)));
+        assert!(served.contains(&tx_id(2)));
+        assert!(served.contains(&tx_id(3)));
+        assert_eq!(served.order.len(), 2);
+    }
+
+    #[test]
+    fn forgets_a_removed_id() {
+        let mut served = RecentlyServedTransactions::new(2);
+        served.insert(tx_id(1));
+        served.insert(tx_id(2));
+        // Removing an untracked id is a no-op.
+        served.remove(&tx_id(3));
+        assert!(served.contains(&tx_id(1)));
+        assert!(served.contains(&tx_id(2)));
+
+        served.remove(&tx_id(1));
+        assert!(!served.contains(&tx_id(1)));
+        assert!(served.contains(&tx_id(2)));
+        assert_eq!(served.order.len(), 1);
+
+        // The freed slot is reusable without evicting the remaining id.
+        served.insert(tx_id(3));
         assert!(served.contains(&tx_id(2)));
         assert!(served.contains(&tx_id(3)));
         assert_eq!(served.order.len(), 2);
@@ -469,6 +509,13 @@ where
 
         for tx_id in sorted_tx_ids {
             self.add_known_transaction(tx_id);
+            // The announcement re-invites the peer to request the transaction, so forget
+            // that we've served it before: a peer that lost the transaction (e.g. its
+            // mempool evicted it) must be able to request it again after a
+            // re-announcement without being punished for a duplicated request (see
+            // `RecentlyServedTransactions`). The repeated serving is still metered by
+            // the tx serving budget.
+            self.recently_served_transactions.remove(&tx_id);
             self.send_message(TransactionSyncMessage::NewTransaction(tx_id))?;
         }
 
@@ -527,10 +574,11 @@ where
         }
 
         // An honest peer requests a transaction at most once per connection, since after
-        // the first response it has the transaction (or knows it's not in our mempool).
-        // A repeated request is refused with a ban score instead of being served again,
-        // so that a request loop, which is cheap for the requester (37 bytes) but makes
-        // us repeatedly fetch and encode a transaction, cannot drain the serving budget
+        // the first response it has the transaction (or knows it's not in our mempool),
+        // and a re-announced id is untracked again (see `announce_transactions`). A
+        // repeated request is refused with a ban score instead of being served again, so
+        // that a request loop, which is cheap for the requester (37 bytes) but makes us
+        // repeatedly fetch and encode a transaction, cannot drain the serving budget
         // with legitimate-shaped requests.
         if self.recently_served_transactions.contains(&tx_id) {
             return Err(P2pError::ProtocolError(
@@ -569,10 +617,15 @@ where
 
         self.send_message(TransactionSyncMessage::TransactionResponse(response))?;
 
-        // The id is tracked only after the response has been queued for sending, so a
-        // peer that never receives it (a send failure kills this task) isn't punished
-        // for re-requesting it.
-        self.recently_served_transactions.insert(tx_id);
+        // Only ids of actually served transactions are tracked (see
+        // `RecentlyServedTransactions`): a `NotFound` response doesn't amplify, so
+        // re-requesting a transaction the peer doesn't have in its mempool must not be
+        // punished. The id of a found transaction is tracked only after the response has
+        // been queued for sending, so a peer that never receives it (a send failure
+        // kills this task) isn't punished for re-requesting it.
+        if will_send_tx {
+            self.recently_served_transactions.insert(tx_id);
+        }
 
         if will_send_tx {
             let _ = self
