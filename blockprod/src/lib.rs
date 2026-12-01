@@ -41,7 +41,9 @@ use mempool::{MempoolHandle, tx_accumulator::TxAccumulatorError};
 use p2p::P2pHandle;
 use subsystem::error::CallError;
 
-pub use detail::timestamp_searcher::{TimestampSearchData, find_timestamps_for_staking};
+pub use detail::timestamp_searcher::{
+    TimestampSearchData, find_timestamps_for_staking, validate_timestamp_search_data,
+};
 
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum BlockProductionError {

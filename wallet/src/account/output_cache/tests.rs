@@ -449,6 +449,190 @@ fn update_conflicting_txs_frozen_token_only_in_outputs(#[case] seed: Seed) {
     );
 }
 
+// A remote node can provide a tx spending an outpoint with an output index beyond the
+// outputs of the cached source tx. The frozen token conflict check must not panic on
+// such a tx: the impossible input is treated as not using the frozen token.
+//
+// A (unconfirmed, single output) <-- B (spends non-existent output #1 of A)
+//
+// Freeze an unrelated token and check that B is not marked as conflicted and nothing panics.
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+fn update_conflicting_txs_frozen_token_out_of_range_output_index(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let chain_config = create_unit_test_config();
+    let best_block_height = BlockHeight::new(rng.random());
+    let mut output_cache = OutputCache::empty();
+    let token_id = TokenId::random_using(&mut rng);
+
+    // A
+    let genesis_tx_id = Id::<Transaction>::random_using(&mut rng);
+    let tx_a = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(genesis_tx_id.into(), 0),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(rng.random())),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_a_id = tx_a.transaction().get_id();
+    output_cache
+        .add_tx(
+            &chain_config,
+            best_block_height,
+            tx_a_id.into(),
+            WalletTx::Tx(TxData::new(tx_a, TxState::Inactive(0))),
+        )
+        .unwrap();
+
+    // B: out-of-range output index 1, while A has a single output
+    let tx_b = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(tx_a_id.into(), 1),
+            empty_witness(&mut rng),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(rng.random())),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_b_id = tx_b.transaction().get_id();
+    output_cache
+        .add_tx(
+            &chain_config,
+            best_block_height,
+            tx_b_id.into(),
+            WalletTx::Tx(TxData::new(tx_b, TxState::Inactive(0))),
+        )
+        .unwrap();
+
+    // Freeze an unrelated token: the conflict check covers all unconfirmed txs, including B.
+    let tx_c = TransactionBuilder::new()
+        .add_input(
+            TxInput::AccountCommand(
+                AccountNonce::new(0),
+                AccountCommand::FreezeToken(token_id, IsTokenUnfreezable::No),
+            ),
+            empty_witness(&mut rng),
+        )
+        .build();
+
+    let block_id = Id::random_using(&mut rng);
+    let result = output_cache
+        .update_conflicting_txs(&chain_config, tx_c.transaction(), block_id)
+        .unwrap();
+
+    assert!(result.is_empty());
+}
+
+// An input spending an out-of-range output of a cached source tx is impossible and must be
+// skipped at add_tx admission time: it must not be marked as consumed and must not create an
+// unconfirmed descendant link. Inputs of txs unknown to the cache are still processed.
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+fn add_tx_skips_impossible_utxo_inputs(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let chain_config = create_unit_test_config();
+    let best_block_height = BlockHeight::new(rng.random());
+    let mut output_cache = OutputCache::empty();
+
+    // A: unconfirmed tx with two coin outputs
+    let genesis_tx_id = Id::<Transaction>::random_using(&mut rng);
+    let tx_a = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(genesis_tx_id.into(), 0),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(rng.random())),
+            Destination::AnyoneCanSpend,
+        ))
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(rng.random())),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_a_id = tx_a.transaction().get_id();
+    output_cache
+        .add_tx(
+            &chain_config,
+            best_block_height,
+            tx_a_id.into(),
+            WalletTx::Tx(TxData::new(tx_a, TxState::Inactive(0))),
+        )
+        .unwrap();
+
+    // B: impossible input (out-of-range output index 999 of A) followed by a valid one
+    let tx_b = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(tx_a_id.into(), 999),
+            empty_witness(&mut rng),
+        )
+        .add_input(
+            TxInput::from_utxo(tx_a_id.into(), 0),
+            empty_witness(&mut rng),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(rng.random())),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_b_id = tx_b.transaction().get_id();
+    let tx_changed = output_cache
+        .add_tx(
+            &chain_config,
+            best_block_height,
+            tx_b_id.into(),
+            WalletTx::Tx(TxData::new(tx_b, TxState::Inactive(0))),
+        )
+        .unwrap();
+    assert_eq!(tx_changed, TxChanged::Yes);
+
+    // B is still cached, but only its valid input is marked as consumed and linked.
+    assert!(output_cache.txs.contains_key(&tx_b_id.into()));
+    assert_eq!(
+        output_cache.consumed.get(&UtxoOutPoint::new(tx_a_id.into(), 0)),
+        Some(&TxState::Inactive(0))
+    );
+    assert!(!output_cache.consumed.contains_key(&UtxoOutPoint::new(tx_a_id.into(), 999)));
+    assert_eq!(
+        output_cache.unconfirmed_descendants.get(&tx_a_id.into()),
+        Some(&BTreeSet::from_iter([tx_b_id.into()]))
+    );
+
+    // Inputs of txs unknown to the cache are still processed as before.
+    let uncached_tx_id = Id::<Transaction>::random_using(&mut rng);
+    let tx_c = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(uncached_tx_id.into(), 0),
+            empty_witness(&mut rng),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(rng.random())),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_c_id = tx_c.transaction().get_id();
+    output_cache
+        .add_tx(
+            &chain_config,
+            best_block_height,
+            tx_c_id.into(),
+            WalletTx::Tx(TxData::new(tx_c, TxState::Inactive(0))),
+        )
+        .unwrap();
+    assert_eq!(
+        output_cache.consumed.get(&UtxoOutPoint::new(uncached_tx_id.into(), 0)),
+        Some(&TxState::Inactive(0))
+    );
+}
+
 // Check that when add_tx is called for a tx with an `IssueFungibleToken` output, the token
 // id is generated based on the tx block height if the tx is in a block and on best block height
 // plus one if it's not.

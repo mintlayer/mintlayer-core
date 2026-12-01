@@ -58,22 +58,38 @@ const MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE: u64 = 20_000;
 /// The maximum number of seconds to check for staking at a single height. Every checked
 /// timestamp requires a proof-of-stake hash calculation, so an unbounded value would allow
 /// a single request to consume an arbitrary amount of CPU time.
+///
+/// The value is kept at an hour, which honest requests stay well below (the in-tree
+/// callers use windows of at most 1000 seconds): tightening it further would not reduce
+/// the worst-case cost, which MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS already bounds
+/// regardless of how the seconds are distributed across the heights.
 const MAX_SECONDS_TO_CHECK_FOR_HEIGHT: u64 = 60 * 60;
 
 /// The maximum total number of seconds that the timestamp ranges of a single search may
 /// cover, across all heights.
 ///
-/// This is the find-path counterpart of the two caps above, which are enforced when the
-/// search data is collected: the search data may cross a process boundary (it is serialized
-/// for the wallet RPC), so the find path cannot assume that the data it receives obeys the
-/// collect-side caps, and decoded data with oversized ranges would otherwise make the search
-/// iterate an arbitrary number of timestamps. The cap equals the largest total that the
-/// collect path can produce for capped requests (the height range cap times the per-height
-/// seconds cap), so it also covers legitimate searches where the range between two
-/// consecutive block timestamps exceeds MAX_SECONDS_TO_CHECK_FOR_HEIGHT, which is possible
-/// with `check_all_timestamps_between_blocks` when the chain had a long gap between blocks.
-const MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS: u64 =
-    MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE * MAX_SECONDS_TO_CHECK_FOR_HEIGHT;
+/// The search cost is proportional to the total width of the ranges: every checked
+/// timestamp requires one proof-of-stake hash calculation, so a full-cap search costs at
+/// most MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS + MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE =
+/// 2,020,000 proof-of-stake hash evaluations (a schnorrkel VRF evaluation takes tens of
+/// microseconds and the work is parallelized over CPU cores), and, when the ranges may
+/// overlap, a precomputed-hash map with the same number of entries, i.e. a few hundred
+/// megabytes of memory. The ranges are described by two 64-bit endpoints per height, so a
+/// decoded message of a couple of megabytes is enough to specify them, and the search
+/// data crosses the node->wallet RPC boundary; without a tight total cap the wallet side
+/// could be made to spend hours of CPU and multiple gigabytes of memory per request.
+///
+/// This cap is enforced on the find path, which cannot assume anything about decoded
+/// data that crossed a process boundary, and on the collect path, so that the find path
+/// never rejects data that the collect path itself produced for capped request
+/// parameters. It is deliberately below the 20,000 heights x 3,600 seconds product that
+/// the per-request collect-side caps allow, which is why a request at both of those caps
+/// fails on the collect path instead of producing data that cannot be searched through.
+/// Legitimate searches where the range between two consecutive block timestamps exceeds
+/// MAX_SECONDS_TO_CHECK_FOR_HEIGHT (possible with `check_all_timestamps_between_blocks`
+/// after a long gap between blocks) remain possible up to the same total; requests
+/// beyond it are rejected rather than searched through.
+const MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS: u64 = 2_000_000;
 
 /// The number of seconds to check between the timestamps of two consecutive blocks,
 /// exclusive on both ends. Valid blocks must have strictly increasing timestamps, so a
@@ -271,11 +287,20 @@ impl TimestampSearchData {
             search_data.push(data_for_height);
         }
 
-        Ok(Self {
+        let search_data = Self {
             data: search_data,
             final_supply,
             assume_distinct_timestamps,
-        })
+        };
+
+        // The search data may cross a process boundary after being collected, so it must
+        // obey the same cost caps everywhere; enforcing them here turns an over-cap
+        // request, e.g. the full height range with `seconds_to_check_for_height` at the
+        // per-height cap, into a collect-side error instead of producing data that the
+        // find path would reject.
+        validate_timestamp_search_data(&search_data)?;
+
+        Ok(search_data)
     }
 }
 
@@ -346,6 +371,11 @@ fn validate_and_clamp_search_height_range(
 /// otherwise an error is returned. The distance from the tip must be capped as well because
 /// collecting the data rewinds the chain in memory down to `min_height` while holding the
 /// chainstate lock, so even a small range far below the tip would stall block processing.
+///
+/// In addition, the total number of seconds covered by the timestamp ranges of the produced
+/// data must not exceed MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS; a request that would exceed it,
+/// e.g. the full height range with `seconds_to_check_for_height` at the per-height cap,
+/// fails with an error even though both per-request caps are respected.
 ///
 /// If `check_all_timestamps_between_blocks` is false, `seconds_to_check_for_height + 1` is
 /// the number of seconds that will be checked at each height in the range.
@@ -518,12 +548,19 @@ type PrecomputedHashes = BTreeMap<
     Uint256,
 >;
 
-/// Re-check the collect-side caps on the search data before searching through it.
+/// Check the cost caps on the search data before searching through it.
 ///
 /// The number of heights is bounded by the collect-side height range cap and the total
 /// number of seconds covered by the timestamp ranges of all heights is bounded by
-/// MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS; see its description for why this cannot be assumed.
-fn validate_timestamp_search_data(
+/// MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS.
+///
+/// The search data may cross a process boundary (it is serialized for the wallet RPC),
+/// so the find path cannot assume that the data it receives obeys the caps that the
+/// collect path enforces on its request parameters: the collect path applies this check
+/// to the data it produces, the wallet controller re-checks the data received from the
+/// node RPC before handing it over, and the find path re-checks it again as the final
+/// defense, so that no path starts an over-cap search.
+pub fn validate_timestamp_search_data(
     search_data: &TimestampSearchData,
 ) -> Result<(), BlockProductionError> {
     ensure!(

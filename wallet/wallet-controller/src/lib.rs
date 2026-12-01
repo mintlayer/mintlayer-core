@@ -918,7 +918,8 @@ where
     ///
     /// The length of the height range, its distance from the chain tip and
     /// `seconds_to_check_for_height` are capped; the call fails with an error if the caps
-    /// are exceeded.
+    /// are exceeded. The total cost of the search data received from the node is capped
+    /// as well, and over-cap data is rejected before the search starts.
     ///
     /// If `check_all_timestamps_between_blocks` is `false`, `seconds_to_check_for_height + 1` is the number
     /// of seconds that will be checked at each height in the range.
@@ -952,6 +953,13 @@ where
             )
             .await
             .map_err(ControllerError::NodeCallError)?;
+
+        // The search data is host-supplied by the node over RPC and the request
+        // parameters are not carried in it, so it must not be trusted even if the node
+        // is: reject over-cap data up front, before spending wallet-side CPU time on it.
+        // The find path performs the same check, so this is only an early exit.
+        blockprod::validate_timestamp_search_data(&search_data)
+            .map_err(ControllerError::SearchForTimestampsFailed)?;
 
         blockprod::find_timestamps_for_staking(input_data, search_data)
             .await
