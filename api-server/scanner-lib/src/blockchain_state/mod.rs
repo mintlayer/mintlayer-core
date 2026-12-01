@@ -2480,18 +2480,70 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                         .get_order_at_or_below_height(*order_id, block_height)
                         .await?
                         .expect("must exist");
-                    let order =
-                        order.fill(&chain_config, block_height, *fill_amount_in_ask_currency);
+                    let filled_order = order.clone().fill(
+                        &chain_config,
+                        block_height,
+                        *fill_amount_in_ask_currency,
+                    );
 
-                    db_tx.set_order_at_height(*order_id, &order, block_height).await?;
+                    // The fill pays the give amount it matched out of the
+                    // order to the taker and locks the taker's ask payment in
+                    // the order until the conclusion; both sides move the
+                    // open-order bucket (see the CreateOrder arm of
+                    // update_tables_from_transaction_outputs).
+                    let filled_amount = (order.give_balance - filled_order.give_balance)
+                        .expect("fill amount overflow");
+                    decrease_statistic_amount(
+                        acc,
+                        CoinOrTokenStatistic::OpenOrder,
+                        &filled_amount,
+                        order.give_currency,
+                        block_height,
+                    )
+                    .await?;
+                    increase_statistic_amount(
+                        acc,
+                        CoinOrTokenStatistic::OpenOrder,
+                        fill_amount_in_ask_currency,
+                        order.ask_currency,
+                        block_height,
+                    )
+                    .await?;
 
-                    update_tokens_for_order(&order, &mut transaction_tokens);
+                    db_tx.set_order_at_height(*order_id, &filled_order, block_height).await?;
+
+                    update_tokens_for_order(&filled_order, &mut transaction_tokens);
                 }
                 AccountCommand::ConcludeOrder(order_id) => {
                     let order = db_tx
                         .get_order_at_or_below_height(*order_id, block_height)
                         .await?
                         .expect("must exist");
+
+                    // The conclusion releases the remaining give balance and
+                    // the accumulated ask-currency payments of the fills to
+                    // the conclude destination; both leave the open-order
+                    // bucket (see the CreateOrder arm of
+                    // update_tables_from_transaction_outputs).
+                    let accumulated_ask_amount =
+                        (order.initially_asked - order.ask_balance).expect("ask balance underflow");
+                    decrease_statistic_amount(
+                        acc,
+                        CoinOrTokenStatistic::OpenOrder,
+                        &order.give_balance,
+                        order.give_currency,
+                        block_height,
+                    )
+                    .await?;
+                    decrease_statistic_amount(
+                        acc,
+                        CoinOrTokenStatistic::OpenOrder,
+                        &accumulated_ask_amount,
+                        order.ask_currency,
+                        block_height,
+                    )
+                    .await?;
+
                     let order = order.conclude();
 
                     db_tx.set_order_at_height(*order_id, &order, block_height).await?;
@@ -2505,17 +2557,69 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                         .get_order_at_or_below_height(*order_id, block_height)
                         .await?
                         .expect("must exist");
-                    let order =
-                        order.fill(&chain_config, block_height, *fill_amount_in_ask_currency);
+                    let filled_order = order.clone().fill(
+                        &chain_config,
+                        block_height,
+                        *fill_amount_in_ask_currency,
+                    );
 
-                    db_tx.set_order_at_height(*order_id, &order, block_height).await?;
-                    update_tokens_for_order(&order, &mut transaction_tokens);
+                    // The fill pays the give amount it matched out of the
+                    // order to the taker and locks the taker's ask payment in
+                    // the order until the conclusion; both sides move the
+                    // open-order bucket (see the CreateOrder arm of
+                    // update_tables_from_transaction_outputs).
+                    let filled_amount = (order.give_balance - filled_order.give_balance)
+                        .expect("fill amount overflow");
+                    decrease_statistic_amount(
+                        acc,
+                        CoinOrTokenStatistic::OpenOrder,
+                        &filled_amount,
+                        order.give_currency,
+                        block_height,
+                    )
+                    .await?;
+                    increase_statistic_amount(
+                        acc,
+                        CoinOrTokenStatistic::OpenOrder,
+                        fill_amount_in_ask_currency,
+                        order.ask_currency,
+                        block_height,
+                    )
+                    .await?;
+
+                    db_tx.set_order_at_height(*order_id, &filled_order, block_height).await?;
+                    update_tokens_for_order(&filled_order, &mut transaction_tokens);
                 }
                 OrderAccountCommand::ConcludeOrder(order_id) => {
                     let order = db_tx
                         .get_order_at_or_below_height(*order_id, block_height)
                         .await?
                         .expect("must exist");
+
+                    // The conclusion releases the remaining give balance and
+                    // the accumulated ask-currency payments of the fills to
+                    // the conclude destination; both leave the open-order
+                    // bucket (see the CreateOrder arm of
+                    // update_tables_from_transaction_outputs).
+                    let accumulated_ask_amount =
+                        (order.initially_asked - order.ask_balance).expect("ask balance underflow");
+                    decrease_statistic_amount(
+                        acc,
+                        CoinOrTokenStatistic::OpenOrder,
+                        &order.give_balance,
+                        order.give_currency,
+                        block_height,
+                    )
+                    .await?;
+                    decrease_statistic_amount(
+                        acc,
+                        CoinOrTokenStatistic::OpenOrder,
+                        &accumulated_ask_amount,
+                        order.ask_currency,
+                        block_height,
+                    )
+                    .await?;
+
                     let order = order.conclude();
 
                     db_tx.set_order_at_height(*order_id, &order, block_height).await?;
@@ -3324,6 +3428,28 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
 
                 let (ask_currency, ask_balance) = amount_and_currency(order_data.ask());
                 let (give_currency, give_balance) = amount_and_currency(order_data.give());
+
+                // Only the give amount is locked by the order (the ask amount
+                // is the price the takers pay into it), and it is neither an
+                // address balance nor a pool/stake balance while the order is
+                // open, so it is credited to its own statistic bucket. The
+                // fills pay the give amount out to the takers and hold the
+                // takers' ask payments, and the conclusion releases both (see
+                // the FillOrder/ConcludeOrder arms of
+                // update_tables_from_transaction_inputs). Block-reward-sourced
+                // orders are impossible (the reward purposes check admits only
+                // stake-kernel outputs) and genesis orders are not indexed at
+                // all, so the no-op CreateOrder arm of
+                // update_tables_from_block_reward stays symmetric with the
+                // fill/conclude arms.
+                increase_statistic_amount(
+                    acc,
+                    CoinOrTokenStatistic::OpenOrder,
+                    &give_balance,
+                    give_currency,
+                    block_height,
+                )
+                .await?;
 
                 let order = Order {
                     creation_block_height: block_height,

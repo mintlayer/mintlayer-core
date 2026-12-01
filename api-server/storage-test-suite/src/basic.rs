@@ -2682,6 +2682,159 @@ where
 }
 
 /// Holders of an asset: the top address amounts with keyset (cursor) pagination.
+/// The stored rows must keep the reconciliation identity: the open-order
+/// bucket must attribute exactly the stored order's locked value (the
+/// remaining give balance plus the accumulated ask payments of the fills,
+/// `accumulated_ask`). Returns the stored order for the caller's follow-up
+/// assertions.
+async fn assert_open_order_identity<T: ApiServerStorageRead>(
+    db_tx: &T,
+    order_id: OrderId,
+    accumulated_ask: Amount,
+) -> Order {
+    let order = db_tx.get_order(order_id).await.unwrap().expect("order row missing");
+    assert_eq!(
+        db_tx
+            .get_statistic(CoinOrTokenStatistic::OpenOrder, order.give_currency)
+            .await
+            .unwrap()
+            .unwrap_or(Amount::ZERO),
+        order.give_balance
+    );
+    assert_eq!(
+        db_tx
+            .get_statistic(CoinOrTokenStatistic::OpenOrder, order.ask_currency)
+            .await
+            .unwrap()
+            .unwrap_or(Amount::ZERO),
+        accumulated_ask
+    );
+    order
+}
+
+/// The order rows and the open-order statistic rows must mirror each other
+/// through the order lifecycle (creation, fill, conclusion) and roll back
+/// together above the reorg cut, so the storage keeps the reconciliation
+/// identity (the open-order bucket holds exactly the locked value of the
+/// stored orders) exact in both directions.
+async fn open_order_statistic_reconciles_and_rolls_back<S, Fut, F>(
+    storage_maker: Arc<F>,
+    seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(seed_maker());
+
+    let mut storage = storage_maker().await;
+    let mut db_tx = storage.transaction_rw().await.unwrap();
+    let chain_config = create_unit_test_config();
+    db_tx.reinitialize_storage(&chain_config).await.unwrap();
+
+    let (h10, h20, h30) = (
+        BlockHeight::new(10),
+        BlockHeight::new(20),
+        BlockHeight::new(30),
+    );
+    let token_id = TokenId::random_using(&mut rng);
+
+    // the order gives tokens for coins, so both statistic dimensions move
+    let (order_id, order_created) = random_order(
+        &mut rng,
+        h10,
+        CoinOrTokenId::Coin,
+        CoinOrTokenId::TokenId(token_id),
+    );
+    let fill_amount = (order_created.initially_asked / 2).unwrap();
+    let order_filled = order_created.clone().fill(&chain_config, h20, fill_amount);
+    let order_concluded = order_filled.clone().conclude();
+
+    // creation: the give amount is credited to the open-order bucket
+    db_tx.set_order_at_height(order_id, &order_created, h10).await.unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_created.give_currency,
+            h10,
+            order_created.give_balance,
+        )
+        .await
+        .unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_created.ask_currency,
+            h10,
+            Amount::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_open_order_identity(&db_tx, order_id, Amount::ZERO).await;
+
+    // fill: the give payout leaves the bucket and the taker's ask payment is
+    // locked in it until the conclusion
+    db_tx.set_order_at_height(order_id, &order_filled, h20).await.unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_filled.give_currency,
+            h20,
+            order_filled.give_balance,
+        )
+        .await
+        .unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_filled.ask_currency,
+            h20,
+            fill_amount,
+        )
+        .await
+        .unwrap();
+    assert_open_order_identity(&db_tx, order_id, fill_amount).await;
+
+    // conclusion: both balances are released
+    db_tx.set_order_at_height(order_id, &order_concluded, h30).await.unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_concluded.give_currency,
+            h30,
+            Amount::ZERO,
+        )
+        .await
+        .unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_concluded.ask_currency,
+            h30,
+            Amount::ZERO,
+        )
+        .await
+        .unwrap();
+    let concluded = assert_open_order_identity(&db_tx, order_id, Amount::ZERO).await;
+    assert_eq!(concluded, order_concluded);
+
+    // the reorg cuts: the order rows and the statistic rows roll back above
+    // the same height, restoring the previous lifecycle states exactly
+    db_tx.del_orders_above_height(h20).await.unwrap();
+    db_tx.del_statistics_above_height(h20).await.unwrap();
+    let filled = assert_open_order_identity(&db_tx, order_id, fill_amount).await;
+    assert_eq!(filled, order_filled);
+
+    db_tx.del_orders_above_height(h10).await.unwrap();
+    db_tx.del_statistics_above_height(h10).await.unwrap();
+    let created = assert_open_order_identity(&db_tx, order_id, Amount::ZERO).await;
+    assert_eq!(created, order_created);
+
+    db_tx.commit().await.unwrap();
+    Ok(())
+}
+
 async fn top_address_amounts<S, Fut, F>(
     storage_maker: Arc<F>,
     seed_maker: Box<dyn Fn() -> Seed + Send>,
@@ -3550,6 +3703,10 @@ where
             storage_maker.clone()
         ),
         make_test!(point_in_time_order_and_token_reads, storage_maker.clone()),
+        make_test!(
+            open_order_statistic_reconciles_and_rolls_back,
+            storage_maker.clone()
+        ),
         make_test!(top_address_amounts, storage_maker.clone()),
         make_test!(order_book_entries, storage_maker.clone()),
         make_test!(get_utxos_batch_semantics, storage_maker.clone()),
