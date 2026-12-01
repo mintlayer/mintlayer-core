@@ -25,7 +25,6 @@ use chainstate_types::BlockIndexHistoryIterator;
 
 pub const MEDIAN_TIME_SPAN: usize = 11;
 
-#[must_use]
 pub fn calculate_median_time_past<H: BlockIndexHandle>(
     block_index_handle: &H,
     starting_block: &Id<GenBlock>,

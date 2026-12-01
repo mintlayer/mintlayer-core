@@ -156,12 +156,12 @@ pub fn warn_on_consensus_affecting_overrides(
         ChainType::Testnet => true,
         ChainType::Mainnet | ChainType::Signet | ChainType::Regtest => false,
     };
-    if let Some(gate) = chainstate_config.pos_seal_activation_gate {
-        if gate != gate_default {
-            log::warn!(
-                "pos_seal_activation_gate is explicitly set to {gate}, deviating from the default ({gate_default}) for chain type {chain_type:?}. Nodes with different effective values of this setting can follow different best chains; keep it uniform across the nodes of a network"
-            );
-        }
+    if let Some(gate) = chainstate_config.pos_seal_activation_gate
+        && gate != gate_default
+    {
+        log::warn!(
+            "pos_seal_activation_gate is explicitly set to {gate}, deviating from the default ({gate_default}) for chain type {chain_type:?}. Nodes with different effective values of this setting can follow different best chains; keep it uniform across the nodes of a network"
+        );
     }
 
     if chainstate_config.allow_checkpoints_mismatch == Some(true) {
