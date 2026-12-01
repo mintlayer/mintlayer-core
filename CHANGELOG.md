@@ -74,6 +74,14 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
     200 KiB, iterations unchanged), making every online authentication attempt far more
     expensive for the guessing client; deployments exposing the RPC beyond the loopback
     with a chosen password must keep it high-entropy, as documented.
+  - node: the `mempool_subscribe_to_events` RPC subscription is now bounded: at most 8
+    subscriptions are served at a time (a further one is rejected; try again later), and
+    at most 1024 events are buffered per subscriber. A subscriber that falls behind by a
+    full buffer loses its subscription (closed with the "subscription closed by the node:
+    the subscriber fell behind or the stream ended" error, like the DEX trades
+    subscriptions), instead of making the node buffer every event for a client that
+    stopped reading. Well-behaved subscribers are unaffected: a client that keeps up
+    still receives every event.
   - Consensus:
     - the mainnet activation height of the consensus tightening rules (kernel
       utxo and PoS data pool id mismatch, zero-amount token transfers, and
