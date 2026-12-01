@@ -23,7 +23,7 @@ use common::{
     primitives::{H256, Id, amount::DisplayAmount},
 };
 
-use crate::{config::ConfigError, pool::fee::Fee};
+use crate::{config::ConfigError, pool::fee::Fee, tx_options::TrustedTrustPolicyUnsupported};
 
 pub use ban_score::MempoolBanScore;
 
@@ -58,6 +58,9 @@ pub enum Error {
 
     #[error(transparent)]
     Policy(#[from] MempoolPolicyError),
+
+    #[error(transparent)]
+    TrustPolicy(#[from] TrustedTrustPolicyUnsupported),
 
     #[error("Orphan transaction error: {0}")]
     Orphan(#[from] OrphanPoolError),

@@ -41,6 +41,8 @@ impl MempoolBanScore for Error {
             Error::Validity(err) => err.mempool_ban_score(),
             // Mempool policy violation, needs further inspection
             Error::Policy(err) => err.mempool_ban_score(),
+            // Requested unsupported submission options; not a peer's fault
+            Error::TrustPolicy(_) => 0,
             // Orphan errors may be race / out of sync errors, allowed
             Error::Orphan(_) => 0,
             // Tip moved during validation

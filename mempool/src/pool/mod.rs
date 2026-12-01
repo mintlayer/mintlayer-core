@@ -38,7 +38,7 @@ use crate::{
         make_tx_rejected_event,
     },
     tx_accumulator::{PackingStrategy, TransactionAccumulator},
-    tx_options::{TxOptions, TxTrustPolicy},
+    tx_options::{TrustedTrustPolicyUnsupported, TxOptions, TxTrustPolicy},
     tx_origin::TxOrigin,
 };
 
@@ -339,10 +339,10 @@ impl<M: MemoryUsageEstimator> MempoolStateAfterIbd<M> {
     pub fn add_transaction(&mut self, transaction: TxEntry) -> Result<TxStatus, Error> {
         match transaction.options().trust_policy() {
             TxTrustPolicy::Trusted => {
-                log::warn!(concat!(
-                    "Trusted mempool processing policy not yet implemented, ",
-                    "transaction will go through all the standard checks",
-                ))
+                // The policy-check bypass this value describes was never implemented; reject
+                // it instead of silently applying the standard checks (which would hide the
+                // mismatch between the documented and the actual behavior).
+                return Err(TrustedTrustPolicyUnsupported.into());
             }
             TxTrustPolicy::Untrusted => (),
         }
