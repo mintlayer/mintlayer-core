@@ -777,12 +777,16 @@ async fn spending_the_genesis_premint_debits_the_address(#[case] seed: Seed) {
     assert_eq!(spend_balance, premint_amount);
 
     // both sides of the spend carry the transaction in their address history
-    let premint_history = db_tx.get_address_transactions(premint_address.as_str(), u32::MAX).await.unwrap();
+    let premint_history = db_tx
+        .get_address_transactions(premint_address.as_str(), u32::MAX)
+        .await
+        .unwrap();
     assert!(
         premint_history.contains(&spend_tx_id),
         "the spend is missing from the premint address history: {premint_history:?}"
     );
-    let spend_history = db_tx.get_address_transactions(spend_address.as_str(), u32::MAX).await.unwrap();
+    let spend_history =
+        db_tx.get_address_transactions(spend_address.as_str(), u32::MAX).await.unwrap();
     assert!(
         spend_history.contains(&spend_tx_id),
         "the spend is missing from the recipient address history: {spend_history:?}"
