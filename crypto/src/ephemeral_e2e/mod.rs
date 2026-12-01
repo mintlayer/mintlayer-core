@@ -99,9 +99,17 @@ impl Decode for EndToEndPublicKey {
     }
 }
 
-#[derive(Zeroize, Clone, PartialEq, Eq, Debug)]
+#[derive(Zeroize, Clone, PartialEq, Eq)]
 pub struct SharedSecret {
     secret: [u8; 32],
+}
+
+impl std::fmt::Debug for SharedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep the key material out of the formatted output; this type can end up in
+        // log lines through derived Debug impls of larger structures.
+        f.write_str("SharedSecret(<redacted>)")
+    }
 }
 
 impl SharedSecret {
@@ -155,7 +163,7 @@ impl SharedSecret {
 mod tests {
     use rstest::rstest;
 
-    use randomness::RngExt as _;
+    use randomness::{RngExt as _, make_true_rng};
     use test_utils::random::{Seed, make_seedable_rng};
 
     use super::*;
@@ -312,5 +320,16 @@ mod tests {
         let encoded = public_key.encode();
         let decoded = EndToEndPublicKey::decode(&mut encoded.as_slice()).unwrap();
         assert_eq!(public_key, decoded);
+    }
+
+    #[test]
+    fn shared_secret_debug_hides_key_material() {
+        let mut rng = make_true_rng();
+        let private_key1 = EndToEndPrivateKey::new_from_rng(&mut rng);
+        let private_key2 = EndToEndPrivateKey::new_from_rng(&mut rng);
+
+        let shared_secret = private_key1.shared_secret(&private_key2.public_key());
+
+        assert_eq!(format!("{shared_secret:?}"), "SharedSecret(<redacted>)");
     }
 }
