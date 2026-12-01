@@ -483,8 +483,15 @@ pub async fn feerate<T: ApiServerStorage>(
         }
     };
 
-    let (min_size, max_feerate) = feerate_points.first_key_value().expect("not empty");
-    let (max_size, min_feerate) = feerate_points.last_key_value().expect("not empty");
+    // Note: the points come from the node's RPC, so an empty set (no usable fee rate
+    // estimate) is a reachable condition, not an internal error: it is reported as a
+    // typed "unavailable" the client can retry, instead of unwrapping into a panic.
+    let Some((min_size, max_feerate)) = feerate_points.first_key_value() else {
+        return Err(ApiServerWebServerError::FeerateUnavailable);
+    };
+    let Some((max_size, min_feerate)) = feerate_points.last_key_value() else {
+        return Err(ApiServerWebServerError::FeerateUnavailable);
+    };
     let feerate = if in_top_x_mb <= *min_size {
         *max_feerate
     } else if in_top_x_mb >= *max_size {
@@ -520,8 +527,11 @@ pub async fn submit_transaction<T: ApiServerStorage>(
     state.rpc.submit_tx(tx).await.map_err(|e| {
         // Note: the node's error text can disclose internal details (its state, its
         // configuration, the exact mempool rejection reasons), so it is kept in the
-        // server log and the client gets a generic error instead.
-        logging::log::error!("transaction submission failed: {e}");
+        // server log and the client gets a generic error instead. The log line is at
+        // the debug level: the endpoint is unauthenticated where it is enabled, so a
+        // hostile client must not be able to flood the log with one line per request
+        // (the same policy as the failed RPC authentication attempts).
+        logging::log::debug!("transaction submission failed: {e}");
         ApiServerWebServerError::ClientError(ApiServerWebServerClientError::TransactionSubmitFailed)
     })?;
 
@@ -1202,12 +1212,22 @@ pub async fn transaction_merkle_path<T: ApiServerStorage>(
 ) -> Result<impl IntoResponse, ApiServerWebServerError> {
     let (block, transaction) = match get_transaction(&transaction_id, &state).await? {
         (Some(block_data), tx_info) => {
-            let block = get_block(
+            // Note: this second read runs in its own read-only transaction, so a
+            // reorg can commit between the two reads; the first read only proves
+            // membership at its own snapshot. Re-check the main-chain membership
+            // here: a disconnected block row keeps its data but has no height,
+            // so the proof below is never served for a reorged-out block.
+            let block_info = get_block(
                 &block_data.block_id().to_hash().encode_hex::<String>(),
                 &state,
             )
-            .await?
-            .block;
+            .await?;
+            if block_info.height.is_none() {
+                return Err(ApiServerWebServerError::NotFound(
+                    ApiServerWebServerNotFoundError::TransactionNotPartOfBlock,
+                ));
+            }
+            let block = block_info.block;
             (block, tx_info.tx.transaction().clone())
         }
         (None, _) => {
@@ -1286,11 +1306,35 @@ pub async fn address<T: ApiServerStorage>(
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    // if there is no transaction history then return not found
-    ensure!(
-        !transaction_history.is_empty(),
-        ApiServerWebServerError::NotFound(ApiServerWebServerNotFoundError::AddressNotFound,)
-    );
+    // If there is no transaction history, the address is reported as unknown
+    // — unless the scanner is in fast catch-up: in that mode the history
+    // rows are deferred and rebuilt by the backfill pass, so an empty
+    // history cannot distinguish an unknown address from one whose rows are
+    // not rebuilt yet. When the secondary-history watermark is behind the
+    // best height, report the lookup as retryable (503) instead of a wrong
+    // 404; once the watermark reaches the tip the answer is final again.
+    if transaction_history.is_empty() {
+        let watermark = tx.secondary_indexed_height().await.map_err(|e| {
+            logging::log::error!("internal error: {e}");
+            ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
+        })?;
+        let best_height = tx
+            .get_best_block()
+            .await
+            .map_err(|e| {
+                logging::log::error!("internal error: {e}");
+                ApiServerWebServerError::ServerError(
+                    ApiServerWebServerServerError::InternalServerError,
+                )
+            })?
+            .block_height();
+        if watermark.is_some_and(|watermark| watermark < best_height) {
+            return Err(ApiServerWebServerError::CatchupInProgress);
+        }
+        return Err(ApiServerWebServerError::NotFound(
+            ApiServerWebServerNotFoundError::AddressNotFound,
+        ));
+    }
 
     // Note: the storage read above returns at most one row more than the hard row
     // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
@@ -2031,6 +2075,14 @@ pub async fn coin_statistics<T: ApiServerStorage>(
             statistics.remove(&CoinOrTokenStatistic::Staked).unwrap_or(Amount::ZERO),
             state.chain_config.coin_decimals(),
         ),
+        // The value locked in open HTLC outputs; the reconciliation identity of
+        // the served balances reads circulating_supply == sum(address balances)
+        // + locked balances + staked + open_htlc (each unit of circulating
+        // supply is attributable to exactly one of the buckets).
+        "open_htlc": amount_to_json(
+            statistics.remove(&CoinOrTokenStatistic::OpenHtlc).unwrap_or(Amount::ZERO),
+            state.chain_config.coin_decimals(),
+        ),
     })))
 }
 
@@ -2085,6 +2137,12 @@ pub async fn token_statistics<T: ApiServerStorage>(
             statistics.remove(&CoinOrTokenStatistic::Staked).unwrap_or(Amount::ZERO),
             token_decimals,
         ),
+        // The token amount locked in open HTLC outputs; see the
+        // reconciliation note in coin_statistics above.
+        "open_htlc": amount_to_json(
+            statistics.remove(&CoinOrTokenStatistic::OpenHtlc).unwrap_or(Amount::ZERO),
+            token_decimals,
+        ),
     })))
 }
 
@@ -2116,6 +2174,14 @@ async fn holders_response<T: ApiServerStorage>(
         Some(cursor_str) => match Cursor::decode_start(cursor_str)? {
             Some(cursor) => {
                 let (keys, tie_break_id) = cursor.into_parts("holders")?;
+                // the holders cursor carries exactly one key; reject anything else
+                // instead of silently ignoring extra entries
+                ensure!(
+                    keys.len() == 1,
+                    ApiServerWebServerError::ClientError(
+                        ApiServerWebServerClientError::InvalidCursor
+                    )
+                );
                 // `Amount::from_atoms` does not range-check, so reject atoms above
                 // the representable maximum up front: a fabricated boundary amount
                 // would otherwise be handed to the storage layer unchecked
@@ -2638,6 +2704,12 @@ pub async fn order_pair_book<T: ApiServerStorage>(
                 let (keys, tie_break_id) = cursor.into_parts(cursor_tag)?;
                 // the book cursor keys are exactly (numerator, denominator) and the
                 // tie-break id is always empty; reject anything else up front
+                ensure!(
+                    keys.len() == 2,
+                    ApiServerWebServerError::ClientError(
+                        ApiServerWebServerClientError::InvalidCursor
+                    )
+                );
                 ensure!(
                     tie_break_id.is_empty(),
                     ApiServerWebServerError::ClientError(

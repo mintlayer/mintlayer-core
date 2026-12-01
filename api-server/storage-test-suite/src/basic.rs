@@ -1684,6 +1684,49 @@ where
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0], random_token_id);
 
+        let (_, pk2) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+        let random_destination2 = Destination::PublicKeyHash(PublicKeyHash::from(&pk2));
+
+        // A same-height token state rewrite (two token commands for the same
+        // token in one block, e.g. a state write followed by an authority
+        // change) hits the (token_id, block_height) upsert conflict path; the
+        // denormalized authority column must follow the rewritten payload,
+        // otherwise the by-authority listing keeps serving the old authority.
+        let same_height_authority_change = token_data
+            .clone()
+            .change_authority(random_destination2.clone(), token_data.next_nonce);
+        db_tx
+            .set_fungible_token_data(
+                random_token_id,
+                block_height,
+                same_height_authority_change.clone(),
+            )
+            .await
+            .unwrap();
+
+        let returned_token =
+            db_tx.get_fungible_token_issuance(random_token_id).await.unwrap().unwrap();
+        assert_eq!(returned_token, same_height_authority_change);
+
+        let tokens = db_tx
+            .get_fungible_tokens_by_authority(random_destination.clone())
+            .await
+            .unwrap();
+        assert!(tokens.is_empty());
+        let tokens = db_tx
+            .get_fungible_tokens_by_authority(random_destination2.clone())
+            .await
+            .unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0], random_token_id);
+
+        // restore the original authority at the same height for the rest of
+        // the section
+        db_tx
+            .set_fungible_token_data(random_token_id, block_height, token_data.clone())
+            .await
+            .unwrap();
+
         let locked_token_data = token_data
             .clone()
             .mint_tokens(

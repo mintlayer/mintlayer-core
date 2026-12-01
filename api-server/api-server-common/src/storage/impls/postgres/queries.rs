@@ -3468,9 +3468,15 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
 
         self.tx
             .execute(
+                // Note: the authority is denormalized into its own (indexed)
+                // column for get_fungible_tokens_by_authority; it must be
+                // updated together with the payload, otherwise a same-height
+                // rewrite (two token commands for one token in one block,
+                // e.g. a state write followed by ChangeTokenAuthority) would
+                // leave the column holding the stale authority.
                 "INSERT INTO ml.fungible_token (token_id, block_height, issuance, ticker, authority) VALUES ($1, $2, $3, $4, $5)
                     ON CONFLICT (token_id, block_height) DO UPDATE
-                    SET issuance = $3, ticker = $4;",
+                    SET issuance = $3, ticker = $4, authority = $5;",
                 &[
                     &token_id.encode(),
                     &height,

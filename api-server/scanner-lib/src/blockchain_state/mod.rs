@@ -1245,8 +1245,36 @@ async fn update_tables_from_block_reward<T: ApiServerStorageWrite>(
     for (idx, output) in block_rewards.iter().enumerate() {
         let outpoint = UtxoOutPoint::new(OutPointSourceId::BlockReward(block_id), idx as u32);
         match output {
-            TxOutput::Burn(_)
-            | TxOutput::CreateDelegationId(_, _)
+            TxOutput::Burn(output_value) => {
+                // Genesis (and, on custom configs, block-reward) burn outputs
+                // destroy value that was never credited to any address
+                // balance and never counted in the circulating supply, so
+                // only the Burned statistic is updated: the destruction is
+                // recorded, the served balances stay reconciled with the
+                // supply (the value was never in any bucket), and the burned
+                // amount completes the minted total that chain_total_supply
+                // computes for these outputs. This output type is not indexed
+                // as a spendable UTXO; exotic genesis outputs that are spent
+                // later surface as scan errors instead (see the input arms).
+                let (coin_or_token_id, amount) = match output_value {
+                    OutputValue::Coin(amount) => (CoinOrTokenId::Coin, amount),
+                    OutputValue::TokenV0(_) => {
+                        continue;
+                    }
+                    OutputValue::TokenV1(token_id, amount) => {
+                        (CoinOrTokenId::TokenId(*token_id), amount)
+                    }
+                };
+                increase_statistic_amount(
+                    acc,
+                    CoinOrTokenStatistic::Burned,
+                    amount,
+                    coin_or_token_id,
+                    block_height,
+                )
+                .await?;
+            }
+            TxOutput::CreateDelegationId(_, _)
             | TxOutput::DataDeposit(_)
             | TxOutput::DelegateStaking(_, _)
             | TxOutput::IssueFungibleToken(_)
@@ -1440,10 +1468,16 @@ async fn calculate_tx_fee_and_collect_token_info<T: ApiServerStorageWrite>(
         let mut token_ids = BTreeSet::new();
         for (inp, utxo) in tx.inputs().iter().zip(input_utxos.iter()) {
             match inp {
-                TxInput::Utxo(_) => {
-                    token_ids.extend(get_referenced_token_ids_ignore_issuance(
-                        utxo.as_ref().expect("must be present"),
-                    ));
+                TxInput::Utxo(outpoint) => {
+                    // A missing input UTXO is node-supplied data the index
+                    // cannot explain; report it as a batch error instead of
+                    // panicking (see fetch_utxo).
+                    let utxo = utxo.as_ref().ok_or_else(|| {
+                        ApiServerStorageError::LowLevelStorageError(format!(
+                            "referenced input {outpoint:?} is missing from the storage; rejecting the batch"
+                        ))
+                    })?;
+                    token_ids.extend(get_referenced_token_ids_ignore_issuance(utxo));
                 }
                 TxInput::Account(_) => {}
                 TxInput::AccountCommand(_, cmd) => match cmd {
@@ -1649,7 +1683,11 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
             },
             TxInput::Account(_) => {}
             TxInput::Utxo(outpoint) => {
-                let utxo = db_tx.get_utxo(outpoint.clone()).await?.expect("must be present");
+                let utxo = db_tx.get_utxo(outpoint.clone()).await?.ok_or_else(|| {
+                    ApiServerStorageError::LowLevelStorageError(format!(
+                        "referenced input {outpoint:?} is missing from the storage; rejecting the batch"
+                    ))
+                })?;
                 // The live scan treats most output kinds of a spent input as
                 // history no-ops when the input is block-reward-sourced; only
                 // the pool-decommission pool ids record an address there.
@@ -1762,8 +1800,16 @@ async fn fetch_utxo<T: ApiServerStorageRead>(
 ) -> Result<Option<TxOutput>, ApiServerStorageError> {
     match input {
         TxInput::Utxo(outpoint) => {
-            let utxo =
-                cached_get_utxo(utxo_cache, outpoint, db_tx).await?.expect("must be present");
+            // A missing input UTXO is node-supplied data the index cannot
+            // explain (e.g. a spend of an exotic, unindexed genesis output);
+            // report it as a batch error instead of panicking, so the sync
+            // loop skips and re-fetches the batch with a loud log rather
+            // than crash-looping on it.
+            let utxo = cached_get_utxo(utxo_cache, outpoint, db_tx).await?.ok_or_else(|| {
+                ApiServerStorageError::LowLevelStorageError(format!(
+                    "referenced input {outpoint:?} is missing from the storage; rejecting the batch"
+                ))
+            })?;
             Ok(Some(utxo.into_output()))
         }
         TxInput::Account(_) | TxInput::AccountCommand(_, _) | TxInput::OrderAccountCommand(_) => {
@@ -1780,7 +1826,11 @@ async fn token_decimals<T: ApiServerStorageRead>(
     let decimals = if let Some(decimals) = new_tokens.get(&token_id) {
         *decimals
     } else {
-        db_tx.get_token_num_decimals(token_id).await?.expect("must be present")
+        db_tx.get_token_num_decimals(token_id).await?.ok_or_else(|| {
+            ApiServerStorageError::LowLevelStorageError(format!(
+                "token {token_id} has no decimals row in the storage; rejecting the batch"
+            ))
+        })?
     };
     Ok((token_id, decimals))
 }
@@ -2532,7 +2582,11 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                 OutPointSourceId::BlockReward(_) => {
                     let utxo = cached_get_utxo(utxo_cache, outpoint, db_tx)
                         .await?
-                        .expect("must be present");
+                        .ok_or_else(|| {
+                            ApiServerStorageError::LowLevelStorageError(format!(
+                                "referenced input {outpoint:?} is missing from the storage; rejecting the batch (it may spend an unindexed exotic genesis output)"
+                            ))
+                        })?;
                     set_utxo(
                         outpoint.clone(),
                         utxo.output(),
@@ -2661,16 +2715,36 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                 .or_default()
                                 .insert(tx.get_id());
 
+                            // The HTLC output leaves the open-HTLC bucket it
+                            // was credited to at creation; see the output arm
+                            // of update_tables_from_transaction_outputs.
                             match output_value {
                                 OutputValue::TokenV0(_) => {}
-                                OutputValue::TokenV1(token_id, _) => {
+                                OutputValue::TokenV1(token_id, amount) => {
                                     transaction_tokens.insert(token_id);
+                                    decrease_statistic_amount(
+                                        acc,
+                                        CoinOrTokenStatistic::OpenHtlc,
+                                        &amount,
+                                        CoinOrTokenId::TokenId(token_id),
+                                        block_height,
+                                    )
+                                    .await?;
                                     // See the spent-NFT comment above: the
                                     // same transaction's outputs may restore
                                     // the owner below.
                                     db_tx.set_nft_token_owner(token_id, block_height, None).await?;
                                 }
-                                OutputValue::Coin(_) => {}
+                                OutputValue::Coin(amount) => {
+                                    decrease_statistic_amount(
+                                        acc,
+                                        CoinOrTokenStatistic::OpenHtlc,
+                                        &amount,
+                                        CoinOrTokenId::Coin,
+                                        block_height,
+                                    )
+                                    .await?;
+                                }
                             }
                         }
                         TxOutput::LockThenTransfer(output_value, destination, _)
@@ -3186,6 +3260,38 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                         .expect("Unable to encode destination");
 
                 address_transactions.entry(refund_address.clone()).or_default().insert(tx_id);
+
+                // The HTLC value is neither an address balance nor a pool/stake
+                // balance while the contract is open, so it is credited to its
+                // own statistic bucket (and spent/refunded from it in the input
+                // arm below); otherwise the circulating supply would exceed the
+                // sum of the served balances by exactly the open HTLC amounts.
+                // (Block-reward-sourced HTLC outputs are not indexed at all, so
+                // their no-op arm in update_tables_from_block_reward stays
+                // symmetric with the block-reward-sourced spend arm.)
+                match output_value {
+                    OutputValue::Coin(amount) => {
+                        increase_statistic_amount(
+                            acc,
+                            CoinOrTokenStatistic::OpenHtlc,
+                            amount,
+                            CoinOrTokenId::Coin,
+                            block_height,
+                        )
+                        .await?;
+                    }
+                    OutputValue::TokenV0(_) => {}
+                    OutputValue::TokenV1(token_id, amount) => {
+                        increase_statistic_amount(
+                            acc,
+                            CoinOrTokenStatistic::OpenHtlc,
+                            amount,
+                            CoinOrTokenId::TokenId(*token_id),
+                            block_height,
+                        )
+                        .await?;
+                    }
+                }
 
                 let token_decimals = match output_value {
                     OutputValue::Coin(_) | OutputValue::TokenV0(_) => None,

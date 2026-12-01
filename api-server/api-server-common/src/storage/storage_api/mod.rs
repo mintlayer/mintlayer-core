@@ -89,19 +89,37 @@ pub enum CoinOrTokenStatistic {
     Staked,
     Burned,
     Preminted,
+    /// The value currently locked in open HTLC outputs. An HTLC output is
+    /// neither an address balance nor a pool/stake balance, but its value
+    /// stays spendable while the contract is open, so it is tracked in its
+    /// own bucket: credited when an HTLC output is created and decremented
+    /// when it is spent or refunded. Without it the circulating supply would
+    /// exceed the sum of the served balances by exactly the open HTLC
+    /// amounts.
+    OpenHtlc,
 }
 
 impl CoinOrTokenStatistic {
     /// Order matters: the array is serialized into the `ANY($1)` statistics filter
     /// as text (via `to_string`), so it must stay in sync with the enum variants
     /// AND their string spellings.
-    pub const VARIANTS: [Self; 4] = {
+    pub const VARIANTS: [Self; 5] = {
         // compile-time exhaustiveness guard: adding a variant without updating the
         // array below fails to compile here because this match has no wildcard
         match Self::CirculatingSupply {
-            Self::CirculatingSupply | Self::Staked | Self::Burned | Self::Preminted => {}
+            Self::CirculatingSupply
+            | Self::Staked
+            | Self::Burned
+            | Self::Preminted
+            | Self::OpenHtlc => {}
         }
-        [Self::CirculatingSupply, Self::Staked, Self::Burned, Self::Preminted]
+        [
+            Self::CirculatingSupply,
+            Self::Staked,
+            Self::Burned,
+            Self::Preminted,
+            Self::OpenHtlc,
+        ]
     };
 }
 
@@ -114,6 +132,7 @@ impl FromStr for CoinOrTokenStatistic {
             "Staked" => Self::Staked,
             "Burned" => Self::Burned,
             "Preminted" => Self::Preminted,
+            "OpenHtlc" => Self::OpenHtlc,
             _ => {
                 return Err(ApiServerStorageError::DeserializationError(format!(
                     "invalid coin or token statistic type: {s}"
@@ -132,6 +151,7 @@ impl Display for CoinOrTokenStatistic {
             Self::Staked => "Staked",
             Self::Burned => "Burned",
             Self::Preminted => "Preminted",
+            Self::OpenHtlc => "OpenHtlc",
         };
 
         f.write_str(str)

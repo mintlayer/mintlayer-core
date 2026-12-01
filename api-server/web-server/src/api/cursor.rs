@@ -33,7 +33,8 @@ use crate::error::ApiServerWebServerClientError;
 const MAX_CURSOR_LEN: usize = 1024;
 
 /// The largest number of sort keys accepted in a decoded cursor. Every endpoint
-/// validates its own key count after decoding; this bound additionally rejects
+/// validates its own key count after decoding (transactions, pools and holders carry
+/// exactly one key, the order book exactly two); this bound additionally rejects
 /// payloads carrying arbitrary numbers of keys for ANY tag at decode time, so a
 /// fabricated cursor cannot smuggle an unbounded key vector past the shared
 /// entry point.
@@ -91,7 +92,9 @@ impl Cursor {
     }
 
     /// Rejects cursors with an implausibly large key vector before any endpoint
-    /// logic inspects the keys; each endpoint then still checks its exact count.
+    /// logic inspects the keys; each endpoint still checks its own exact key count
+    /// after decoding, which keeps a cursor minted for one endpoint's schema from
+    /// being silently misread with the keys it was not minted with.
     fn validate_keys(self) -> Result<Self, ApiServerWebServerClientError> {
         if self.keys.len() > MAX_CURSOR_KEYS {
             return Err(ApiServerWebServerClientError::InvalidCursor);

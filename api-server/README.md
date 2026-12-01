@@ -169,9 +169,15 @@ Note that the event pump behind the stream uses the PostgreSQL LISTEN/NOTIFY mec
 The API serves no web pages of its own, so a request that carries an `Origin` header is a browser request issued by some other site. To protect the default localhost-bound deployment against drive-by requests from visited web pages (and against DNS rebinding), the web server rejects such requests:
 
 - Requests with an `Origin` header are only accepted from the origin of the server itself (derived from `--bind-address`) or from other loopback addresses (local tools running on the same machine). Requests naming any other origin are answered with `403 Forbidden`.
-- When the server is bound to a loopback address, the `Host` header must name a loopback host on the listening port (`127.0.0.1:3000`, `localhost:3000`, `[::1]:3000` for the default binding), which defeats DNS rebinding. For other bindings the check is skipped, since such deployments may be reached through operator-chosen domain names.
+- When the server is bound to a loopback address, the `Host` header must name a loopback host on the listening port (`127.0.0.1:3000`, `localhost:3000`, `[::1]:3000` for the default binding), which defeats DNS rebinding. On other bindings the operator's domain names are accepted (the server cannot know them), but a `Host` header naming a loopback host is rejected, since the server is not reachable through a loopback name there (a wildcard bind `0.0.0.0`/`::` is reachable through them, so no `Host` restriction applies there).
 
 Requests that carry no `Origin` header (curl, server-to-server clients, same-origin tools) are not affected.
+
+#### Request rate limiting
+
+Every client IP address is served with its own token-bucket request budget: a burst of 600 requests, refilled at 100 requests per second. A request that finds the budget spent is answered with `429 Too Many Requests` (with a `Retry-After` hint) without being processed. The limits are sized so that an explorer (including one whose traffic arrives through a reverse proxy, sharing the proxy's address) is unaffected in normal use, while a flood of requests from a single address — for example, hammering the transaction submission endpoint where it is enabled, or the expensive listings — is rejected once the budget is spent.
+
+The limiter tracks at most 65536 client addresses at a time; a client cannot grow its memory by connecting from many addresses at once (addresses idle for over an hour can be evicted when the bound is hit, and while the bound stays exhausted, further new addresses are not served).
 
 If you intentionally expose the API to browser applications served from another origin (for example, an explorer front end on a different domain), front the web server with a reverse proxy that strips or rewrites the `Origin` header of the requests it forwards (and serves the API on the same origin as the front end, or as a path of it). Barring that, the browser clients of such a deployment receive `403` responses to every cross-origin request.
 

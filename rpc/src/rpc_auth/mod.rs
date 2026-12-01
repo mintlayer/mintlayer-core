@@ -36,9 +36,17 @@ pub struct RpcAuth {
     password_hash: KdfResult,
 }
 
+// Note: the parameters are sized to keep every online authentication attempt expensive
+// (8 MiB of memory and 10 iterations per verification) so that high-rate password guessing
+// is impractical, in combination with the request rate limit of the server (see
+// rpc_rate_limit). The default password they protect is a random 32-character cookie
+// password (see `rpc_creds`), for which the cost is not a practical constraint; the cost
+// only matters for deployments where the operator chose the credential, which is also the
+// case that needs the higher cost. Keep in mind that the cost is paid once at startup and
+// once per authenticated request.
 const RPC_KDF_CONFIG: KdfConfig = KdfConfig::Argon2id {
     config: Argon2Config {
-        m_cost_memory_size: 200,
+        m_cost_memory_size: 8192,
         t_cost_iterations: 10,
         p_cost_parallelism: 2,
     },

@@ -603,6 +603,23 @@ fn update_statistics(
         TxOutput::Burn(value) => {
             burn_value(statistics, value);
         }
+        TxOutput::Htlc(value, _) => {
+            // Mirror the scanner: the HTLC value is credited to the open-HTLC
+            // bucket at creation and removed when the output is spent.
+            let (coin_or_token, htlc_amount) = match value {
+                OutputValue::Coin(amount) => (CoinOrTokenId::Coin, *amount),
+                OutputValue::TokenV0(_) => return,
+                OutputValue::TokenV1(token_id, amount) => {
+                    (CoinOrTokenId::TokenId(*token_id), *amount)
+                }
+            };
+            statistics
+                .entry(CoinOrTokenStatistic::OpenHtlc)
+                .or_default()
+                .entry(coin_or_token)
+                .and_modify(|amount| *amount = (*amount + htlc_amount).unwrap())
+                .or_insert(htlc_amount);
+        }
         TxOutput::DataDeposit(_) => {
             let data_deposit_fee = chain_config.data_deposit_fee(BlockHeight::zero());
             burn_coins(statistics, data_deposit_fee);
@@ -619,7 +636,6 @@ fn update_statistics(
         | TxOutput::Transfer(_, _)
         | TxOutput::LockThenTransfer(_, _, _)
         | TxOutput::ProduceBlockFromStake(_, _)
-        | TxOutput::Htlc(_, _)
         | TxOutput::CreateOrder(_) => {}
     });
 
@@ -664,6 +680,33 @@ fn update_statistics(
                              (balance {pool_balance:?})"
                         )
                     });
+                }
+                TxOutput::Htlc(value, _) => {
+                    // Mirror the scanner: the HTLC value leaves the open-HTLC
+                    // bucket when the output is spent or refunded.
+                    match value {
+                        OutputValue::Coin(amount) => {
+                            let open_htlc = statistics
+                                .entry(CoinOrTokenStatistic::OpenHtlc)
+                                .or_default()
+                                .entry(CoinOrTokenId::Coin)
+                                .or_insert(Amount::ZERO);
+                            *open_htlc = (*open_htlc - *amount).unwrap_or_else(|| {
+                                panic!("OpenHtlc statistic underflow spending coin HTLC")
+                            });
+                        }
+                        OutputValue::TokenV0(_) => {}
+                        OutputValue::TokenV1(token_id, amount) => {
+                            let open_htlc = statistics
+                                .entry(CoinOrTokenStatistic::OpenHtlc)
+                                .or_default()
+                                .entry(CoinOrTokenId::TokenId(*token_id))
+                                .or_insert(Amount::ZERO);
+                            *open_htlc = (*open_htlc - *amount).unwrap_or_else(|| {
+                                panic!("OpenHtlc statistic underflow spending token HTLC")
+                            });
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -769,6 +812,14 @@ async fn check_all_statistics(
     check_statistic(
         local_state,
         CoinOrTokenStatistic::Burned,
+        coin_or_token,
+        statistics,
+    )
+    .await;
+
+    check_statistic(
+        local_state,
+        CoinOrTokenStatistic::OpenHtlc,
         coin_or_token,
         statistics,
     )
