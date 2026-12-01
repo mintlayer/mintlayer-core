@@ -1389,6 +1389,21 @@ mod tests {
         assert_eq!(spent.next_nonce(), &AccountNonce::new(9));
     }
 
+    /// The `VARIANTS` array is serialized into the postgres `ANY($1)` statistics
+    /// filter as text and the rows are parsed back with `from_str` (see the
+    /// comment on `VARIANTS`), so every variant's `Display` spelling must
+    /// round-trip through `FromStr`: a drift would make the historical rows
+    /// unparseable or silently unmatched by the filter.
+    #[test]
+    fn coin_or_token_statistic_spelling_roundtrips() {
+        for variant in CoinOrTokenStatistic::VARIANTS {
+            assert_eq!(
+                CoinOrTokenStatistic::from_str(&variant.to_string()),
+                Ok(variant)
+            );
+        }
+    }
+
     #[test]
     fn decrease_delegation_balance_underflow_returns_error() {
         let mut rng = make_seedable_rng(Seed::from(1u64));

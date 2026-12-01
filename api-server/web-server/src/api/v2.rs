@@ -2084,12 +2084,20 @@ pub async fn coin_statistics<T: ApiServerStorage>(
             statistics.remove(&CoinOrTokenStatistic::Staked).unwrap_or(Amount::ZERO),
             state.chain_config.coin_decimals(),
         ),
-        // The value locked in open HTLC outputs; the reconciliation identity of
-        // the served balances reads circulating_supply == sum(address balances)
-        // + locked balances + staked + open_htlc (each unit of circulating
-        // supply is attributable to exactly one of the buckets).
+        // The value locked in open HTLC outputs and open order accounts; the
+        // reconciliation identity of the served balances reads
+        // circulating_supply == sum(address balances) + locked balances +
+        // staked + open_htlc + open_order (each unit of circulating supply is
+        // attributable to exactly one of the buckets).
         "open_htlc": amount_to_json(
             statistics.remove(&CoinOrTokenStatistic::OpenHtlc).unwrap_or(Amount::ZERO),
+            state.chain_config.coin_decimals(),
+        ),
+        // The value locked in open order accounts: the makers' remaining give
+        // amounts plus the takers' accumulated ask payments, both released at
+        // the conclusion (the scanner's OpenOrder statistic).
+        "open_order": amount_to_json(
+            statistics.remove(&CoinOrTokenStatistic::OpenOrder).unwrap_or(Amount::ZERO),
             state.chain_config.coin_decimals(),
         ),
     })))
@@ -2146,10 +2154,14 @@ pub async fn token_statistics<T: ApiServerStorage>(
             statistics.remove(&CoinOrTokenStatistic::Staked).unwrap_or(Amount::ZERO),
             token_decimals,
         ),
-        // The token amount locked in open HTLC outputs; see the
-        // reconciliation note in coin_statistics above.
+        // The token amount locked in open HTLC outputs and open order
+        // accounts; see the reconciliation note in coin_statistics above.
         "open_htlc": amount_to_json(
             statistics.remove(&CoinOrTokenStatistic::OpenHtlc).unwrap_or(Amount::ZERO),
+            token_decimals,
+        ),
+        "open_order": amount_to_json(
+            statistics.remove(&CoinOrTokenStatistic::OpenOrder).unwrap_or(Amount::ZERO),
             token_decimals,
         ),
     })))

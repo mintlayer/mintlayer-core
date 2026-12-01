@@ -38,9 +38,10 @@ use chainstate_test_framework::{TestFramework, TransactionBuilder};
 use common::{
     address::{Address, pubkeyhash::PublicKeyHash},
     chain::{
-        AccountCommand, AccountNonce, AccountOutPoint, AccountSpending, BlockTxFees, CoinUnit,
-        Destination, Genesis, OrderAccountCommand, OrderData, OrderId, OutPointSourceId, PoolId,
-        SignedTransaction, Transaction, TxInput, TxOutput, UtxoOutPoint,
+        AccountCommand, AccountNonce, AccountOutPoint, AccountSpending, BlockTxFees,
+        ChainstateUpgradeBuilder, CoinUnit, Destination, Genesis, NetUpgrades, OrderAccountCommand,
+        OrderData, OrderId, OrdersVersion, OutPointSourceId, PoolId, SignedTransaction,
+        Transaction, TxInput, TxOutput, UtxoOutPoint,
         block::timestamp::BlockTimestamp,
         config::create_unit_test_config_builder,
         htlc::{HashedTimelockContract, HtlcSecret},
@@ -3658,6 +3659,372 @@ async fn open_order_statistic_reconciles_and_rolls_back(#[case] seed: Seed) {
         ask_amount
     );
     local_state.scan_blocks(BlockHeight::new(6), vec![block6]).await.unwrap();
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+}
+
+/// The open-order statistic must track the value locked in an open order
+/// account through its lifecycle even when the fills and the conclusion come
+/// in through the deprecated V0 order commands (`TxInput::AccountCommand`, the
+/// only wiring live on pre-upgrade mainnet history): RandomTxMaker only ever
+/// produces V1 `OrderAccountCommand`s, so without a V0 chain config these arms
+/// would run on no test at all. (The V0 pricing runs on the remaining
+/// balances; the ask and give amounts are equal here, so the expected values
+/// coincide with the V1 lifecycle of
+/// `open_order_statistic_reconciles_and_rolls_back`.)
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn open_order_statistic_tracks_deprecated_v0_order_commands(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    // The unit-test config pins the orders V1 upgrade from genesis; replace
+    // the chainstate upgrades with the identical V0 ones, so the deprecated
+    // `AccountCommand` fill/conclude wiring is active at the test heights.
+    let chain_config = create_unit_test_config_builder()
+        .chainstate_upgrades(
+            NetUpgrades::initialize(vec![(
+                BlockHeight::zero(),
+                ChainstateUpgradeBuilder::latest().orders_version(OrdersVersion::V0).build(),
+            )])
+            .expect("cannot fail"),
+        )
+        .build();
+    let mut tf = TestFramework::builder(&mut rng).with_chain_config(chain_config).build();
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+
+    // Initialize Storage and BlockchainState
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+    let target_block_time = chain_config.target_block_spacing();
+    let genesis_id = chain_config.genesis_block_id();
+
+    // ------------------------------------------------------------------------
+    // Block 1: issue the token the order trades in.
+    // ------------------------------------------------------------------------
+    let tx_issue = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::BlockReward(genesis_id), 0),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::IssueFungibleToken(Box::new(TokenIssuance::V1(
+            common::chain::tokens::TokenIssuanceV1 {
+                token_ticker: "TEST".as_bytes().to_vec(),
+                number_of_decimals: 2,
+                metadata_uri: "http://uri".as_bytes().to_vec(),
+                total_supply: common::chain::tokens::TokenTotalSupply::Unlimited,
+                authority: Destination::AnyoneCanSpend,
+                is_freezable: common::chain::tokens::IsTokenFreezable::Yes,
+            },
+        ))))
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(100_000_000_000_000)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+
+    let token_id = make_token_id(&chain_config, BlockHeight::one(), tx_issue.inputs()).unwrap();
+    let tx_issue_id = tx_issue.transaction().get_id();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block1 = tf
+        .make_block_builder()
+        .with_parent(genesis_id)
+        .with_transactions(vec![tx_issue])
+        .build(&mut rng);
+    tf.process_block(block1.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(1), vec![block1.clone()])
+        .await
+        .unwrap();
+
+    // ------------------------------------------------------------------------
+    // Block 2: mint 500 tokens and move coins to the taker, so the order
+    // funding input below is transaction-sourced and the fills are paid from
+    // transaction-sourced inputs too.
+    // ------------------------------------------------------------------------
+    let token_amount = Amount::from_atoms(500);
+    let taker_coins = Amount::from_atoms(90_000_000_000_000);
+    let tx_mint = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_issue_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_input(
+            TxInput::AccountCommand(
+                AccountNonce::new(0),
+                AccountCommand::MintTokens(token_id, token_amount),
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(taker_coins),
+            Destination::AnyoneCanSpend,
+        ))
+        .add_output(TxOutput::Transfer(
+            OutputValue::TokenV1(token_id, token_amount),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_mint_id = tx_mint.transaction().get_id();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block2 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_mint])
+        .build(&mut rng);
+    tf.process_block(block2.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(2), vec![block2.clone()])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        Amount::ZERO
+    );
+    let gap_after_prep = open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await;
+    let token_gap_after_prep =
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await;
+
+    // ------------------------------------------------------------------------
+    // Block 3: create the order giving 500 tokens for 500 coins; the maker
+    // funds it with the minted tokens (only the give amount is locked).
+    // ------------------------------------------------------------------------
+    let ask_amount = Amount::from_atoms(500);
+    let order_data = OrderData::new(
+        Destination::AnyoneCanSpend,
+        OutputValue::Coin(ask_amount),
+        OutputValue::TokenV1(token_id, token_amount),
+    );
+    let tx_create_order = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_mint_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::CreateOrder(Box::new(order_data)))
+        .build();
+    let order_id = make_order_id(tx_create_order.inputs()).unwrap();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block3 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_create_order])
+        .build(&mut rng);
+    tf.process_block(block3.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(3), vec![block3.clone()])
+        .await
+        .unwrap();
+
+    // The whole give amount is open; the identity holds (the maker's token
+    // debit matched the order credit).
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_amount
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+
+    // ------------------------------------------------------------------------
+    // Block 4: partially fill the order with 100 coins through the deprecated
+    // V0 command; the fill pays out 100 tokens (the V0 pricing runs on the
+    // remaining balances, which still match the initial ones) and locks the
+    // paid coins in the order.
+    // ------------------------------------------------------------------------
+    let first_fill = Amount::from_atoms(100);
+    let tx_fill_1 = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_mint_id), 0),
+            InputWitness::NoSignature(None),
+        )
+        .add_input(
+            TxInput::AccountCommand(
+                AccountNonce::new(0),
+                AccountCommand::FillOrder(order_id, first_fill, Destination::AnyoneCanSpend),
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::TokenV1(token_id, first_fill),
+            Destination::AnyoneCanSpend,
+        ))
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin((taker_coins - first_fill).unwrap()),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_fill_1_id = tx_fill_1.transaction().get_id();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block4 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_fill_1])
+        .build(&mut rng);
+    tf.process_block(block4.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(4), vec![block4.clone()])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        (token_amount - first_fill).unwrap()
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        first_fill
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+
+    // ------------------------------------------------------------------------
+    // Block 5: fill the remaining 400 coins of the ask through the V0 command
+    // (the account nonce of the order account has moved to 1).
+    // ------------------------------------------------------------------------
+    let second_fill = (ask_amount - first_fill).unwrap();
+    let coins_after_first_fill = (taker_coins - first_fill).unwrap();
+    let tx_fill_2 = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_fill_1_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_input(
+            TxInput::AccountCommand(
+                AccountNonce::new(1),
+                AccountCommand::FillOrder(order_id, second_fill, Destination::AnyoneCanSpend),
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::TokenV1(token_id, second_fill),
+            Destination::AnyoneCanSpend,
+        ))
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin((coins_after_first_fill - second_fill).unwrap()),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_fill_2_id = tx_fill_2.transaction().get_id();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block5 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_fill_2])
+        .build(&mut rng);
+    tf.process_block(block5.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(5), vec![block5.clone()])
+        .await
+        .unwrap();
+
+    // The order is fully filled: the give dimension is empty and the bucket
+    // holds the takers' accumulated coin payments.
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        ask_amount
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+
+    // ------------------------------------------------------------------------
+    // Block 6: conclude the order through the deprecated V0 command; the maker
+    // withdraws the accumulated coin payments (there is no give balance left).
+    // ------------------------------------------------------------------------
+    let coins_after_second_fill = (coins_after_first_fill - second_fill).unwrap();
+    let tx_conclude = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_fill_2_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_input(
+            TxInput::AccountCommand(
+                AccountNonce::new(2),
+                AccountCommand::ConcludeOrder(order_id),
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin((coins_after_second_fill + ask_amount).unwrap()),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block6 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_conclude])
+        .build(&mut rng);
+    tf.process_block(block6.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(6), vec![block6.clone()])
+        .await
+        .unwrap();
+
+    // The order is closed: the bucket is empty and both identities are intact.
     assert_eq!(
         open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
         Amount::ZERO

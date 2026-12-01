@@ -1050,6 +1050,82 @@ async fn decrease_statistic_amount(
     Ok(())
 }
 
+/// The open-order statistic deltas of a fill, shared by the deprecated V0
+/// (`TxInput::AccountCommand`) and the V1 (`TxInput::OrderAccountCommand`)
+/// arms, so the two wirings cannot drift apart. The fill pays the give amount
+/// it matched out of the order to the taker and locks the taker's ask payment
+/// in the order until the conclusion; both sides move the bucket credited at
+/// the order creation (see the CreateOrder arm of
+/// update_tables_from_transaction_outputs). The arithmetic cannot underflow
+/// on consensus-valid blocks (the filled amount is bounded by the give
+/// balance and a fill cannot exceed the ask balance), so an underflow means
+/// the indexed state diverged from the chain: surface it as an invalid-block
+/// error that rejects the batch instead of panicking mid-batch.
+async fn open_order_fill_deltas(
+    acc: &mut BalanceAccumulator,
+    order_id: &OrderId,
+    order: &Order,
+    filled_order: &Order,
+    fill_amount_in_ask_currency: &Amount,
+    block_height: BlockHeight,
+) -> Result<(), ApiServerStorageError> {
+    let filled_amount = (order.give_balance - filled_order.give_balance).ok_or_else(|| {
+        ApiServerStorageError::InvalidBlock(format!(
+            "open order {order_id}: fill amount underflow at height {block_height}"
+        ))
+    })?;
+    decrease_statistic_amount(
+        acc,
+        CoinOrTokenStatistic::OpenOrder,
+        &filled_amount,
+        order.give_currency,
+        block_height,
+    )
+    .await?;
+    increase_statistic_amount(
+        acc,
+        CoinOrTokenStatistic::OpenOrder,
+        fill_amount_in_ask_currency,
+        order.ask_currency,
+        block_height,
+    )
+    .await?;
+    Ok(())
+}
+
+/// The open-order statistic deltas of a conclusion, shared by the V0 and V1
+/// arms (see `open_order_fill_deltas`): the conclusion releases the remaining
+/// give balance and the accumulated ask-currency payments of the fills.
+async fn open_order_conclusion_deltas(
+    acc: &mut BalanceAccumulator,
+    order_id: &OrderId,
+    order: &Order,
+    block_height: BlockHeight,
+) -> Result<(), ApiServerStorageError> {
+    let accumulated_ask_amount = (order.initially_asked - order.ask_balance).ok_or_else(|| {
+        ApiServerStorageError::InvalidBlock(format!(
+            "open order {order_id}: ask balance underflow at height {block_height}"
+        ))
+    })?;
+    decrease_statistic_amount(
+        acc,
+        CoinOrTokenStatistic::OpenOrder,
+        &order.give_balance,
+        order.give_currency,
+        block_height,
+    )
+    .await?;
+    decrease_statistic_amount(
+        acc,
+        CoinOrTokenStatistic::OpenOrder,
+        &accumulated_ask_amount,
+        order.ask_currency,
+        block_height,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn update_locked_amounts_for_current_block<T: ApiServerStorageWrite>(
     db_tx: &mut T,
     chain_config: &ChainConfig,
@@ -2486,26 +2562,12 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                         *fill_amount_in_ask_currency,
                     );
 
-                    // The fill pays the give amount it matched out of the
-                    // order to the taker and locks the taker's ask payment in
-                    // the order until the conclusion; both sides move the
-                    // open-order bucket (see the CreateOrder arm of
-                    // update_tables_from_transaction_outputs).
-                    let filled_amount = (order.give_balance - filled_order.give_balance)
-                        .expect("fill amount overflow");
-                    decrease_statistic_amount(
+                    open_order_fill_deltas(
                         acc,
-                        CoinOrTokenStatistic::OpenOrder,
-                        &filled_amount,
-                        order.give_currency,
-                        block_height,
-                    )
-                    .await?;
-                    increase_statistic_amount(
-                        acc,
-                        CoinOrTokenStatistic::OpenOrder,
+                        order_id,
+                        &order,
+                        &filled_order,
                         fill_amount_in_ask_currency,
-                        order.ask_currency,
                         block_height,
                     )
                     .await?;
@@ -2520,29 +2582,7 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                         .await?
                         .expect("must exist");
 
-                    // The conclusion releases the remaining give balance and
-                    // the accumulated ask-currency payments of the fills to
-                    // the conclude destination; both leave the open-order
-                    // bucket (see the CreateOrder arm of
-                    // update_tables_from_transaction_outputs).
-                    let accumulated_ask_amount =
-                        (order.initially_asked - order.ask_balance).expect("ask balance underflow");
-                    decrease_statistic_amount(
-                        acc,
-                        CoinOrTokenStatistic::OpenOrder,
-                        &order.give_balance,
-                        order.give_currency,
-                        block_height,
-                    )
-                    .await?;
-                    decrease_statistic_amount(
-                        acc,
-                        CoinOrTokenStatistic::OpenOrder,
-                        &accumulated_ask_amount,
-                        order.ask_currency,
-                        block_height,
-                    )
-                    .await?;
+                    open_order_conclusion_deltas(acc, order_id, &order, block_height).await?;
 
                     let order = order.conclude();
 
@@ -2563,26 +2603,12 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                         *fill_amount_in_ask_currency,
                     );
 
-                    // The fill pays the give amount it matched out of the
-                    // order to the taker and locks the taker's ask payment in
-                    // the order until the conclusion; both sides move the
-                    // open-order bucket (see the CreateOrder arm of
-                    // update_tables_from_transaction_outputs).
-                    let filled_amount = (order.give_balance - filled_order.give_balance)
-                        .expect("fill amount overflow");
-                    decrease_statistic_amount(
+                    open_order_fill_deltas(
                         acc,
-                        CoinOrTokenStatistic::OpenOrder,
-                        &filled_amount,
-                        order.give_currency,
-                        block_height,
-                    )
-                    .await?;
-                    increase_statistic_amount(
-                        acc,
-                        CoinOrTokenStatistic::OpenOrder,
+                        order_id,
+                        &order,
+                        &filled_order,
                         fill_amount_in_ask_currency,
-                        order.ask_currency,
                         block_height,
                     )
                     .await?;
@@ -2596,29 +2622,7 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                         .await?
                         .expect("must exist");
 
-                    // The conclusion releases the remaining give balance and
-                    // the accumulated ask-currency payments of the fills to
-                    // the conclude destination; both leave the open-order
-                    // bucket (see the CreateOrder arm of
-                    // update_tables_from_transaction_outputs).
-                    let accumulated_ask_amount =
-                        (order.initially_asked - order.ask_balance).expect("ask balance underflow");
-                    decrease_statistic_amount(
-                        acc,
-                        CoinOrTokenStatistic::OpenOrder,
-                        &order.give_balance,
-                        order.give_currency,
-                        block_height,
-                    )
-                    .await?;
-                    decrease_statistic_amount(
-                        acc,
-                        CoinOrTokenStatistic::OpenOrder,
-                        &accumulated_ask_amount,
-                        order.ask_currency,
-                        block_height,
-                    )
-                    .await?;
+                    open_order_conclusion_deltas(acc, order_id, &order, block_height).await?;
 
                     let order = order.conclude();
 

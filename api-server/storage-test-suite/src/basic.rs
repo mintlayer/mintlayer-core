@@ -2014,12 +2014,8 @@ where
 
         let random_token_id = TokenId::random_using(&mut rng);
         let random_coin_or_token_id = CoinOrTokenId::TokenId(random_token_id);
-        let random_statistic = match rng.random_range(0..4) {
-            0 => CoinOrTokenStatistic::CirculatingSupply,
-            1 => CoinOrTokenStatistic::Staked,
-            2 => CoinOrTokenStatistic::Burned,
-            _ => CoinOrTokenStatistic::Preminted,
-        };
+        let random_statistic = CoinOrTokenStatistic::VARIANTS
+            [rng.random_range(0..CoinOrTokenStatistic::VARIANTS.len())];
 
         let amount = db_tx.get_statistic(random_statistic, random_coin_or_token_id).await.unwrap();
         assert!(amount.is_none());
