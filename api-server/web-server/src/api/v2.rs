@@ -2982,6 +2982,17 @@ async fn currency_decimals_for_pair(
     Ok(decimals)
 }
 
+/// The largest accepted `offset` of the legacy offset pagination. A positional
+/// offset cannot seek: the backend (a Postgres `OFFSET`, the in-memory `skip`) has
+/// to produce and discard the skipped rows on every request, so an unbounded offset
+/// lets a single request force a near-complete walk of the underlying index (the
+/// order book listing even window-functions the complete order history first). The
+/// cap bounds one request to skipping at most a million rows, which covers the
+/// plausible reach of the existing offset consumers with a wide margin; clients
+/// walking deeper into a listing must use its keyset (cursor) pagination, which
+/// carries no skipped-row cost.
+const OFFSET_MAX: u64 = 1_000_000;
+
 struct OffsetAndItems {
     offset: u64,
     items: u32,
@@ -3003,6 +3014,14 @@ fn get_offset_and_items(
             ApiServerWebServerError::ClientError(ApiServerWebServerClientError::InvalidOffset)
         })?
         .unwrap_or_default();
+    // past the documented cap the request is rejected as a client error instead of
+    // being served; the error names the cap and points at the cursor pagination
+    ensure!(
+        offset <= OFFSET_MAX,
+        ApiServerWebServerError::ClientError(ApiServerWebServerClientError::OffsetTooLarge(
+            OFFSET_MAX
+        ))
+    );
 
     let items = params
         .get(ITEMS)

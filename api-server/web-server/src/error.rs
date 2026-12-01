@@ -107,6 +107,8 @@ pub enum ApiServerWebServerClientError {
     InvalidPoolId,
     #[error("Invalid offset")]
     InvalidOffset,
+    #[error("Offset too large: legacy offset pagination is capped at {0}, use cursor pagination")]
+    OffsetTooLarge(u64),
     #[error("Invalid offset mode")]
     InvalidOffsetMode,
     #[error("Invalid transaction ordering")]

@@ -84,6 +84,39 @@ async fn invalid_num_items_max(#[case] seed: Seed) {
     shutdown_task(task).await;
 }
 
+/// The legacy offset pagination is capped: an offset past the documented maximum
+/// is rejected as a client error whose message names the cap and points at the
+/// cursor pagination, instead of making the backend produce and discard that many
+/// rows per request.
+#[tokio::test]
+async fn offset_beyond_cap() {
+    let (task, response) = spawn_webserver("/api/v2/transaction?offset=1000001&items=1").await;
+
+    assert_eq!(response.status(), 400);
+
+    let body = response.text().await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+    assert_eq!(
+        body["error"].as_str().unwrap(),
+        "Offset too large: legacy offset pagination is capped at 1000000, use cursor pagination"
+    );
+
+    shutdown_task(task).await;
+}
+
+/// The boundary value of the offset cap passes and is served as a (here empty)
+/// page.
+#[tokio::test]
+async fn offset_at_cap_boundary() {
+    let (task, response) = spawn_webserver("/api/v2/transaction?offset=1000000&items=1").await;
+
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "[]");
+
+    shutdown_task(task).await;
+}
+
 #[rstest]
 #[trace]
 #[case(Seed::from_entropy())]
