@@ -43,7 +43,7 @@ use common::primitives::Id;
 
 use crate::{
     config::{NodeType, SoketWriteTimeout},
-    error::{DialError, P2pError},
+    error::{DialError, P2pError, ProtocolError},
     message::{BlockListRequest, BlockSyncMessage},
     net::{
         ConnectivityService, MessagingService, NetworkingService,
@@ -54,8 +54,8 @@ use crate::{
         },
         types::ConnectivityEvent,
     },
-    protocol::{ProtocolVersion, SupportedProtocolVersion},
-    test_helpers::test_p2p_config,
+    protocol::{NodeEgressByteBudget, ProtocolConfig, ProtocolVersion, SupportedProtocolVersion},
+    test_helpers::{test_p2p_config, test_p2p_config_with_protocol_config},
 };
 
 use super::DefaultNetworkingService;
@@ -951,4 +951,260 @@ async fn slow_reader_with_backpressure_is_not_penalized() {
         }
     };
     tokio::time::timeout(Duration::from_secs(1), no_misbehavior).await.unwrap_err();
+}
+
+// Check that a peer whose backend event queue overflows is disconnected with a ban
+// score: the misbehavior event reaches the peer manager before the disconnection event,
+// so the score is recorded while the peer is still connected and then remembered when
+// the connection is closed (see `PeerManager::connection_closed`), which makes a peer
+// that keeps sending requests without reading the responses accumulate the score into a
+// discouragement.
+// Like the tests above, it only uses the channels transport, because it's the only one
+// that allows controlling the socket buffer size, which is needed to park the peer task
+// on the capacity of the socket writer queue.
+#[tracing::instrument]
+#[tokio::test]
+async fn full_event_queue_disconnects_peer_with_ban_score() {
+    // This size is less than the encoded size of a single message sent by the test, so
+    // that the node's write of such a message blocks until the remote reads it.
+    let channel_max_buf_size = 1000;
+    // Enough messages to fill the peer's whole egress pipeline (the socket writer queue
+    // plus the backend event queue, see `WRITER_MSG_QUEUE_CAPACITY` and
+    // `BACKEND_PEER_EVENT_CHAN_BUF_SIZE`) with a margin, so that the peer task is parked
+    // waiting for the capacity of the socket writer queue when the backend event queue
+    // overflows. The messages must also fit into the node-wide egress byte budget, so
+    // that only the queue overflow disconnects the peer.
+    let message_count =
+        WRITER_MSG_QUEUE_CAPACITY + super::backend::BACKEND_PEER_EVENT_CHAN_BUF_SIZE + 20;
+
+    let config = Arc::new(common::chain::config::create_unit_test_config());
+    let mut p2p_config = test_p2p_config();
+    // A long write timeout, so that the socket write of the first (unread) message
+    // doesn't time out before the backend event queue overflows; this makes the queue
+    // overflow the sole reason for the disconnection.
+    p2p_config.backend_config.socket_write_timeout =
+        SoketWriteTimeout::new(Duration::from_secs(60));
+    let p2p_config = Arc::new(p2p_config);
+    let shutdown = Arc::new(SeqCstAtomicBool::new(false));
+    let time_getter = TimeGetter::default();
+
+    let local_transport =
+        TestTransportChannel::make_transport_with_max_buf_size(channel_max_buf_size);
+    let (_shutdown_sender, shutdown_receiver) = oneshot::channel();
+    let (_subscribers_sender, subscribers_receiver) = mpsc::unbounded_channel();
+    let (mut local_srv, mut messaging_handle, _, _) =
+        DefaultNetworkingService::<MpscChannelTransport>::start_with_version(
+            true,
+            local_transport,
+            vec![TestTransportChannel::make_address().into()],
+            Arc::clone(&config),
+            Arc::clone(&p2p_config),
+            time_getter.clone(),
+            Arc::clone(&shutdown),
+            shutdown_receiver,
+            subscribers_receiver,
+            CURRENT_PROTOCOL_VERSION,
+        )
+        .await
+        .unwrap();
+
+    // A remote peer that completes the handshake and then stops reading from its socket.
+    let remote_transport = MpscChannelTransport::new();
+    let local_addresses = local_srv.local_addresses().to_vec();
+    let remote_socket = remote_transport.connect(local_addresses[0].socket_addr()).await.unwrap();
+    let (mut remote_reader, mut remote_writer) = new_message_stream(
+        remote_socket,
+        Some(*p2p_config.protocol_config.max_message_size),
+    );
+    remote_writer
+        .send(Message::Handshake(HandshakeMessage::Hello {
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+            network: *config.magic_bytes(),
+            services: NodeType::Full.into(),
+            user_agent: p2p_config.user_agent.clone(),
+            software_version: *config.software_version(),
+            receiver_address: None,
+            current_time: P2pTimestamp::from_int_seconds(
+                time_getter.get_time().as_secs_since_epoch(),
+            ),
+            handshake_nonce: 123,
+        }))
+        .await
+        .unwrap();
+
+    let peer_id = match local_srv.poll_next().await.unwrap() {
+        ConnectivityEvent::InboundAccepted {
+            peer_address: _,
+            bind_address: _,
+            peer_info,
+            node_address_as_seen_by_peer: _,
+        } => {
+            let hello_ack = remote_reader.recv().await.unwrap();
+            assert_matches!(
+                hello_ack,
+                Message::Handshake(HandshakeMessage::HelloAck { .. })
+            );
+            peer_info.peer_id
+        }
+        event => panic!("invalid event received, expected InboundAccepted: {event:?}"),
+    };
+
+    // Send more large messages to the peer than fit into its egress pipeline. The content
+    // of the messages is irrelevant for the egress path; they just have to be bigger than
+    // the socket buffer, so that the socket writer task blocks on the first one and the
+    // rest of them accumulate in the queues.
+    let mut rng = make_pseudo_rng();
+    for _ in 0..message_count {
+        let block_ids: Vec<_> = (0..500).map(|_| Id::random_using(&mut rng)).collect();
+        messaging_handle
+            .send_block_sync_message(
+                peer_id,
+                BlockSyncMessage::BlockListRequest(BlockListRequest::new(block_ids)),
+            )
+            .unwrap();
+    }
+
+    // The overflowing event queue is reported as a misbehavior of the peer, and the
+    // disconnection follows.
+    match local_srv.poll_next().await.unwrap() {
+        ConnectivityEvent::Misbehaved {
+            peer_id: misbehaved_peer_id,
+            error,
+        } => {
+            assert_eq!(misbehaved_peer_id, peer_id);
+            assert_eq!(
+                error.ban_score(),
+                P2pError::ProtocolError(ProtocolError::EgressQueueFull).ban_score()
+            );
+        }
+        event => panic!("invalid event received, expected Misbehaved: {event:?}"),
+    }
+    match local_srv.poll_next().await.unwrap() {
+        ConnectivityEvent::ConnectionClosed {
+            peer_id: closed_peer_id,
+        } => {
+            assert_eq!(closed_peer_id, peer_id);
+        }
+        event => panic!("invalid event received, expected ConnectionClosed: {event:?}"),
+    }
+}
+
+// Check that the node-wide egress byte budget disconnects a peer whose queued data
+// doesn't fit into it anymore, and that the disconnection isn't reported as a
+// misbehavior: the peer whose message doesn't fit into the remaining budget isn't
+// necessarily the one at fault, because the budget is a shared resource.
+#[tracing::instrument]
+#[tokio::test]
+async fn egress_byte_budget_exhaustion_disconnects_peer_without_ban_score() {
+    // This size is less than the encoded size of a single message sent by the test, so
+    // that the node's write of such a message blocks until the remote reads it. This
+    // keeps the bytes of every sent message accounted (none of them can be written out),
+    // so that the budget is exhausted by a few messages.
+    let channel_max_buf_size = 1000;
+    // Each message of the test is about 16 KiB in size, so six of them fit into the
+    // budget and the seventh one doesn't.
+    let messages_that_fit = 6;
+    let message_count = messages_that_fit + 2;
+
+    let config = Arc::new(common::chain::config::create_unit_test_config());
+    let mut p2p_config = test_p2p_config_with_protocol_config(ProtocolConfig {
+        node_egress_byte_budget: NodeEgressByteBudget::new(100 * 1024),
+        ..Default::default()
+    });
+    // A long write timeout, so that the socket write of the first (unread) message
+    // doesn't time out before the budget is exhausted; this makes the budget exhaustion
+    // the sole reason for the disconnection.
+    p2p_config.backend_config.socket_write_timeout =
+        SoketWriteTimeout::new(Duration::from_secs(60));
+    let p2p_config = Arc::new(p2p_config);
+    let shutdown = Arc::new(SeqCstAtomicBool::new(false));
+    let time_getter = TimeGetter::default();
+
+    let local_transport =
+        TestTransportChannel::make_transport_with_max_buf_size(channel_max_buf_size);
+    let (_shutdown_sender, shutdown_receiver) = oneshot::channel();
+    let (_subscribers_sender, subscribers_receiver) = mpsc::unbounded_channel();
+    let (mut local_srv, mut messaging_handle, _, _) =
+        DefaultNetworkingService::<MpscChannelTransport>::start_with_version(
+            true,
+            local_transport,
+            vec![TestTransportChannel::make_address().into()],
+            Arc::clone(&config),
+            Arc::clone(&p2p_config),
+            time_getter.clone(),
+            Arc::clone(&shutdown),
+            shutdown_receiver,
+            subscribers_receiver,
+            CURRENT_PROTOCOL_VERSION,
+        )
+        .await
+        .unwrap();
+
+    // A remote peer that completes the handshake and then stops reading from its socket.
+    let remote_transport = MpscChannelTransport::new();
+    let local_addresses = local_srv.local_addresses().to_vec();
+    let remote_socket = remote_transport.connect(local_addresses[0].socket_addr()).await.unwrap();
+    let (mut remote_reader, mut remote_writer) = new_message_stream(
+        remote_socket,
+        Some(*p2p_config.protocol_config.max_message_size),
+    );
+    remote_writer
+        .send(Message::Handshake(HandshakeMessage::Hello {
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+            network: *config.magic_bytes(),
+            services: NodeType::Full.into(),
+            user_agent: p2p_config.user_agent.clone(),
+            software_version: *config.software_version(),
+            receiver_address: None,
+            current_time: P2pTimestamp::from_int_seconds(
+                time_getter.get_time().as_secs_since_epoch(),
+            ),
+            handshake_nonce: 123,
+        }))
+        .await
+        .unwrap();
+
+    let peer_id = match local_srv.poll_next().await.unwrap() {
+        ConnectivityEvent::InboundAccepted {
+            peer_address: _,
+            bind_address: _,
+            peer_info,
+            node_address_as_seen_by_peer: _,
+        } => {
+            let hello_ack = remote_reader.recv().await.unwrap();
+            assert_matches!(
+                hello_ack,
+                Message::Handshake(HandshakeMessage::HelloAck { .. })
+            );
+            peer_info.peer_id
+        }
+        event => panic!("invalid event received, expected InboundAccepted: {event:?}"),
+    };
+
+    // Send more large messages to the peer than fit into the egress byte budget while
+    // their writes are stuck on the socket buffer. The content of the messages is
+    // irrelevant for the egress path.
+    let mut rng = make_pseudo_rng();
+    for _ in 0..message_count {
+        let block_ids: Vec<_> = (0..500).map(|_| Id::random_using(&mut rng)).collect();
+        messaging_handle
+            .send_block_sync_message(
+                peer_id,
+                BlockSyncMessage::BlockListRequest(BlockListRequest::new(block_ids)),
+            )
+            .unwrap();
+    }
+
+    // The budget exhaustion disconnects the peer without reporting a misbehavior.
+    match local_srv.poll_next().await.unwrap() {
+        ConnectivityEvent::ConnectionClosed {
+            peer_id: closed_peer_id,
+        } => {
+            assert_eq!(closed_peer_id, peer_id);
+        }
+        ConnectivityEvent::Misbehaved { peer_id, error } => panic!(
+            "peer {peer_id} must not be reported as misbehaved on the budget exhaustion: {error:?}"
+        ),
+        event => panic!("invalid event received, expected ConnectionClosed: {event:?}"),
+    }
 }

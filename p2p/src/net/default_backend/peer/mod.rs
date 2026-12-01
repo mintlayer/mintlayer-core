@@ -49,6 +49,7 @@ use crate::{
     message::{BlockSyncMessage, TransactionSyncMessage, WillDisconnectMessage},
     net::{
         default_backend::{
+            egress_byte_budget::EgressByteBudget,
             peer::handshake_handler::HandshakeHandler,
             types::{BackendEvent, BackendObserver, MessageDebugLogSummary, MessageTag, PeerEvent},
         },
@@ -104,6 +105,11 @@ pub struct Peer<T: TransportSocket> {
     /// Peer's remote address
     peer_address: PeerAddress,
 
+    /// The node-wide budget of the egress bytes queued for the peers, shared with the
+    /// backend that accounts the bytes when enqueuing a message; the socket writer task
+    /// releases the bytes once the message is written out.
+    egress_byte_budget: Arc<EgressByteBudget>,
+
     /// Chain config
     chain_config: Arc<ChainConfig>,
 
@@ -141,6 +147,7 @@ where
     pub fn new(
         peer_id: PeerId,
         connection_info: ConnectionInfo,
+        egress_byte_budget: Arc<EgressByteBudget>,
         chain_config: Arc<ChainConfig>,
         p2p_config: Arc<P2pConfig>,
         socket: T::Stream,
@@ -158,6 +165,7 @@ where
         Ok(Self {
             peer_id,
             peer_address,
+            egress_byte_budget,
             connection_info,
             chain_config,
             p2p_config,
@@ -234,6 +242,7 @@ where
         let Self {
             peer_id,
             peer_address,
+            egress_byte_budget,
             chain_config,
             p2p_config,
             connection_info,
@@ -275,6 +284,7 @@ where
             Arc::clone(&p2p_config),
             peer_id,
             common_protocol_version.0,
+            egress_byte_budget,
             socket_writer,
             writer_cmd_receiver,
             writer_event_sender,
@@ -629,10 +639,12 @@ enum WriterEvent {
     WriterClosed(crate::Result<()>),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_writer<S: PeerStream + 'static>(
     p2p_config: Arc<P2pConfig>,
     peer_id: PeerId,
     common_protocol_version: SupportedProtocolVersion,
+    egress_byte_budget: Arc<EgressByteBudget>,
     socket_writer: MessageWriter<S, Message>,
     cmd_receiver: mpsc::Receiver<WriterCommand>,
     event_sender: mpsc::UnboundedSender<WriterEvent>,
@@ -644,6 +656,7 @@ fn spawn_writer<S: PeerStream + 'static>(
                 &p2p_config,
                 peer_id,
                 common_protocol_version,
+                &egress_byte_budget,
                 socket_writer,
                 cmd_receiver,
                 observer,
@@ -663,6 +676,7 @@ async fn writer_loop<S: PeerStream>(
     p2p_config: &P2pConfig,
     peer_id: PeerId,
     common_protocol_version: SupportedProtocolVersion,
+    egress_byte_budget: &EgressByteBudget,
     mut socket_writer: MessageWriter<S, Message>,
     mut cmd_receiver: mpsc::Receiver<WriterCommand>,
     observer: Option<Arc<dyn BackendObserver + Send + Sync>>,
@@ -680,12 +694,25 @@ async fn writer_loop<S: PeerStream>(
                     observer.on_message_write(peer_id, &message);
                 }
 
-                tokio::time::timeout(
+                let message_bytes = u64::try_from(message.encoded_size()).unwrap_or(u64::MAX);
+                let write_result = tokio::time::timeout(
                     *p2p_config.backend_config.socket_write_timeout,
                     socket_writer.send(*message),
                 )
-                .await
-                .map_err(|_| P2pError::NetworkingError(NetworkingError::SocketWriteTimedOut))??;
+                .await;
+
+                // The message has left the node's egress queues, so its bytes are released
+                // from the node-wide egress budget (the backend accounted them when
+                // enqueuing the message; see `egress_byte_budget`). The bytes of a message
+                // that could not be written out are dropped along with the connection and
+                // released by the teardown accounting in `Backend::destroy_peer`.
+                if matches!(&write_result, Ok(Ok(()))) {
+                    egress_byte_budget.release(peer_id, message_bytes);
+                }
+
+                write_result.map_err(|_| {
+                    P2pError::NetworkingError(NetworkingError::SocketWriteTimedOut)
+                })??;
             }
             WriterCommand::Disconnect { reason } => {
                 log::debug!("Disconnection requested, the reason is {:?}", reason);

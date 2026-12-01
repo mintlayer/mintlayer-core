@@ -115,15 +115,22 @@ pub struct PeerBlockSyncManager<T: NetworkingService> {
     ///
     /// The purpose is to prevent bandwidth amplification (a tiny request yields a much
     /// larger response) and the associated egress memory growth caused by peers that spam
-    /// requests without reading the responses. The bucket starts full and its parameters
-    /// (`sync_serving_bucket_size`, `sync_serving_refill_rate`, `sync_serving_block_cost`
-    /// protocol config values) are generous enough for any honest peer. When the budget is
-    /// exhausted, serving is paced to the refill rate (see `acquire_serving_budget`)
-    /// instead of being refused, so that peers that honestly synchronize faster than the
-    /// refill rate are throttled rather than punished. Only a request whose serving weight
-    /// exceeds the whole bucket can never be served; it's refused with a ban score (see
-    /// `ProtocolError::SyncServingRateLimitExceeded`). Each served header costs one token;
-    /// each served block costs `sync_serving_block_cost` tokens.
+    /// requests without reading the responses. The bucket starts partially filled: with
+    /// one full request's worth of data (`max_request_blocks_count` blocks, i.e.
+    /// `max_request_blocks_count * sync_serving_block_cost` tokens, but never less than
+    /// the refill rate, and clamped to the bucket size), so that a freshly connected peer
+    /// can serve at most one full request instantly and cannot draw the whole bucket into
+    /// its egress queues without reading it. The remaining budget accrues over time at
+    /// `sync_serving_refill_rate` (the parameters `sync_serving_bucket_size`,
+    /// `sync_serving_refill_rate`, `sync_serving_block_cost` are protocol config values
+    /// that only tests modify, and they are generous enough for any honest peer). When
+    /// the budget is exhausted, serving is paced to the refill rate (see
+    /// `acquire_serving_budget`) instead of being refused, so that peers that honestly
+    /// synchronize faster than the refill rate are throttled rather than punished. Only a
+    /// request whose serving weight exceeds the whole bucket can never be served; it's
+    /// refused with a ban score (see `ProtocolError::SyncServingRateLimitExceeded`). Each
+    /// served header costs one token; each served block costs `sync_serving_block_cost`
+    /// tokens.
     sync_serve_rate_limiter: RateLimiter,
 }
 
@@ -191,10 +198,22 @@ where
             (*p2p_config.protocol_config.sync_serving_bucket_size).max(1);
         let sync_serving_refill_rate =
             (*p2p_config.protocol_config.sync_serving_refill_rate).max(1);
+        // The bucket starts partially filled: with one full request's worth of data at
+        // most (see the `sync_serve_rate_limiter` field docs), so that a freshly connected
+        // peer cannot instantly draw the whole bucket into its egress queues without
+        // reading it. The initial fill is never below the refill rate, so that the
+        // sustained serving rate is available to a fresh peer from the start (only the
+        // burst capacity above the refill rate has to be earned over time).
+        let one_request_serving_weight =
+            u32::try_from(*p2p_config.protocol_config.max_request_blocks_count)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(*p2p_config.protocol_config.sync_serving_block_cost)
+                .max(sync_serving_refill_rate);
+        let sync_serving_initial_tokens = sync_serving_bucket_size.min(one_request_serving_weight);
         let sync_serve_rate_limiter = RateLimiter::new(
             time_getter.get_time(),
             f64::from(sync_serving_refill_rate),
-            sync_serving_bucket_size,
+            sync_serving_initial_tokens,
             sync_serving_bucket_size,
         );
         Self {

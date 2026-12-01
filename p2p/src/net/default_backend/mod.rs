@@ -15,6 +15,7 @@
 
 pub mod backend;
 mod default_networking_service;
+mod egress_byte_budget;
 mod peer;
 pub mod types;
 
