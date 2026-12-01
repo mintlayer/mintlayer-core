@@ -98,6 +98,16 @@ pub trait BackendImpl: Send + Sync + 'static {
 
     /// Start a read-write transaction, borrowing `self` as mutable.
     fn transaction_rw(&mut self, size: Option<usize>) -> crate::Result<Self::TxRw<'_>>;
+
+    /// Compact the underlying storage, e.g. scrub the free pages of the underlying file, so
+    /// that the contents of deleted records cannot be recovered from it.
+    ///
+    /// Must not be called while a transaction on the same storage is active. The default
+    /// implementation does nothing, which is appropriate for backends that don't store the
+    /// data in files or don't support such an operation.
+    fn vacuum(&self) -> crate::Result<()> {
+        Ok(())
+    }
 }
 
 /// The "shared" storage backend type.

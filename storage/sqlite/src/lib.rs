@@ -418,6 +418,22 @@ impl backend::BackendImpl for SqliteImpl {
     fn transaction_rw(&mut self, _size: Option<usize>) -> storage_core::Result<Self::TxRw<'_>> {
         DbTx::start_transaction(self)
     }
+
+    fn vacuum(&self) -> storage_core::Result<()> {
+        let conn_lock = self.connection.lock().expect("poisoned mutex");
+
+        // VACUUM rewrites the database file from scratch, so the contents of deleted records
+        // can no longer be recovered from its free pages. The checkpoint truncates the
+        // write-ahead log file, if any (a no-op for the default rollback journal mode).
+        // Note: VACUUM fails if a transaction is active, so this must be called outside of
+        // any transaction (see the `BackendImpl::vacuum` documentation).
+        conn_lock
+            .connection
+            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(error::process_sqlite_error)?;
+
+        Ok(())
+    }
 }
 
 #[derive(Eq, PartialEq, Clone, Debug)]

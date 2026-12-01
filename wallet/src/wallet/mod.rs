@@ -1044,6 +1044,10 @@ where
         let seed_phrase = tx.del_seed_phrase().map_err(WalletError::from)?;
         tx.commit()?;
 
+        // Make sure the (zeroed and then deleted) seed phrase cannot be recovered from the
+        // free pages or the WAL of the wallet file.
+        self.db.vacuum().map_err(WalletError::from)?;
+
         Ok(seed_phrase)
     }
 

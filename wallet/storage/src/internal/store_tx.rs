@@ -940,7 +940,10 @@ impl<B: storage::Backend> WalletStorageWriteUnlocked for StoreTxRwUnlocked<'_, B
         // overwrite the old seed phrase
         self.set_seed_phrase(SerializableSeedPhrase::zero_seed_phrase())?;
         self.storage.get_mut::<db::DBSeedPhrase, _>().del(&SeedPhraseConstant {})?;
-        // TODO: probably will need to VACUUM the sqlite DB to make sure it is deleted
+        // Note: the old (zeroed) seed phrase may still be present in the free pages or the
+        // WAL of the storage file; VACUUM cannot run from within a transaction, so the
+        // caller is expected to run the backend vacuum after committing this transaction,
+        // see Wallet::delete_seed_phrase.
         Ok(phrase)
     }
 }
