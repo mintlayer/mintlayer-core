@@ -139,6 +139,20 @@ pub enum BlockProductionError {
 
     #[error("Task exited prematurely")]
     TaskExitedPrematurely,
+
+    #[error("Data for sealed epoch {0} is missing")]
+    SealedEpochDataMissing(u64),
+
+    #[error(
+        "Timestamp of the block at height {0} ({2}) is not greater than the timestamp of the previous block ({1})"
+    )]
+    BlockTimestampNotAfterPrevious(BlockHeight, BlockTimestamp, BlockTimestamp),
+
+    #[error("Too many heights in the timestamp search data: {0}")]
+    TimestampSearchDataTooManyHeights(usize),
+
+    #[error("Timestamp search data covers too many seconds in total: {0}")]
+    TimestampSearchDataTooManySeconds(u64),
 }
 
 pub const RECOVERABLE_MEMPOOL_ERROR_MSG: &str = "Blockprod recoverable mempool error";

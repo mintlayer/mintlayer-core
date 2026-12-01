@@ -60,6 +60,42 @@ const MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE: u64 = 20_000;
 /// a single request to consume an arbitrary amount of CPU time.
 const MAX_SECONDS_TO_CHECK_FOR_HEIGHT: u64 = 60 * 60;
 
+/// The maximum total number of seconds that the timestamp ranges of a single search may
+/// cover, across all heights.
+///
+/// This is the find-path counterpart of the two caps above, which are enforced when the
+/// search data is collected: the search data may cross a process boundary (it is serialized
+/// for the wallet RPC), so the find path cannot assume that the data it receives obeys the
+/// collect-side caps, and decoded data with oversized ranges would otherwise make the search
+/// iterate an arbitrary number of timestamps. The cap equals the largest total that the
+/// collect path can produce for capped requests (the height range cap times the per-height
+/// seconds cap), so it also covers legitimate searches where the range between two
+/// consecutive block timestamps exceeds MAX_SECONDS_TO_CHECK_FOR_HEIGHT, which is possible
+/// with `check_all_timestamps_between_blocks` when the chain had a long gap between blocks.
+const MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS: u64 =
+    MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE * MAX_SECONDS_TO_CHECK_FOR_HEIGHT;
+
+/// The number of seconds to check between the timestamps of two consecutive blocks,
+/// exclusive on both ends. Valid blocks must have strictly increasing timestamps, so a
+/// violation indicates corrupted chainstate data; it must be reported as an error rather
+/// than assumed away, and certainly not turned into a panic under the chainstate lock.
+fn seconds_between_blocks(
+    block_height: BlockHeight,
+    prev_block_timestamp: BlockTimestamp,
+    block_timestamp: BlockTimestamp,
+) -> Result<u64, BlockProductionError> {
+    ensure!(
+        block_timestamp > prev_block_timestamp,
+        BlockProductionError::BlockTimestampNotAfterPrevious(
+            block_height,
+            prev_block_timestamp,
+            block_timestamp
+        )
+    );
+
+    Ok(block_timestamp.as_int_seconds() - prev_block_timestamp.as_int_seconds() - 1)
+}
+
 #[derive(Debug, Clone, Encode, Decode, PartialEq, Eq)]
 struct SearchDataForHeight {
     block_height: BlockHeight,
@@ -205,10 +241,11 @@ impl TimestampSearchData {
                         if cur_height == max_height || !check_all_timestamps_between_blocks {
                             seconds_to_check_for_height
                         } else {
-                            assert!(block_index.block_timestamp() > prev_block_timestamp);
-                            block_index.block_timestamp().as_int_seconds()
-                                - prev_block_timestamp.as_int_seconds()
-                                - 1
+                            seconds_between_blocks(
+                                cur_height,
+                                prev_block_timestamp,
+                                block_index.block_timestamp(),
+                            )?
                         };
 
                     block_index_from_last_iter = Some((cur_height, block_index));
@@ -354,6 +391,10 @@ pub async fn find_timestamps_for_staking(
     secret_input_data: PoSTimestampSearchInputData,
     search_data: TimestampSearchData,
 ) -> Result<BTreeMap<BlockHeight, Vec<BlockTimestamp>>, BlockProductionError> {
+    // The search data may have crossed a process boundary, so the collect-side caps cannot
+    // be assumed to hold; re-check them before spending time on the search.
+    validate_timestamp_search_data(&search_data)?;
+
     let task_join_result = tokio_spawn_blocking(
         move || find_timestamps_for_staking_impl(&search_data, &secret_input_data),
         "find_timestamps_for_staking",
@@ -476,6 +517,35 @@ type PrecomputedHashes = BTreeMap<
     ),
     Uint256,
 >;
+
+/// Re-check the collect-side caps on the search data before searching through it.
+///
+/// The number of heights is bounded by the collect-side height range cap and the total
+/// number of seconds covered by the timestamp ranges of all heights is bounded by
+/// MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS; see its description for why this cannot be assumed.
+fn validate_timestamp_search_data(
+    search_data: &TimestampSearchData,
+) -> Result<(), BlockProductionError> {
+    ensure!(
+        search_data.data.len() as u64 <= MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE,
+        BlockProductionError::TimestampSearchDataTooManyHeights(search_data.data.len())
+    );
+
+    let total_seconds = search_data.data.iter().fold(0u64, |acc, item| {
+        acc.saturating_add(
+            item.max_timestamp
+                .as_int_seconds()
+                .saturating_sub(item.min_timestamp.as_int_seconds()),
+        )
+    });
+
+    ensure!(
+        total_seconds <= MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS,
+        BlockProductionError::TimestampSearchDataTooManySeconds(total_seconds)
+    );
+
+    Ok(())
+}
 
 fn find_timestamps(
     search_data: &SearchDataForHeight,

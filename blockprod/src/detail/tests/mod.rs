@@ -16,4 +16,5 @@
 mod collect_transactions;
 mod process_block_with_custom_id;
 mod produce_block;
+mod solver_orphan;
 mod stop_jobs;

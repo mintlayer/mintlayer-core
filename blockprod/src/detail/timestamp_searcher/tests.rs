@@ -915,3 +915,188 @@ mod search_height_range {
         );
     }
 }
+
+mod seconds_between_blocks {
+    use common::{chain::block::timestamp::BlockTimestamp, primitives::BlockHeight};
+
+    use crate::detail::timestamp_searcher::seconds_between_blocks;
+
+    use super::*;
+
+    // A valid chain has strictly increasing block timestamps, so the collect path can rely
+    // on this: a violation indicates corrupted chainstate data and must be reported as an
+    // error, rather than assumed away with an assert that would abort the node.
+    #[test]
+    fn increasing_timestamps_are_accepted() {
+        let prev = BlockTimestamp::from_int_seconds(1000);
+        let cur = BlockTimestamp::from_int_seconds(1003);
+
+        assert_eq!(
+            seconds_between_blocks(BlockHeight::new(10), prev, cur).unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn non_increasing_timestamps_are_rejected() {
+        let prev = BlockTimestamp::from_int_seconds(1000);
+        let height = BlockHeight::new(10);
+
+        // Equal timestamps.
+        assert_eq!(
+            seconds_between_blocks(height, prev, prev).unwrap_err(),
+            BlockProductionError::BlockTimestampNotAfterPrevious(height, prev, prev)
+        );
+
+        // Decreasing timestamps.
+        let cur = BlockTimestamp::from_int_seconds(999);
+        assert_eq!(
+            seconds_between_blocks(height, prev, cur).unwrap_err(),
+            BlockProductionError::BlockTimestampNotAfterPrevious(height, prev, cur)
+        );
+    }
+}
+
+mod find_path_bounds {
+    use chainstate::NonZeroPoolBalances;
+    use chainstate_types::pos_randomness::PoSRandomness;
+    use common::{
+        Uint256,
+        chain::{PoSConsensusVersion, PoolId, block::timestamp::BlockTimestamp},
+        primitives::{Amount, BlockHeight, H256},
+    };
+    use consensus::PoSTimestampSearchInputData;
+    use crypto::vrf::{VRFKeyKind, VRFPrivateKey};
+
+    use crate::{
+        detail::timestamp_searcher::{
+            MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS, validate_timestamp_search_data,
+        },
+        find_timestamps_for_staking,
+    };
+
+    use super::*;
+
+    fn make_search_data_item(min_timestamp: u64, max_timestamp: u64) -> SearchDataForHeight {
+        SearchDataForHeight {
+            block_height: BlockHeight::new(1),
+            sealed_epoch_randomness: PoSRandomness::new(H256::zero()),
+            epoch_index: 0,
+            target_required: Uint256::from_u64(1).into(),
+            min_timestamp: BlockTimestamp::from_int_seconds(min_timestamp),
+            max_timestamp: BlockTimestamp::from_int_seconds(max_timestamp),
+            pool_balances: NonZeroPoolBalances::new(
+                Amount::from_atoms(1000),
+                Amount::from_atoms(1000),
+            )
+            .unwrap(),
+            consensus_version: PoSConsensusVersion::V1,
+        }
+    }
+
+    fn make_search_data(data: Vec<SearchDataForHeight>) -> TimestampSearchData {
+        TimestampSearchData {
+            data,
+            final_supply: Amount::from_atoms(1_000_000),
+            assume_distinct_timestamps: false,
+        }
+    }
+
+    fn make_secret_input_data(rng: &mut impl CryptoRng) -> PoSTimestampSearchInputData {
+        let (vrf_sk, _) = VRFPrivateKey::new_from_rng(rng, VRFKeyKind::Schnorrkel);
+        PoSTimestampSearchInputData::new(PoolId::new(H256::zero()), vrf_sk)
+    }
+
+    // The find path must re-check the collect-side caps, since the search data may cross a
+    // process boundary: decoded data with more heights than the collect-side height range
+    // cap allows must be rejected instead of searched through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn too_many_heights_are_rejected() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+
+        let search_data = make_search_data(
+            (0..=MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE)
+                .map(|i| make_search_data_item(1000 + i, 1001 + i))
+                .collect(),
+        );
+
+        let err = find_timestamps_for_staking(make_secret_input_data(&mut rng), search_data)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BlockProductionError::TimestampSearchDataTooManyHeights(
+                (MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE + 1) as usize
+            )
+        );
+    }
+
+    // Decoded data with timestamp ranges far beyond anything the collect path can produce
+    // must be rejected, otherwise the search would iterate an arbitrary number of seconds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_total_seconds_are_rejected() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+
+        let search_data = make_search_data(vec![make_search_data_item(0, u64::MAX)]);
+
+        let err = find_timestamps_for_staking(make_secret_input_data(&mut rng), search_data)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BlockProductionError::TimestampSearchDataTooManySeconds(u64::MAX)
+        );
+    }
+
+    // Data within the caps must pass the validation and be searched normally.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn data_within_the_caps_is_accepted() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+
+        let search_data = make_search_data(vec![
+            make_search_data_item(1000, 1001),
+            make_search_data_item(2000, 2001),
+        ]);
+
+        let timestamps = find_timestamps_for_staking(make_secret_input_data(&mut rng), search_data)
+            .await
+            .unwrap();
+        assert!(timestamps.is_empty());
+    }
+
+    // The height count cap is inclusive, matching the collect-side height range cap: the
+    // collect path can produce at most MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE heights.
+    #[test]
+    fn height_count_cap_boundary() {
+        let data_at_cap = (0..MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE)
+            .map(|i| make_search_data_item(1000 + i, 1001 + i))
+            .collect();
+        assert!(validate_timestamp_search_data(&make_search_data(data_at_cap)).is_ok());
+
+        let data_over_cap = (0..=MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE)
+            .map(|i| make_search_data_item(1000 + i, 1001 + i))
+            .collect();
+        assert_eq!(
+            validate_timestamp_search_data(&make_search_data(data_over_cap)).unwrap_err(),
+            BlockProductionError::TimestampSearchDataTooManyHeights(
+                (MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE + 1) as usize
+            )
+        );
+    }
+
+    // The total seconds cap is inclusive; the collect path can produce exactly this much
+    // work for capped requests, but no more.
+    #[test]
+    fn total_seconds_cap_boundary() {
+        let data_at_cap = vec![make_search_data_item(0, MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS)];
+        assert!(validate_timestamp_search_data(&make_search_data(data_at_cap)).is_ok());
+
+        let data_over_cap = vec![make_search_data_item(0, MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS + 1)];
+        assert_eq!(
+            validate_timestamp_search_data(&make_search_data(data_over_cap)).unwrap_err(),
+            BlockProductionError::TimestampSearchDataTooManySeconds(
+                MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS + 1
+            )
+        );
+    }
+}
