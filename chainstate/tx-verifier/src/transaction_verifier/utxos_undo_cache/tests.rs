@@ -937,3 +937,31 @@ fn connect_disconnect_connect_for_mempool(#[case] seed: Seed) {
     let consumed_derived_verifier = derived_verifier.consume().unwrap();
     flush::flush_to_storage(&mut base_verifier, consumed_derived_verifier).unwrap();
 }
+
+#[test]
+fn take_tx_undo_on_erased_cache_state_errors() {
+    // A cache entry in the `Erase` state means the block was fully disconnected; asking for
+    // its undo data must produce the same typed error as an absent record (driving the
+    // mempool's refresh-on-disconnect-failure recovery) instead of a panic.
+    let tx_id: Id<Transaction> = H256::zero().into();
+    let mut cache = UtxosBlockUndoCache::new_for_test(BTreeMap::from([(
+        TransactionSource::Mempool,
+        CachedOperation::Erase,
+    )]));
+
+    let fetch_block_undo = |tx_source: TransactionSource| -> Result<
+        Option<CachedUtxosBlockUndo>,
+        ConnectTransactionError,
+    > {
+        assert_eq!(tx_source, TransactionSource::Mempool);
+        Ok(None)
+    };
+
+    let res = cache.take_tx_undo(&TransactionSource::Mempool, &tx_id, fetch_block_undo);
+    assert_eq!(
+        res,
+        Err(ConnectTransactionError::MissingBlockUndo(
+            TransactionSource::Mempool
+        ))
+    );
+}

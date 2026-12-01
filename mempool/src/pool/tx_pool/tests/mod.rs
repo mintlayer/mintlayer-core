@@ -47,6 +47,7 @@ mod expiry;
 mod reorg;
 mod replacement;
 mod tx_ids_by_score_and_ancestry;
+mod undo_data;
 pub mod utils;
 
 use self::utils::*;

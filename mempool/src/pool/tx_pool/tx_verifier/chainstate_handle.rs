@@ -20,6 +20,7 @@ use chainstate::{
     chainstate_interface::ChainstateInterface,
     tx_verifier::{
         TransactionSource, TransactionVerifierStorageRef,
+        error::ConnectTransactionError,
         transaction_verifier::{CachedBlockUndo, CachedUtxosBlockUndo},
     },
 };
@@ -51,6 +52,10 @@ pub enum Error {
     Chainstate(#[from] ChainstateError),
     #[error("Subsystem error: {0}")]
     Subsystem(#[from] subsystem::error::CallError),
+    #[error(
+        "Undo data for transaction source {0:?} is not served by the mempool's chainstate handle"
+    )]
+    UnsupportedUndoDataSource(TransactionSource),
 }
 
 impl From<pos_accounting::Error> for Error {
@@ -88,6 +93,9 @@ impl From<Error> for crate::error::TxValidationError {
         match e {
             Error::Chainstate(e) => e.into(),
             Error::Subsystem(e) => e.into(),
+            Error::UnsupportedUndoDataSource(_) => {
+                ConnectTransactionError::UndoFetchFailure.into()
+            }
         }
     }
 }
@@ -240,9 +248,13 @@ impl TransactionVerifierStorageRef for ChainstateHandle {
 
     fn get_undo_data(
         &self,
-        _source: TransactionSource,
+        source: TransactionSource,
     ) -> Result<Option<CachedUtxosBlockUndo>, Error> {
-        panic!("Mempool should not undo stuff in chainstate")
+        // The mempool never persists undo data in the chainstate store. Report the miss as
+        // a typed error instead of panicking, so a store/verifier disagreement during
+        // transaction disconnection surfaces through the caller's recovery path (a full
+        // mempool refresh) instead of aborting the node.
+        Err(Error::UnsupportedUndoDataSource(source))
     }
 
     fn get_gen_block_index(
@@ -267,6 +279,8 @@ impl TransactionVerifierStorageRef for ChainstateHandle {
                 // TODO Handle this properly. This is a consequence of the error being
                 // `storage_result::Error` rather than `Self::Error`.
                 Error::Subsystem(_) => panic!("subsystem failure"),
+                // Only ever produced by `get_undo_data`, never by this call.
+                Error::UnsupportedUndoDataSource(_) => panic!("unexpected non-storage error"),
             })
     }
 
