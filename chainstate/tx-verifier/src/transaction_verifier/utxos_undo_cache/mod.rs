@@ -162,9 +162,12 @@ impl UtxosBlockUndoCache {
                 .ok_or(ConnectTransactionError::MissingBlockUndo(*tx_source))?,
             Entry::Occupied(entry) => match entry.get() {
                 CachedOperation::Write(undo) | CachedOperation::Read(undo) => undo.clone(),
-                CachedOperation::Erase => panic!(
-                    "Attempt to undo utxo in a transaction for a block that has been fully disconnected."
-                ),
+                // A fully disconnected block must not be undone again. Report the miss the
+                // same way as an absent undo record instead of panicking, so callers with a
+                // recovery path (such as the mempool's eviction fallback) can engage it.
+                CachedOperation::Erase => {
+                    return Err(ConnectTransactionError::MissingBlockUndo(*tx_source));
+                }
             },
         };
 

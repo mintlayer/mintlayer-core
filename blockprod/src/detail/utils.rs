@@ -145,13 +145,23 @@ pub fn get_sealed_epoch_randomness_from_sealed_epoch_index<CS: ChainstateInterfa
     chainstate: &CS,
     sealed_epoch_index: Option<u64>,
 ) -> Result<PoSRandomness, BlockProductionError> {
-    let sealed_epoch_randomness = sealed_epoch_index
-        .map(|index| get_epoch_data(chainstate, index))
-        .transpose()?
-        .flatten()
-        .map_or(PoSRandomness::at_genesis(chain_config), |epoch_data| {
+    // Note: when there is no sealed epoch yet (`None`), the randomness at genesis is the
+    // correct value to use; it is the same value that the validator side uses in this case
+    // (see `randomness_of_sealed_epoch` in the consensus module). However, if the sealed
+    // epoch index is known but its data is missing, there is no correct randomness to fall
+    // back to, so the producer (block production and the timestamp search feeding it) is
+    // refused instead of silently staking with the wrong randomness. The validator side is
+    // deliberately left unchanged: the acceptance of already produced blocks is
+    // consensus-visible and must not be affected by this error handling.
+    let sealed_epoch_randomness = match sealed_epoch_index {
+        None => PoSRandomness::at_genesis(chain_config),
+        Some(sealed_epoch_index) => {
+            let epoch_data = get_epoch_data(chainstate, sealed_epoch_index)?.ok_or(
+                BlockProductionError::SealedEpochDataMissing(sealed_epoch_index),
+            )?;
             *epoch_data.randomness()
-        });
+        }
+    };
     Ok(sealed_epoch_randomness)
 }
 
@@ -320,4 +330,55 @@ pub async fn collect_transactions(
         .map(|returned_accumulator| returned_accumulator.transactions().to_vec());
 
     Ok(transactions)
+}
+
+#[cfg(test)]
+mod tests {
+    use chainstate_test_framework::TestFramework;
+    use chainstate_types::pos_randomness::PoSRandomness;
+    use test_utils::random::{Seed, make_seedable_rng};
+
+    use super::*;
+
+    // When no epoch has been sealed yet, the randomness at genesis is the correct value to
+    // use; it is the same value that the validator side uses in this case.
+    #[test]
+    fn missing_sealed_epoch_index_yields_genesis_randomness() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+        let tf = TestFramework::builder(&mut rng).build();
+
+        let randomness = get_sealed_epoch_randomness_from_sealed_epoch_index(
+            tf.chain_config(),
+            &tf.chainstate,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(randomness, PoSRandomness::at_genesis(tf.chain_config()));
+    }
+
+    // A known sealed epoch index with missing epoch data must be an error, not a silent
+    // fallback to the genesis randomness; otherwise the producer could stake with the wrong
+    // randomness. The validator side is unchanged by this.
+    #[test]
+    fn missing_sealed_epoch_data_is_an_error() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+        let tf = TestFramework::builder(&mut rng).build();
+
+        // An arbitrary epoch index whose data is guaranteed to be absent on a chain
+        // consisting of the genesis block only.
+        let sealed_epoch_index = 1_000_000;
+
+        let err = get_sealed_epoch_randomness_from_sealed_epoch_index(
+            tf.chain_config(),
+            &tf.chainstate,
+            Some(sealed_epoch_index),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            BlockProductionError::SealedEpochDataMissing(sealed_epoch_index)
+        );
+    }
 }

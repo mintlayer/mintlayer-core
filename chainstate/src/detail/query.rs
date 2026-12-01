@@ -116,12 +116,14 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
                 Some(get_block_id) => {
                     match get_block_id.classify(self.chainstate_ref.chain_config()) {
                         common::chain::GenBlockId::Genesis(_) => {
-                            panic!("genesis block received at non-zero height {from}")
+                            return Err(PropertyQueryError::InvariantErrorGenesisAtNonZeroHeight(
+                                from,
+                            ));
                         }
                         common::chain::GenBlockId::Block(block_id) => {
-                            let block = self.get_block(&block_id)?.unwrap_or_else(|| {
-                                panic!("can't find block {block_id} at height {from}")
-                            });
+                            let block = self
+                                .get_block(&block_id)?
+                                .ok_or(PropertyQueryError::BlockNotFound(block_id))?;
                             res.push(block);
                         }
                     }
@@ -579,5 +581,92 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
         };
 
         Ok(info)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use chainstate_storage::mock::MockStoreTxRo;
+    use common::chain::config::Builder as ConfigBuilder;
+    use common::{primitives::H256, time_getter::TimeGetter};
+    use mockall::predicate::eq;
+
+    use crate::{
+        ChainstateConfig, detail::tx_verification_strategy::DefaultTransactionVerificationStrategy,
+    };
+
+    fn make_query<'a>(
+        chain_config: &'a common::chain::config::ChainConfig,
+        chainstate_config: &'a ChainstateConfig,
+        strategy: &'a DefaultTransactionVerificationStrategy,
+        time_getter: &'a TimeGetter,
+        db: MockStoreTxRo,
+    ) -> ChainstateQuery<'a, MockStoreTxRo, DefaultTransactionVerificationStrategy> {
+        let chainstate_ref = chainstateref::ChainstateRef::new_ro(
+            chain_config,
+            chainstate_config,
+            strategy,
+            db,
+            time_getter,
+        );
+        ChainstateQuery::new(chainstate_ref)
+    }
+
+    #[test]
+    fn mainchain_blocks_error_on_genesis_at_nonzero_height() {
+        let chain_config = Arc::new(ConfigBuilder::test_chain().build());
+        let mut db = MockStoreTxRo::new();
+        db.expect_get_block_id_by_height()
+            .times(1)
+            .with(eq(BlockHeight::new(1)))
+            .return_const(Ok(Some(chain_config.genesis_block_id())));
+
+        let chainstate_config = ChainstateConfig::default();
+        let strategy = DefaultTransactionVerificationStrategy::new();
+        let time_getter = TimeGetter::default();
+        let query = make_query(
+            &chain_config,
+            &chainstate_config,
+            &strategy,
+            &time_getter,
+            db,
+        );
+
+        let res = query.get_mainchain_blocks(BlockHeight::new(1), 10);
+        assert_eq!(
+            res,
+            Err(PropertyQueryError::InvariantErrorGenesisAtNonZeroHeight(
+                BlockHeight::new(1)
+            ))
+        );
+    }
+
+    #[test]
+    fn mainchain_blocks_error_on_missing_block_body() {
+        let chain_config = Arc::new(ConfigBuilder::test_chain().build());
+        let block_id = Id::<Block>::new(H256::zero());
+        let mut db = MockStoreTxRo::new();
+        db.expect_get_block_id_by_height()
+            .times(1)
+            .with(eq(BlockHeight::new(1)))
+            .return_const(Ok(Some(block_id.into())));
+        db.expect_get_block().times(1).with(eq(block_id)).return_const(Ok(None));
+
+        let chainstate_config = ChainstateConfig::default();
+        let strategy = DefaultTransactionVerificationStrategy::new();
+        let time_getter = TimeGetter::default();
+        let query = make_query(
+            &chain_config,
+            &chainstate_config,
+            &strategy,
+            &time_getter,
+            db,
+        );
+
+        let res = query.get_mainchain_blocks(BlockHeight::new(1), 10);
+        assert_eq!(res, Err(PropertyQueryError::BlockNotFound(block_id)));
     }
 }

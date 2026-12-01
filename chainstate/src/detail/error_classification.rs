@@ -451,9 +451,9 @@ impl BlockProcessingErrorClassification for PropertyQueryError {
             | PropertyQueryError::InvalidBlockHeightRange { .. }
             | PropertyQueryError::UnsupportedTokenV0InOrder(_)
             | PropertyQueryError::TokenInfoMissing(_)
-            | PropertyQueryError::InvariantErrorLocatorDistancesWrongOrder => {
-                BlockProcessingErrorClass::General
-            }
+            | PropertyQueryError::InvariantErrorLocatorDistancesWrongOrder
+            | PropertyQueryError::InvariantErrorGenesisAtNonZeroHeight(_)
+            | PropertyQueryError::EmptyTimestampWindow => BlockProcessingErrorClass::General,
             // Note: these errors are strange - sometimes they don't look like General, judging
             // by the code that uses them. But other times some of them seem to just wrap storage
             // errors.
@@ -666,7 +666,9 @@ impl BlockProcessingErrorClassification for ConsensusPoSError {
             | ConsensusPoSError::FailedToCalculateCappedBalance
             | ConsensusPoSError::InvalidOutputTypeInStakeKernel(_)
             | ConsensusPoSError::PoolIdsInKernelUtxoAndPoSDataMismatch { .. }
-            | ConsensusPoSError::KernelWitnessesAndInputsCountMismatch { .. } => {
+            | ConsensusPoSError::KernelWitnessesAndInputsCountMismatch { .. }
+            | ConsensusPoSError::PrevBlockConsensusNotPoS(_)
+            | ConsensusPoSError::PrevBlockConsensusDataNotPoS(_) => {
                 BlockProcessingErrorClass::BadBlock
             }
 

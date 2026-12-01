@@ -161,6 +161,10 @@ impl MempoolRpcServer for super::MempoolHandle {
         tx: HexEncoded<SignedTransaction>,
         options: TxOptionsOverrides,
     ) -> rpc::RpcResult<()> {
+        // The documented-but-unimplemented Trusted policy is rejected at the boundary
+        // instead of silently applying the standard checks.
+        rpc::handle_result::<_, (), _>(options.reject_unsupported_trust_policy())?;
+
         let origin = LocalTxOrigin::Mempool;
         let options = TxOptions::default_for(origin.into()).with_overrides(options);
         let res = self

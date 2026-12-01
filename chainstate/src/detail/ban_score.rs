@@ -481,6 +481,8 @@ impl BanScore for ConsensusPoSError {
             ConsensusPoSError::InvalidOutputTypeInStakeKernel(_) => 100,
             ConsensusPoSError::PoolIdsInKernelUtxoAndPoSDataMismatch { .. } => 100,
             ConsensusPoSError::KernelWitnessesAndInputsCountMismatch { .. } => 100,
+            ConsensusPoSError::PrevBlockConsensusNotPoS(_) => 100,
+            ConsensusPoSError::PrevBlockConsensusDataNotPoS(_) => 100,
         }
     }
 }

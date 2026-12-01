@@ -20,8 +20,9 @@ use std::borrow::Cow;
 use crate::schema;
 use serialization::{EncodeLike, encoded::Encoded};
 use storage_core::{
-    Backend, DbMapId,
+    Backend, DbMapId, Error,
     backend::{self, ReadOps},
+    error::Fatal,
 };
 
 /// Map high-level transaction type to the backend-specific implementation type
@@ -39,13 +40,24 @@ impl<'tx, B: Backend, Sch> TxImpl for super::TransactionRw<'tx, B, Sch> {
 }
 
 /// Get a value from the database backend as a SCALE-encoded object
+///
+/// The stored bytes are verified to be a decodable value of `DbMap::Value`, so a corrupted
+/// (undecodable) row is reported as a database-corruption error instead of aborting the
+/// process when the caller decodes the value later.
 #[allow(clippy::type_complexity)]
 pub fn get<DbMap: schema::DbMap, Tx: ReadOps, K: EncodeLike<DbMap::Key>>(
     dbtx: &Tx,
     map_id: DbMapId,
     key: K,
 ) -> crate::Result<Option<Encoded<Cow<'_, [u8]>, DbMap::Value>>> {
-    key.using_encoded(|key| dbtx.get(map_id, key).map(|x| x.map(Encoded::from_bytes_unchecked)))
+    key.using_encoded(|key| {
+        dbtx.get(map_id, key).and_then(|x| {
+            x.map(|bytes| {
+                Encoded::from_bytes(bytes).map_err(|_| Error::Fatal(Fatal::DatabaseCorrupted))
+            })
+            .transpose()
+        })
+    })
 }
 
 /// Iterator over DB map entries

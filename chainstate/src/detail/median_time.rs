@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use chainstate_types::BlockIndexHandle;
+use chainstate_types::{BlockIndexHandle, PropertyQueryError};
 use itertools::Itertools;
 
 use common::{
@@ -29,18 +29,49 @@ pub const MEDIAN_TIME_SPAN: usize = 11;
 pub fn calculate_median_time_past<H: BlockIndexHandle>(
     block_index_handle: &H,
     starting_block: &Id<GenBlock>,
-) -> BlockTimestamp {
+) -> Result<BlockTimestamp, PropertyQueryError> {
     let iter = BlockIndexHistoryIterator::new(*starting_block, block_index_handle);
     calculate_median_time_past_from_blocktimestamps(iter.map(|bi| bi.block_timestamp()))
 }
 
-#[must_use]
+/// Calculate the median of up to [MEDIAN_TIME_SPAN] most recent block timestamps.
+///
+/// Returns an error for an empty window (e.g. a starting block that does not exist or a
+/// corrupted history) instead of aborting the caller.
 pub fn calculate_median_time_past_from_blocktimestamps<I: Iterator<Item = BlockTimestamp>>(
     blocktimestamps: I,
-) -> BlockTimestamp {
+) -> Result<BlockTimestamp, PropertyQueryError> {
     let time_values = blocktimestamps.take(MEDIAN_TIME_SPAN).sorted().collect::<Vec<_>>();
 
-    time_values[time_values.len() / 2]
+    time_values
+        .get(time_values.len() / 2)
+        .copied()
+        .ok_or(PropertyQueryError::EmptyTimestampWindow)
+}
+
+#[cfg(test)]
+mod empty_window_tests {
+    use super::*;
+
+    #[test]
+    fn empty_timestamp_window_yields_typed_error() {
+        // An empty window (e.g. a starting block that does not exist) must produce an error,
+        // not an index-out-of-bounds abort.
+        let empty: Vec<BlockTimestamp> = Vec::new();
+        assert_eq!(
+            calculate_median_time_past_from_blocktimestamps(empty.into_iter()),
+            Err(PropertyQueryError::EmptyTimestampWindow)
+        );
+    }
+
+    #[test]
+    fn single_timestamp_window_yields_the_timestamp() {
+        let window = [BlockTimestamp::from_int_seconds(42)];
+        assert_eq!(
+            calculate_median_time_past_from_blocktimestamps(window.into_iter()),
+            Ok(BlockTimestamp::from_int_seconds(42))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -141,7 +172,8 @@ mod test {
                 let median = calculate_median_time_past(
                     &chainstate_ref,
                     &chainstate.chain_config.genesis_block_id(),
-                );
+                )
+                .unwrap();
                 assert_eq!(median, chainstate.chain_config.genesis_block().timestamp());
             }
 
@@ -150,7 +182,8 @@ mod test {
                 // up to the median span
                 let chainstate_ref = chainstate.make_db_tx_ro().unwrap();
                 let median =
-                    calculate_median_time_past(&chainstate_ref, &blocks[n].get_id().into());
+                    calculate_median_time_past(&chainstate_ref, &blocks[n].get_id().into())
+                        .unwrap();
                 assert_eq!(median, blocks[n / 2].timestamp());
             }
 
@@ -159,7 +192,8 @@ mod test {
                 // starting from the median span
                 let chainstate_ref = chainstate.make_db_tx_ro().unwrap();
                 let median =
-                    calculate_median_time_past(&chainstate_ref, &blocks[n].get_id().into());
+                    calculate_median_time_past(&chainstate_ref, &blocks[n].get_id().into())
+                        .unwrap();
                 assert_eq!(median, blocks[n - MEDIAN_TIME_SPAN / 2].timestamp());
             }
         });
@@ -225,42 +259,48 @@ mod test {
                 let median = calculate_median_time_past(
                     &chainstate_ref,
                     &chainstate.chain_config.genesis_block_id(),
-                );
+                )
+                .unwrap();
                 assert_eq!(median, chainstate.chain_config.genesis_block().timestamp());
             }
 
             {
                 // median time for block of height 1
                 let chainstate_ref = chainstate.make_db_tx_ro().unwrap();
-                let median = calculate_median_time_past(&chainstate_ref, &block1.get_id().into());
+                let median =
+                    calculate_median_time_past(&chainstate_ref, &block1.get_id().into()).unwrap();
                 assert_eq!(median, BlockTimestamp::from_int_seconds(block1_time));
             }
 
             {
                 // median time for block of height 2
                 let chainstate_ref = chainstate.make_db_tx_ro().unwrap();
-                let median = calculate_median_time_past(&chainstate_ref, &block2.get_id().into());
+                let median =
+                    calculate_median_time_past(&chainstate_ref, &block2.get_id().into()).unwrap();
                 assert_eq!(median, BlockTimestamp::from_int_seconds(block1_time));
             }
 
             {
                 // median time for block of height 3
                 let chainstate_ref = chainstate.make_db_tx_ro().unwrap();
-                let median = calculate_median_time_past(&chainstate_ref, &block3.get_id().into());
+                let median =
+                    calculate_median_time_past(&chainstate_ref, &block3.get_id().into()).unwrap();
                 assert_eq!(median, BlockTimestamp::from_int_seconds(block3_time));
             }
 
             {
                 // median time for block of height 4
                 let chainstate_ref = chainstate.make_db_tx_ro().unwrap();
-                let median = calculate_median_time_past(&chainstate_ref, &block4.get_id().into());
+                let median =
+                    calculate_median_time_past(&chainstate_ref, &block4.get_id().into()).unwrap();
                 assert_eq!(median, BlockTimestamp::from_int_seconds(block3_time));
             }
 
             {
                 // median time for block of height 5
                 let chainstate_ref = chainstate.make_db_tx_ro().unwrap();
-                let median = calculate_median_time_past(&chainstate_ref, &block5.get_id().into());
+                let median =
+                    calculate_median_time_past(&chainstate_ref, &block5.get_id().into()).unwrap();
                 assert_eq!(median, BlockTimestamp::from_int_seconds(block5_time));
             }
         });

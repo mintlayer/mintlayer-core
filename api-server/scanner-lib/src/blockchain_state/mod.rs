@@ -29,7 +29,7 @@ use api_server_common::storage::storage_api::{
 };
 use api_server_common::streaming::{STREAM_EVENTS_RETENTION_COUNT, StreamEvent, StreamEventId};
 use chainstate::{
-    calculate_median_time_past_from_blocktimestamps,
+    PropertyQueryError, calculate_median_time_past_from_blocktimestamps,
     constraints_value_accumulator::{AccumulatedFee, ConstrainedValueAccumulator},
 };
 use common::{
@@ -71,6 +71,8 @@ pub enum BlockchainStateError {
     PosAccountingError(#[from] PosError),
     #[error("Order accounting error: {0}")]
     OrderAccountingError(#[from] OrderAlreadyFrozenError),
+    #[error("Blockchain property query error: {0}")]
+    BlockchainQueryError(#[from] PropertyQueryError),
     /// The trusted fee list supplied alongside a block batch does not align
     /// with the batch; scanning is aborted instead of indexing partial data.
     #[error("Trusted fee count mismatch: {fee_count} fee entries for {block_count} blocks")]
@@ -464,7 +466,7 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                 let medians = previous_and_new_median_time_from_window(
                     &mut median_time_window,
                     block_timestamp,
-                );
+                )?;
 
                 update_locked_amounts_for_current_block(
                     &mut db_tx,
@@ -1131,14 +1133,14 @@ async fn update_locked_amounts_for_current_block<T: ApiServerStorageWrite>(
 fn previous_and_new_median_time_from_window(
     window: &mut Vec<BlockTimestamp>,
     block_timestamp: BlockTimestamp,
-) -> (BlockTimestamp, BlockTimestamp) {
+) -> Result<(BlockTimestamp, BlockTimestamp), PropertyQueryError> {
     let previous_median_time =
-        calculate_median_time_past_from_blocktimestamps(window.iter().copied());
+        calculate_median_time_past_from_blocktimestamps(window.iter().copied())?;
     window.insert(0, block_timestamp);
     window.truncate(chainstate::MEDIAN_TIME_SPAN);
-    let new_median_time = calculate_median_time_past_from_blocktimestamps(window.iter().copied());
+    let new_median_time = calculate_median_time_past_from_blocktimestamps(window.iter().copied())?;
 
-    (previous_median_time, new_median_time)
+    Ok((previous_median_time, new_median_time))
 }
 
 async fn disconnect_tables_above_height<T: ApiServerStorageWrite>(
@@ -4001,12 +4003,14 @@ mod median_window_tests {
             // From-scratch mirror of the per-block db query: the previous
             // median covers the history BEFORE this block; the new median
             // covers it after inserting this block at the front.
-            let previous = calculate_median_time_past_from_blocktimestamps(history.iter().copied());
+            let previous =
+                calculate_median_time_past_from_blocktimestamps(history.iter().copied()).unwrap();
             history.insert(0, timestamp);
-            let new = calculate_median_time_past_from_blocktimestamps(history.iter().copied());
+            let new =
+                calculate_median_time_past_from_blocktimestamps(history.iter().copied()).unwrap();
 
             let (rolled_previous, rolled_new) =
-                previous_and_new_median_time_from_window(&mut window, timestamp);
+                previous_and_new_median_time_from_window(&mut window, timestamp).unwrap();
 
             assert_eq!(rolled_previous, previous, "step {step}: previous median");
             assert_eq!(rolled_new, new, "step {step}: new median");

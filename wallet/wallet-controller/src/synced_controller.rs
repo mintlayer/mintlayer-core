@@ -1300,9 +1300,9 @@ where
         let ask_currency_decimals = match order_info.initially_asked.token_id() {
             Some(token_id) => tx_additional_info
                 .get_token_info(token_id)
-                .expect(
-                    "token info should be present after additional_info_for_order_update_tx call",
-                )
+                // Note: the token info is fetched from the node above; a response without it
+                // is malformed and must not abort the wallet.
+                .ok_or(ControllerError::InvalidTokenId)?
                 .num_decimals,
             None => self.chain_config.coin_decimals(),
         };

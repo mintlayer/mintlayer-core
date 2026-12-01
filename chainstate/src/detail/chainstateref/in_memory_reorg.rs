@@ -77,7 +77,7 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
                 .into();
 
             // The comparison for timelock is done with median_time_past based on BIP-113, i.e., the median time instead of the block timestamp
-            let median_time_past = calculate_median_time_past(self, &new_tip.prev_block_id());
+            let median_time_past = calculate_median_time_past(self, &new_tip.prev_block_id())?;
 
             // The DEX trades of the blocks connected in memory are only a side effect of the
             // validation and are not emitted.

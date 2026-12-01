@@ -27,7 +27,7 @@ pub use chainstate::tx_verifier::{flush_to_storage, input_check};
 use common::chain::ChainConfig;
 use utils::shallow_clone::ShallowClone;
 
-pub use chainstate_handle::ChainstateHandle;
+pub use chainstate_handle::{ChainstateHandle, Error};
 pub use utxo_view::MempoolUtxoView;
 
 use super::TxPool;

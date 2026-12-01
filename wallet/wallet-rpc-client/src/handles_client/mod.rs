@@ -28,6 +28,7 @@ use common::{
     primitives::{BlockHeight, DecimalAmount, H256, Id, Idable},
 };
 use crypto::key::{PrivateKey, hdkd::u31::U31};
+use common::chain::partially_signed_transaction::PartiallySignedTransactionError;
 use node_comm::node_traits::NodeInterface;
 use p2p_types::{PeerId, bannable_address::BannableAddress, socket_address::SocketAddress};
 use rpc::types::RpcHexString;
@@ -83,6 +84,9 @@ pub enum WalletRpcHandlesClientError<N: NodeInterface> {
 
     #[error(transparent)]
     ChainstateRpcTypeError(#[from] chainstate::rpc::RpcTypeError),
+
+    #[error(transparent)]
+    PartiallySignedTransactionError(#[from] PartiallySignedTransactionError),
 
     #[error("Invalid HTLC secret")]
     InvalidHtlcSecret,
@@ -1480,28 +1484,30 @@ where
         raw_tx: String,
         config: ControllerConfig,
     ) -> Result<SignRawTransactionResult, Self::Error> {
-        self.wallet_rpc
+        let (ptx, prev_signatures, cur_signatures) = self
+            .wallet_rpc
             .sign_raw_transaction(account_index, RpcHexString::from_str(&raw_tx)?, config)
             .await
-            .map(|(ptx, prev_signatures, cur_signatures)| {
-                let is_fully_signed = ptx.all_signatures_available()
-                    && cur_signatures.iter().all(|s| *s == SignatureStatus::FullySigned);
+            .map_err(WalletRpcHandlesClientError::WalletRpcError)?;
 
-                let tx = if is_fully_signed {
-                    PartialOrSignedTx::Signed(ptx.into_signed_tx().expect("already checked"))
-                } else {
-                    PartialOrSignedTx::Partial(ptx)
-                };
-                let previous_signatures = prev_signatures.into_iter().map(Into::into).collect();
-                let current_signatures = cur_signatures.into_iter().map(Into::into).collect();
+        let is_fully_signed = ptx.all_signatures_available()
+            && cur_signatures.iter().all(|s| *s == SignatureStatus::FullySigned);
 
-                SignRawTransactionResult {
-                    transaction: tx,
-                    previous_signatures,
-                    current_signatures,
-                }
-            })
-            .map_err(WalletRpcHandlesClientError::WalletRpcError)
+        let transaction = if is_fully_signed {
+            PartialOrSignedTx::Signed(
+                ptx.into_signed_tx().map_err(WalletRpcHandlesClientError::from)?,
+            )
+        } else {
+            PartialOrSignedTx::Partial(ptx)
+        };
+        let previous_signatures = prev_signatures.into_iter().map(Into::into).collect();
+        let current_signatures = cur_signatures.into_iter().map(Into::into).collect();
+
+        Ok(SignRawTransactionResult {
+            transaction,
+            previous_signatures,
+            current_signatures,
+        })
     }
 
     async fn node_best_block_id(&self) -> Result<Id<GenBlock>, Self::Error> {

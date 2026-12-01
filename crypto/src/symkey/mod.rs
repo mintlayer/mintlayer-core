@@ -52,9 +52,17 @@ enum SymmetricKeyHolder {
     XChacha20Poly1305(Chacha20poly1305Key),
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Decode, Encode)]
+#[derive(PartialEq, Eq, Clone, Decode, Encode)]
 pub struct SymmetricKey {
     key: SymmetricKeyHolder,
+}
+
+impl std::fmt::Debug for SymmetricKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep the key material out of the formatted output; this type can end up in
+        // log lines through derived Debug impls of larger structures.
+        f.write_str("SymmetricKey(<redacted>)")
+    }
 }
 
 impl SymmetricKey {
@@ -119,6 +127,15 @@ mod test {
         let encoded = key.encode();
         let decoded = SymmetricKey::decode_all(&mut encoded.as_slice()).unwrap();
         assert_eq!(key, decoded);
+    }
+
+    #[test]
+    fn key_debug_hides_key_material() {
+        let mut rng = make_true_rng();
+        let bytes = rng.random::<[u8; Chacha20poly1305Key::KEY_LEN]>();
+        let key = SymmetricKey::from_raw_key(SymmetricKeyKind::XChacha20Poly1305, &bytes).unwrap();
+
+        assert_eq!(format!("{key:?}"), "SymmetricKey(<redacted>)");
     }
 
     #[test]

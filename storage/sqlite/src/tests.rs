@@ -111,6 +111,41 @@ fn db_reopen_after_commit() {
     }
 }
 
+// The vacuum must scrub the free pages of the database file, so that the contents of
+// deleted records (e.g. a purged seed phrase) cannot be recovered from it.
+#[test]
+fn vacuum_scrubs_free_pages() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("wallet.db");
+    let mut opened_db = Sqlite::new(&db_path).open(desc(1)).unwrap();
+
+    let freelist_count = |opened_db: &crate::SqliteImpl| {
+        opened_db
+            .connection
+            .lock()
+            .unwrap()
+            .connection
+            .query_row("PRAGMA freelist_count", [], |row| row.get::<_, usize>(0))
+            .unwrap()
+    };
+
+    // Write a large value and delete it, so that its pages become free, but remain
+    // recoverable from the database file until vacuum runs.
+    let mut dbtx = opened_db.transaction_rw(None).unwrap();
+    dbtx.put(MAPID.0, b"big".to_vec(), vec![0u8; 128 * 1024]).unwrap();
+    dbtx.commit().unwrap();
+
+    let mut dbtx = opened_db.transaction_rw(None).unwrap();
+    dbtx.del(MAPID.0, b"big").unwrap();
+    dbtx.commit().unwrap();
+
+    assert!(freelist_count(&opened_db) > 0);
+
+    opened_db.vacuum().unwrap();
+
+    assert_eq!(freelist_count(&opened_db), 0);
+}
+
 #[test]
 fn db_open_in_memory_unnamed() {
     // Create an unnamed in-memory db

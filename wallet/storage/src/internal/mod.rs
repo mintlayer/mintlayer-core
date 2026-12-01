@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use storage::raw;
+use storage::{BackendImpl as _, raw};
 
 use crate::{
     TransactionRwUnlocked, Transactional, WalletStorageEncryptionRead,
@@ -151,6 +151,15 @@ impl<B: storage::Backend> Store<B> {
     /// Dump raw database contents
     pub fn dump_raw(&self) -> crate::Result<storage::raw::StorageContents<Schema>> {
         self.storage.transaction_ro()?.dump_raw().map_err(crate::Error::from)
+    }
+
+    /// Compact the underlying storage, e.g. scrub the free pages of the underlying file so
+    /// that the contents of deleted records cannot be recovered from it. Backends that
+    /// don't support this simply do nothing.
+    ///
+    /// Must not be called while a transaction on this store is active.
+    pub fn vacuum(&self) -> crate::Result<()> {
+        self.storage.backend_impl().vacuum().map_err(crate::Error::from)
     }
 }
 

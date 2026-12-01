@@ -724,7 +724,7 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
         // This enforces the minimum accepted timestamp for the block. Depending on the consensus algorithm,
         // there might be extra checks. For example, PoS requires the timestamp to be greater the previous
         // block's timestamp.
-        let median_time_past = calculate_median_time_past(self, header.prev_block_id());
+        let median_time_past = calculate_median_time_past(self, header.prev_block_id())?;
         ensure!(
             header.timestamp() >= median_time_past,
             CheckBlockError::BlockTimeOrderInvalid {
@@ -990,11 +990,10 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
             let block_height: BlockHeight = block_height.into();
             let block_id = self
                 .get_block_id_by_height(block_height)?
-                .expect("Since block_height is >= best_height, this must exist");
-            let block_id = block_id
-                .classify(self.chain_config)
-                .chain_block_id()
-                .expect("Since the height is never zero, this cannot be genesis");
+                .ok_or(PropertyQueryError::BlockForHeightNotFound(block_height))?;
+            let block_id = block_id.classify(self.chain_config).chain_block_id().ok_or(
+                PropertyQueryError::InvariantErrorGenesisAtNonZeroHeight(block_height),
+            )?;
             Ok(block_id)
         };
 
@@ -1319,7 +1318,8 @@ impl<S: BlockchainStorageWrite, V: TransactionVerificationStrategy> ChainstateRe
         block: &WithId<Block>,
     ) -> Result<Vec<DexTradeInfo>, BlockError> {
         // The comparison for timelock is done with median_time_past based on BIP-113, i.e., the median time instead of the block timestamp
-        let median_time_past = calculate_median_time_past(self, &block.prev_block_id());
+        let median_time_past = calculate_median_time_past(self, &block.prev_block_id())
+            .map_err(BlockError::PropertyQueryError)?;
 
         let (connected_txs, block_tx_fees, dex_trades) = self
             .tx_verification_strategy

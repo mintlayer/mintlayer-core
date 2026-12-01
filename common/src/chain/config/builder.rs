@@ -425,6 +425,14 @@ impl Builder {
             min_stake_pool_pledge,
         } = self;
 
+        // Reject invalid PoS-era upgrade schedules at config construction (startup) instead
+        // of at block processing time; see [NetUpgrades::validate_pos_era_transitions].
+        consensus_upgrades
+            .validate_pos_era_transitions()
+            .expect(
+                "Invalid chain config. A PoS net-upgrade without an initial difficulty must directly follow a PoS net-upgrade",
+            );
+
         let emission_table = match emission_schedule {
             EmissionScheduleInit::Table(t) => t,
             EmissionScheduleInit::Mainnet => {
@@ -806,5 +814,34 @@ mod tests {
                 .unwrap()
             );
         }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Invalid chain config. A PoS net-upgrade without an initial difficulty must directly follow a PoS net-upgrade"
+    )]
+    fn pos_upgrade_without_initial_difficulty_after_non_pos_is_rejected() {
+        use crate::chain::PoSChainConfigBuilder;
+        use crate::primitives::Compact;
+
+        let upgrades = NetUpgrades::initialize(vec![
+            (BlockHeight::new(0), ConsensusUpgrade::IgnoreConsensus),
+            (
+                BlockHeight::new(1),
+                ConsensusUpgrade::PoW {
+                    initial_difficulty: Compact::from(Uint256::from_u64(1000)),
+                },
+            ),
+            (
+                BlockHeight::new(2),
+                ConsensusUpgrade::PoS {
+                    initial_difficulty: None,
+                    config: PoSChainConfigBuilder::new_for_unit_test().build(),
+                },
+            ),
+        ])
+        .unwrap();
+
+        Builder::new(ChainType::Regtest).consensus_upgrades(upgrades).build();
     }
 }
