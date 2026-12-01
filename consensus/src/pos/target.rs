@@ -194,17 +194,17 @@ where
             PoSStatus::Ongoing(_) => { /*do nothing*/ }
         },
         RequiredConsensus::PoW(_) | RequiredConsensus::IgnoreConsensus => {
-            panic!(
-                "Prev block's consensus status must be PoS because we are in Ongoing PoS net version"
-            )
+            return Err(ConsensusPoSError::PrevBlockConsensusNotPoS(
+                prev_block_index.block_height(),
+            ));
         }
     };
 
     let prev_target: Uint256 = match prev_block_index.block_header().consensus_data() {
         ConsensusData::None | ConsensusData::PoW(_) => {
-            panic!(
-                "Prev block's consensus data must be PoS because we are in Ongoing PoS net version"
-            )
+            return Err(ConsensusPoSError::PrevBlockConsensusDataNotPoS(
+                *prev_block_index.block_id(),
+            ));
         }
         ConsensusData::PoS(data) => {
             let compact_target = data.compact_target();
@@ -236,7 +236,9 @@ mod tests {
     use common::{
         chain::{
             Block, ConsensusUpgrade, GenBlock, Genesis, NetUpgrades, PoSChainConfigBuilder, PoolId,
-            block::{BlockReward, consensus_data::PoSData, timestamp::BlockTimestamp},
+            block::{
+                BlockReward, ConsensusData, consensus_data::PoSData, timestamp::BlockTimestamp,
+            },
             config::Builder as ConfigBuilder,
         },
         primitives::{H256, Idable, per_thousand::PerThousand},
@@ -974,5 +976,97 @@ mod tests {
                 b.block_timestamp().as_int_seconds() - a.block_timestamp().as_int_seconds();
             println!("{}", block_time);
         });
+    }
+
+    #[test]
+    fn calculate_target_required_rejects_prev_block_from_non_pos_era() {
+        // A PoS era without an initial difficulty directly after a non-PoS era is an invalid
+        // upgrade schedule (rejected at chain config construction). If one still reaches the
+        // verifier, the block must be rejected with a typed error instead of aborting.
+        let pos_config = PoSChainConfigBuilder::new_for_unit_test().build();
+        let chain_config = ConfigBuilder::test_chain()
+            .consensus_upgrades(NetUpgrades::regtest_with_pos())
+            .build();
+
+        // A malformed block index whose height falls into the non-PoS genesis era.
+        let timestamp = BlockTimestamp::from_int_seconds(100);
+        let prev_block = Block::new(
+            vec![],
+            chain_config.genesis_block_id(),
+            timestamp,
+            ConsensusData::None,
+            BlockReward::new(vec![]),
+        )
+        .unwrap();
+        let prev_block_index = BlockIndex::new(
+            &prev_block,
+            Uint256::ZERO,
+            chain_config.genesis_block_id(),
+            BlockHeight::zero(),
+            timestamp,
+            0,
+            BlockStatus::new(),
+        );
+
+        let res = calculate_target_required_internal(
+            &chain_config,
+            &pos_config,
+            &prev_block_index,
+            |_, _| panic!("ancestor lookup must not be reached"),
+        );
+
+        assert_eq!(
+            res,
+            Err(ConsensusPoSError::PrevBlockConsensusNotPoS(
+                BlockHeight::zero()
+            ))
+        );
+    }
+
+    #[rstest]
+    #[trace]
+    #[case(Seed::from_entropy())]
+    fn calculate_target_required_rejects_non_pos_prev_block_data(#[case] seed: Seed) {
+        // A block whose parent sits inside a PoS era but carries no PoS consensus data is
+        // invalid; the verifier must reject it with a typed error instead of aborting.
+        let _ = seed;
+        let chain_config = ConfigBuilder::test_chain()
+            .consensus_upgrades(NetUpgrades::regtest_with_pos())
+            .build();
+
+        let timestamp = BlockTimestamp::from_int_seconds(100);
+        let prev_block = Block::new(
+            vec![],
+            chain_config.genesis_block_id(),
+            timestamp,
+            ConsensusData::None,
+            BlockReward::new(vec![]),
+        )
+        .unwrap();
+        let prev_block_index = BlockIndex::new(
+            &prev_block,
+            Uint256::ZERO,
+            chain_config.genesis_block_id(),
+            BlockHeight::new(2),
+            timestamp,
+            0,
+            BlockStatus::new(),
+        );
+
+        let mut block_index_handle = TestBlockIndexHandle::new(&chain_config);
+        block_index_handle.add_block_index(BlockHeight::new(2), prev_block_index);
+
+        let pos_status = get_pos_status(&chain_config, BlockHeight::new(3));
+        let res = calculate_target_required(
+            &chain_config,
+            &pos_status,
+            prev_block.get_id().into(),
+            &block_index_handle,
+        );
+
+        assert_eq!(
+            res.unwrap_err(),
+            ConsensusPoSError::PrevBlockConsensusDataNotPoS(prev_block.get_id())
+        );
     }
 }

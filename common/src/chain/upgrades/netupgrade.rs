@@ -15,17 +15,22 @@
 
 use std::ops::Range;
 
+use crate::chain::upgrades::ConsensusUpgrade;
 use crate::primitives::BlockHeight;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct NetUpgrades<T>(Vec<(BlockHeight, T)>);
 
-#[derive(thiserror::Error, Debug)]
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum NetUpgradesInitializeError {
     #[error("Must be initialized with a non-empty vector of upgrades")]
     NoUpgrades,
     #[error("First upgrade must be at genesis")]
     FirstUpgradeNotAtGenesis,
+    #[error(
+        "PoS net upgrade at height {0} must provide an initial difficulty because the previous era is not PoS"
+    )]
+    InitialDifficultyRequiredForPosAfterNonPos(BlockHeight),
 }
 
 impl<T: Ord> NetUpgrades<T> {
@@ -76,6 +81,43 @@ impl<T: Ord> NetUpgrades<T> {
     }
 }
 
+impl NetUpgrades<ConsensusUpgrade> {
+    /// Check that the upgrade schedule never puts a PoS era without an explicit initial
+    /// difficulty directly after a non-PoS era (or after genesis without being at height 1).
+    ///
+    /// The PoS target calculation requires the previous block to be PoS unless the era
+    /// boundary itself provides an initial difficulty; the only exceptions are the first PoS
+    /// block after genesis (its previous block is genesis, which is handled specially) and a
+    /// PoS era that follows another PoS era. A schedule that violates this would make the
+    /// verifier reject every block at the transition, so it must be rejected at chain config
+    /// construction (startup) instead of at block processing time.
+    pub fn validate_pos_era_transitions(&self) -> Result<(), NetUpgradesInitializeError> {
+        let mut prev_version: Option<&ConsensusUpgrade> = None;
+        for (height, version) in self.0.iter() {
+            if let ConsensusUpgrade::PoS {
+                initial_difficulty: None,
+                ..
+            } = version
+            {
+                let prev_is_pos = matches!(prev_version, Some(ConsensusUpgrade::PoS { .. }));
+                // A PoS era starting at height 1 is safe regardless of the genesis era: the
+                // previous block of its first block is genesis, which the target calculation
+                // handles separately.
+                let first_era_after_genesis = *height == BlockHeight::one();
+                if prev_version.is_some() && !prev_is_pos && !first_era_after_genesis {
+                    return Err(
+                        NetUpgradesInitializeError::InitialDifficultyRequiredForPosAfterNonPos(
+                            *height,
+                        ),
+                    );
+                }
+            }
+            prev_version = Some(version);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,7 +126,7 @@ mod tests {
     use crate::chain::{
         ConsensusUpgrade, PoSChainConfigBuilder, PoSStatus, PoWStatus, RequiredConsensus,
     };
-    use crate::primitives::BlockHeight;
+    use crate::primitives::{BlockHeight, Compact};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Ord, PartialOrd)]
     pub enum MockVersion {
@@ -232,6 +274,67 @@ mod tests {
         assert_eq!(
             upgrades.consensus_status(15_001.into()),
             RequiredConsensus::PoW(PoWStatus::Ongoing)
+        );
+    }
+
+    fn pos_era(
+        height: BlockHeight,
+        initial_difficulty: Option<Uint256>,
+    ) -> (BlockHeight, ConsensusUpgrade) {
+        (
+            height,
+            ConsensusUpgrade::PoS {
+                initial_difficulty: initial_difficulty.map(Compact::from),
+                config: PoSChainConfigBuilder::new_for_unit_test().build(),
+            },
+        )
+    }
+
+    #[test]
+    fn pos_era_transitions_validation_accepts_valid_schedules() {
+        // PoS from genesis without an initial difficulty: the first block's predecessor is
+        // genesis, which the target calculation handles separately.
+        let pos_from_genesis = NetUpgrades::initialize(vec![pos_era(0.into(), None)]).unwrap();
+        assert!(pos_from_genesis.validate_pos_era_transitions().is_ok());
+
+        // PoS without an initial difficulty directly after genesis is fine.
+        let pos_after_genesis = NetUpgrades::initialize(vec![
+            (BlockHeight::new(0), ConsensusUpgrade::IgnoreConsensus),
+            pos_era(1.into(), None),
+        ])
+        .unwrap();
+        assert!(pos_after_genesis.validate_pos_era_transitions().is_ok());
+
+        // PoS without an initial difficulty after another PoS era (the V0-to-V1 upgrade
+        // pattern used by regtest).
+        let pos_after_pos = NetUpgrades::initialize(vec![
+            (BlockHeight::new(0), ConsensusUpgrade::IgnoreConsensus),
+            pos_era(1.into(), Some(Uint256::from_u64(1000))),
+            pos_era(10_000.into(), None),
+        ])
+        .unwrap();
+        assert!(pos_after_pos.validate_pos_era_transitions().is_ok());
+    }
+
+    #[test]
+    fn pos_era_transitions_validation_rejects_pos_after_non_pos() {
+        // A PoS era without an initial difficulty placed after a PoW era would make the
+        // verifier reject every block at the transition.
+        let invalid = NetUpgrades::initialize(vec![
+            (BlockHeight::new(0), ConsensusUpgrade::IgnoreConsensus),
+            (
+                BlockHeight::new(1),
+                ConsensusUpgrade::PoW {
+                    initial_difficulty: Uint256::from_u64(1000).into(),
+                },
+            ),
+            pos_era(2.into(), None),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            invalid.validate_pos_era_transitions(),
+            Err(NetUpgradesInitializeError::InitialDifficultyRequiredForPosAfterNonPos(2.into()))
         );
     }
 }
