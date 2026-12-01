@@ -23,7 +23,8 @@ use randomness::{CryptoRng, RngExt as _};
 use crate::{
     BlockProductionError, TimestampSearchData,
     detail::timestamp_searcher::{
-        MAX_SECONDS_TO_CHECK_FOR_HEIGHT, MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE, SearchDataForHeight,
+        MAX_SECONDS_TO_CHECK_FOR_HEIGHT, MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE,
+        MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS, SearchDataForHeight,
     },
 };
 
@@ -509,6 +510,89 @@ mod collect_search_data {
             err,
             BlockProductionError::SecondsToCheckTooLarge(seconds_to_check)
         );
+    }
+
+    // The total number of seconds covered by the produced data is capped on the collect
+    // path as well: a request that respects both per-request caps but whose produced
+    // data would cover more than MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS seconds in total
+    // must fail here instead of producing data that the find path would reject.
+    #[rstest]
+    #[trace]
+    #[case(Seed::from_entropy())]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn over_cap_total_seconds_data_is_rejected(#[case] seed: Seed) {
+        let mut rng = make_seedable_rng(seed);
+
+        let mut tf = make_test_framework(PoSConsensusVersion::V1, &mut rng);
+
+        let mut utxo_for_spending = UtxoForSpending::new(
+            UtxoOutPoint::new(
+                OutPointSourceId::BlockReward(tf.genesis().get_id().into()),
+                0,
+            ),
+            INITIAL_MINT_AMOUNT,
+        );
+
+        for _ in 0..3 {
+            make_block_builder(&mut tf).build_and_process(&mut rng).unwrap();
+        }
+
+        let (pool_id, _pool_pledge, _pool_stake_outpoint, _vrf_sk) =
+            create_pool(&mut tf, &mut rng, &mut utxo_for_spending);
+        let pool_creation_height = tf.best_block_index().block_height();
+
+        // With check_all_timestamps_between_blocks being false, every height with a pool
+        // balance contributes exactly MAX_SECONDS_TO_CHECK_FOR_HEIGHT seconds to the
+        // total, so empty blocks bring the total above the cap while every height stays
+        // within both per-request caps.
+        while (tf.best_block_index().block_height().into_int() - pool_creation_height.into_int())
+            * MAX_SECONDS_TO_CHECK_FOR_HEIGHT
+            <= MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS
+        {
+            make_block_builder(&mut tf).build_and_process(&mut rng).unwrap();
+        }
+
+        // The balances of the pool exist at every height from the pool creation height up
+        // to and including the best block height, and every such height adds a timestamp
+        // range of MAX_SECONDS_TO_CHECK_FOR_HEIGHT seconds.
+        let entries =
+            tf.best_block_index().block_height().into_int() - pool_creation_height.into_int() + 1;
+
+        let err = TimestampSearchData::obtain(
+            &tf.chainstate,
+            &pool_id,
+            pool_creation_height.next_height(),
+            None,
+            MAX_SECONDS_TO_CHECK_FOR_HEIGHT,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BlockProductionError::TimestampSearchDataTooManySeconds(
+                entries * MAX_SECONDS_TO_CHECK_FOR_HEIGHT
+            )
+        );
+
+        // A range that fits into the total cap must keep working: all its heights are
+        // within the per-request caps and its total is just below the aggregate one.
+        let range_len = MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS / MAX_SECONDS_TO_CHECK_FOR_HEIGHT;
+        let search_data = TimestampSearchData::obtain(
+            &tf.chainstate,
+            &pool_id,
+            pool_creation_height.next_height(),
+            Some(pool_creation_height.checked_add(range_len).unwrap()),
+            MAX_SECONDS_TO_CHECK_FOR_HEIGHT,
+            false,
+        )
+        .unwrap();
+        assert_eq!(search_data.data.len() as u64, range_len);
+        for item in &search_data.data {
+            assert_eq!(
+                item.max_timestamp.as_int_seconds() - item.min_timestamp.as_int_seconds(),
+                MAX_SECONDS_TO_CHECK_FOR_HEIGHT
+            );
+        }
     }
 
     const INITIAL_MINT_AMOUNT: Amount = Amount::from_atoms(100_000_000 * CoinUnit::ATOMS_PER_COIN);
@@ -1048,6 +1132,43 @@ mod find_path_bounds {
         );
     }
 
+    // Ranges that are individually well within every other cap can still sum to an
+    // over-cap amount of search work across many heights, which is exactly what a crafted
+    // message of a couple of megabytes can describe; the aggregate cap must reject such
+    // data before any proof-of-stake hash is calculated.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aggregate_seconds_over_cap_are_rejected() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+
+        // One more height than fits into the total cap at the maximal per-height width,
+        // with every width within MAX_SECONDS_TO_CHECK_FOR_HEIGHT and the height count
+        // within MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE, so that only the aggregate cap fires.
+        let heights =
+            (MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS / MAX_SECONDS_TO_CHECK_FOR_HEIGHT) as usize + 1;
+        assert!(heights <= MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE as usize);
+
+        let search_data = make_search_data(
+            (0..heights)
+                .map(|i| {
+                    make_search_data_item(
+                        1000 + i as u64 * MAX_SECONDS_TO_CHECK_FOR_HEIGHT,
+                        1000 + (i as u64 + 1) * MAX_SECONDS_TO_CHECK_FOR_HEIGHT,
+                    )
+                })
+                .collect(),
+        );
+
+        let err = find_timestamps_for_staking(make_secret_input_data(&mut rng), search_data)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BlockProductionError::TimestampSearchDataTooManySeconds(
+                heights as u64 * MAX_SECONDS_TO_CHECK_FOR_HEIGHT
+            )
+        );
+    }
+
     // Data within the caps must pass the validation and be searched normally.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn data_within_the_caps_is_accepted() {
@@ -1084,8 +1205,9 @@ mod find_path_bounds {
         );
     }
 
-    // The total seconds cap is inclusive; the collect path can produce exactly this much
-    // work for capped requests, but no more.
+    // The total seconds cap is inclusive; the collect path enforces the same cap on the
+    // data it produces (see the collect_search_data module), so data at the cap is
+    // accepted while any larger total is rejected on both paths.
     #[test]
     fn total_seconds_cap_boundary() {
         let data_at_cap = vec![make_search_data_item(0, MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS)];
