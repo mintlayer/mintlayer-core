@@ -74,6 +74,7 @@ use self::{
     store::{Conflicts, DescendantScore, MempoolRemovalReason, MempoolStore, TxMempoolEntry},
 };
 
+pub use reorg::ReorgTxOutcome;
 pub use store::AncestorScore;
 
 pub struct TxPool<M> {
@@ -952,7 +953,7 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
         &mut self,
         block_id: Id<GenBlock>,
         _block_height: BlockHeight,
-        finalizer: impl for<'b> FnMut(TxAdditionOutcome, &'b Self),
+        finalizer: impl for<'b> FnMut(ReorgTxOutcome<'b>, &'b Self),
     ) -> Result<(), ReorgError> {
         reorg::handle_new_tip(self, block_id, finalizer)
     }
