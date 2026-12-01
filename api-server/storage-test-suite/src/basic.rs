@@ -3252,15 +3252,15 @@ where
     Fut: Future<Output = S> + Send + 'static,
     F: Fn() -> Fut,
 {
+    const MAX_ROWS: u32 = 5;
+    const ROWS: u32 = 7;
+
     let mut rng = make_seedable_rng(seed_maker());
 
     let mut storage = storage_maker().await;
     let mut db_tx = storage.transaction_rw().await.unwrap();
     let chain_config = create_unit_test_config();
     db_tx.reinitialize_storage(&chain_config).await.unwrap();
-
-    const MAX_ROWS: u32 = 5;
-    const ROWS: u32 = 7;
 
     let (_, pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
     let destination = Destination::PublicKey(pk);
@@ -3697,24 +3697,6 @@ where
     Fut: Future<Output = S> + Send + 'static,
     F: Fn() -> Fut,
 {
-    let mut rng = make_seedable_rng(Seed::from_entropy_and_print("locked_utxo_expiry_lookups"));
-    let chain_config = create_unit_test_config();
-    let (_, alice_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
-    let alice_destination = Destination::PublicKeyHash(PublicKeyHash::from(&alice_pk));
-    let alice_address = Address::<Destination>::new(&chain_config, alice_destination.clone())
-        .expect("Unable to encode destination");
-
-    let mut storage = storage_maker().await;
-
-    {
-        let mut tx = storage.transaction_rw().await.unwrap();
-        tx.reinitialize_storage(&chain_config).await.unwrap();
-        tx.commit().await.unwrap();
-    }
-
-    let creation_height = BlockHeight::new(100);
-    let base_time = BlockTimestamp::from_int_seconds(1_000_000);
-
     async fn set_locked<T: ApiServerTransactionRw>(
         db_tx: &mut T,
         destination: &Destination,
@@ -3737,6 +3719,24 @@ where
             .await
             .unwrap();
     }
+
+    let mut rng = make_seedable_rng(Seed::from_entropy_and_print("locked_utxo_expiry_lookups"));
+    let chain_config = create_unit_test_config();
+    let (_, alice_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let alice_destination = Destination::PublicKeyHash(PublicKeyHash::from(&alice_pk));
+    let alice_address = Address::<Destination>::new(&chain_config, alice_destination.clone())
+        .expect("Unable to encode destination");
+
+    let mut storage = storage_maker().await;
+
+    {
+        let mut tx = storage.transaction_rw().await.unwrap();
+        tx.reinitialize_storage(&chain_config).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let creation_height = BlockHeight::new(100);
+    let base_time = BlockTimestamp::from_int_seconds(1_000_000);
 
     let random_outpoint = |rng: &mut _| {
         UtxoOutPoint::new(

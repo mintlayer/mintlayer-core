@@ -64,30 +64,38 @@ fn rate_limit_response() -> Response<HttpBody> {
 }
 
 /// The token bucket shared by all the requests of one RPC server.
+///
+/// Tokens are tracked in fixed-point milli-tokens (1 token = 1000 units) so the refill
+/// arithmetic stays in integers: the production lint set rejects floating-point
+/// arithmetic, and the refill over sub-second intervals is exact enough at this
+/// resolution.
 #[derive(Debug)]
 struct TokenBucket {
     state: Mutex<BucketState>,
-    capacity: f64,
-    refill_per_sec: f64,
+    capacity_milli: u64,
+    refill_per_sec_milli: u64,
 }
 
 #[derive(Debug)]
 struct BucketState {
-    /// The requests the bucket can still serve immediately.
-    tokens: f64,
+    /// The milli-tokens the bucket can still serve immediately (1000 = one request).
+    tokens_milli: u64,
     /// The time of the last refill; refilling happens lazily on every take.
     last_refill: Instant,
 }
+
+/// One request costs one token.
+const TOKEN_MILLI: u64 = 1000;
 
 impl TokenBucket {
     fn new(capacity: u32, refill_per_sec: u32) -> Self {
         Self {
             state: Mutex::new(BucketState {
-                tokens: f64::from(capacity),
+                tokens_milli: u64::from(capacity) * TOKEN_MILLI,
                 last_refill: Instant::now(),
             }),
-            capacity: f64::from(capacity),
-            refill_per_sec: f64::from(refill_per_sec),
+            capacity_milli: u64::from(capacity) * TOKEN_MILLI,
+            refill_per_sec_milli: u64::from(refill_per_sec) * TOKEN_MILLI,
         }
     }
 
@@ -99,12 +107,14 @@ impl TokenBucket {
         // Note: `Instant::now()` is monotonic, so the elapsed time is never negative and
         // the token count can only grow up to the capacity.
         let now = Instant::now();
-        state.tokens = (state.tokens
-            + now.duration_since(state.last_refill).as_secs_f64() * self.refill_per_sec)
-            .min(self.capacity);
+        let elapsed_milli =
+            u64::try_from(now.duration_since(state.last_refill).as_millis()).unwrap_or(u64::MAX);
+        let refill_milli = elapsed_milli.saturating_mul(self.refill_per_sec_milli) / 1000;
+        state.tokens_milli =
+            state.tokens_milli.saturating_add(refill_milli).min(self.capacity_milli);
         state.last_refill = now;
-        if state.tokens >= 1.0 {
-            state.tokens -= 1.0;
+        if state.tokens_milli >= TOKEN_MILLI {
+            state.tokens_milli -= TOKEN_MILLI;
             true
         } else {
             false
