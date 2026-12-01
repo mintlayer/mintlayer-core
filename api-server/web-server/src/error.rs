@@ -47,6 +47,12 @@ pub enum ApiServerWebServerError {
     TooManyStreamConnections,
     #[error("Too many concurrent mempool requests")]
     TooManyMempoolRequests,
+    /// The scanner is in fast catch-up and the requested data (e.g. the
+    /// address history this endpoint tests existence by) has not been
+    /// backfilled yet; the request is safe to retry once the catch-up and
+    /// the backfill pass have completed.
+    #[error("Indexing catch-up in progress")]
+    CatchupInProgress,
 }
 
 #[derive(Debug, Error, Serialize)]
@@ -156,6 +162,9 @@ impl IntoResponse for ApiServerWebServerError {
             }
             ApiServerWebServerError::TooManyMempoolRequests => {
                 (StatusCode::TOO_MANY_REQUESTS, self.to_string())
+            }
+            ApiServerWebServerError::CatchupInProgress => {
+                (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
             }
         };
 

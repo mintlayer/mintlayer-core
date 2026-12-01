@@ -805,3 +805,126 @@ async fn ok(#[case] seed: Seed) {
 }
 
 // TODO test address balances after a reorg
+
+/// While the scanner is in fast catch-up the address transaction history is
+/// deferred (the secondary-history watermark is behind the tip), so an
+/// address whose history rows are not rebuilt yet must be reported as
+/// retryable (503) instead of a wrong 404; once the watermark reaches the
+/// tip the lookup is final again (404 for an unknown address).
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test]
+async fn address_during_catchup_is_retryable(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let chain_config = create_unit_test_config();
+
+    let (alice_address, chainstate_blocks) = {
+        let mut tf =
+            TestFramework::builder(&mut rng).with_chain_config(chain_config.clone()).build();
+
+        let (_alice_sk, alice_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+        let alice_destination = Destination::PublicKeyHash(PublicKeyHash::from(&alice_pk));
+        let alice_address = Address::<Destination>::new(&chain_config, alice_destination).unwrap();
+
+        let transaction = TransactionBuilder::new()
+            .add_input(
+                TxInput::from_utxo(
+                    OutPointSourceId::BlockReward(tf.genesis().get_id().into()),
+                    0,
+                ),
+                InputWitness::NoSignature(None),
+            )
+            .add_output(TxOutput::Transfer(
+                OutputValue::Coin(Amount::from_atoms(1_000_000)),
+                Destination::AnyoneCanSpend,
+            ))
+            .build();
+
+        let block = tf.make_block_builder().add_transaction(transaction).build(&mut rng);
+        tf.process_block(block.clone(), BlockSource::Local).unwrap();
+
+        let chainstate_blocks = vec![block];
+        (alice_address, chainstate_blocks)
+    };
+
+    let storage_with_watermark = async |watermark: BlockHeight| {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        {
+            let mut db_tx = storage.transaction_rw().await.unwrap();
+            db_tx.reinitialize_storage(&chain_config).await.unwrap();
+            db_tx.commit().await.unwrap();
+        }
+
+        let chain_config = Arc::new(chain_config.clone());
+        let mut local_node = BlockchainState::new(Arc::clone(&chain_config), storage);
+        local_node.scan_genesis(chain_config.genesis_block()).await.unwrap();
+        local_node
+            .scan_blocks(BlockHeight::new(0), chainstate_blocks.clone())
+            .await
+            .unwrap();
+
+        let mut storage = local_node.storage().clone_storage().await;
+        {
+            let mut db_tx = storage.transaction_rw().await.unwrap();
+            db_tx.set_secondary_indexed_height(watermark).await.unwrap();
+            db_tx.commit().await.unwrap();
+        }
+        storage
+    };
+
+    let url = format!("/api/v2/address/{}", alice_address.as_str());
+    let make_web_server = async |storage: TransactionalApiServerInMemoryStorage| {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let web_server_state = ApiServerWebServerState {
+            db: Arc::new(storage),
+            chain_config: Arc::new(chain_config.clone()),
+            rpc: Arc::new(DummyRPC {}),
+            cached_values: Arc::new(CachedValues {
+                feerate_points: RwLock::new((get_time(), vec![])),
+            }),
+            time_getter: Default::default(),
+            stream_events: Default::default(),
+        };
+        (listener, addr, web_server_state)
+    };
+
+    // Catch-up in progress: the watermark is behind the tip.
+    let (listener, addr, state) =
+        make_web_server(storage_with_watermark(BlockHeight::new(0)).await).await;
+    let task = tokio::spawn(async move {
+        web_server(listener, state, true).await.expect("catch-up web server failed");
+    });
+
+    let response = reqwest::get(format!("http://{}:{}{url}", addr.ip(), addr.port()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let body = response.text().await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body["error"].as_str().unwrap(),
+        "Indexing catch-up in progress"
+    );
+
+    shutdown_task(task).await;
+
+    // Catch-up complete: the watermark is at the tip, the (still unknown)
+    // address is finally reported as not found.
+    let (listener, addr, state) =
+        make_web_server(storage_with_watermark(BlockHeight::new(1)).await).await;
+    let task = tokio::spawn(async move {
+        web_server(listener, state, true).await.expect("catch-up web server failed");
+    });
+
+    let response = reqwest::get(format!("http://{}:{}{url}", addr.ip(), addr.port()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    let body = response.text().await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["error"].as_str().unwrap(), "Address not found");
+
+    shutdown_task(task).await;
+}

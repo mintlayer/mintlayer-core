@@ -1296,11 +1296,35 @@ pub async fn address<T: ApiServerStorage>(
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    // if there is no transaction history then return not found
-    ensure!(
-        !transaction_history.is_empty(),
-        ApiServerWebServerError::NotFound(ApiServerWebServerNotFoundError::AddressNotFound,)
-    );
+    // If there is no transaction history, the address is reported as unknown
+    // — unless the scanner is in fast catch-up: in that mode the history
+    // rows are deferred and rebuilt by the backfill pass, so an empty
+    // history cannot distinguish an unknown address from one whose rows are
+    // not rebuilt yet. When the secondary-history watermark is behind the
+    // best height, report the lookup as retryable (503) instead of a wrong
+    // 404; once the watermark reaches the tip the answer is final again.
+    if transaction_history.is_empty() {
+        let watermark = tx.secondary_indexed_height().await.map_err(|e| {
+            logging::log::error!("internal error: {e}");
+            ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
+        })?;
+        let best_height = tx
+            .get_best_block()
+            .await
+            .map_err(|e| {
+                logging::log::error!("internal error: {e}");
+                ApiServerWebServerError::ServerError(
+                    ApiServerWebServerServerError::InternalServerError,
+                )
+            })?
+            .block_height();
+        if watermark.is_some_and(|watermark| watermark < best_height) {
+            return Err(ApiServerWebServerError::CatchupInProgress);
+        }
+        return Err(ApiServerWebServerError::NotFound(
+            ApiServerWebServerNotFoundError::AddressNotFound,
+        ));
+    }
 
     // Note: the storage read above returns at most one row more than the hard row
     // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
