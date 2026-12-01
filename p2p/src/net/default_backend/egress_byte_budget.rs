@@ -19,11 +19,13 @@
 //! queue and the socket writer queue), which lets the aggregate buffered data scale with
 //! the number of peer slots. This budget adds a node-wide bound in bytes: the backend
 //! accounts the encoded size of every message it enqueues for a peer
-//! ([`EgressByteBudget::try_account`]) and the socket writer task releases the bytes once
-//! the message has been written out ([`EgressByteBudget::release`]); whatever is still
-//! queued for a peer is released when the connection is torn down
-//! ([`EgressByteBudget::release_all_for_peer`]). A message that doesn't fit into the
-//! remaining budget is not enqueued; see `Backend::send_message` for the handling.
+//! ([`EgressByteBudget::try_account`]; the handshake and disconnection-control writes
+//! bypass the budget, being small, bounded, and infrequent) and the socket writer task
+//! releases the bytes once the message has been written out
+//! ([`EgressByteBudget::release`]); whatever is still queued for a peer is released when
+//! the connection is torn down ([`EgressByteBudget::release_all_for_peer`]). A message
+//! that doesn't fit into the remaining budget is not enqueued; see
+//! `Backend::send_message` for the handling.
 
 use std::{collections::HashMap, sync::Mutex};
 
@@ -110,6 +112,25 @@ impl EgressByteBudget {
         if let Some(peer_bytes) = state.per_peer_bytes.remove(&peer_id) {
             state.total_bytes = state.total_bytes.saturating_sub(peer_bytes);
         }
+    }
+
+    /// A consistent snapshot of the accounts used by the budget-exhaustion handling in
+    /// `Backend::send_message`: the bytes currently queued for `peer_id` (zero if the
+    /// peer has no account) and the peer that has the most bytes queued (which may be
+    /// `peer_id` itself), used to tell the likely non-reading culprit of the budget
+    /// exhaustion from an innocent peer whose message just doesn't fit into the remaining
+    /// budget.
+    pub(crate) fn own_and_largest_accounts(&self, peer_id: PeerId) -> (u64, Option<(PeerId, u64)>) {
+        let state = self.state.lock().expect("Mutex is not poisoned");
+
+        let own_bytes = state.per_peer_bytes.get(&peer_id).copied().unwrap_or(0);
+        let largest_account = state
+            .per_peer_bytes
+            .iter()
+            .map(|(peer, bytes)| (*peer, *bytes))
+            .max_by_key(|(_, bytes)| *bytes);
+
+        (own_bytes, largest_account)
     }
 }
 
@@ -202,5 +223,40 @@ mod tests {
         let state = budget.state.lock().expect("Mutex is not poisoned");
         assert_eq!(state.total_bytes, 0);
         assert!(state.per_peer_bytes.is_empty());
+    }
+
+    // Check the account snapshot used by the budget-exhaustion handling (see
+    // `Backend::handle_egress_budget_exhaustion`).
+    #[test]
+    fn own_and_largest_accounts_snapshot() {
+        let peer1 = PeerId::new();
+        let peer2 = PeerId::new();
+        let budget = EgressByteBudget::new(100);
+
+        // No accounts yet.
+        assert_eq!(budget.own_and_largest_accounts(peer1), (0, None));
+
+        budget.try_account(peer1, 30);
+        budget.try_account(peer2, 50);
+        assert_eq!(
+            budget.own_and_largest_accounts(peer1),
+            (30, Some((peer2, 50)))
+        );
+        assert_eq!(
+            budget.own_and_largest_accounts(peer2),
+            (50, Some((peer2, 50)))
+        );
+        // An unknown peer owns no bytes, but the largest account is still reported.
+        assert_eq!(
+            budget.own_and_largest_accounts(PeerId::new()),
+            (0, Some((peer2, 50)))
+        );
+
+        // The releases are reflected in the snapshot.
+        budget.release(peer2, 50);
+        assert_eq!(
+            budget.own_and_largest_accounts(peer1),
+            (30, Some((peer1, 30)))
+        );
     }
 }

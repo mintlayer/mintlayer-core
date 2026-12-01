@@ -105,8 +105,10 @@ make_config_setting!(ForkDownloadLimit, usize, 2000);
 // honest synchronization produces: the per-peer serving budget starts partially filled
 // (see the `SyncServing*` settings) and the serving pace keeps the queues of a reading
 // peer small, so the budget is only exhausted by peers that don't read what they asked
-// for (or by a malfunctioning node), in which case the disconnection is the desired
-// outcome.
+// for (or by a malfunctioning node). When it happens, the peer holding more than its
+// fair share of the budget is disconnected with a ban score, while a peer holding no
+// more than its fair share is disconnected unscored, since it isn't necessarily the one
+// at fault (see `Backend::send_message` for the exact handling).
 make_config_setting!(NodeEgressByteBudget, u64, 256 * 1024 * 1024);
 make_config_setting!(
     ForkDownloadRefillInterval,

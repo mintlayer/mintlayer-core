@@ -229,7 +229,11 @@ where
             conn_event_sender,
             chain_config,
             egress_byte_budget: Arc::new(EgressByteBudget::new(
-                *p2p_config.protocol_config.node_egress_byte_budget,
+                // A zero budget would make every non-empty message fail the accounting,
+                // disconnecting each peer on its first outbound message and silently
+                // making the node unusable, so clamp the value like the sync serving
+                // settings are (see `block_manager.rs`).
+                (*p2p_config.protocol_config.node_egress_byte_budget).max(1),
             )),
             p2p_config,
             time_getter,
@@ -374,16 +378,16 @@ where
         // the message is written to the peer's socket or dropped along with the connection,
         // which bounds the amount of egress data buffered for all peers node-wide (see the
         // `NodeEgressByteBudget` protocol config value). If the budget is exhausted, the
-        // peer is disconnected, which releases everything queued for it. The destroy isn't
-        // scored, because the peer whose message doesn't fit into the remaining budget
-        // isn't necessarily the one at fault: the budget is a shared resource that other
-        // peers' unread data may have exhausted.
+        // peer holding most of the queued bytes is disconnected, which releases everything
+        // queued for it (see `handle_egress_budget_exhaustion`).
         let message_bytes = u64::try_from(message.encoded_size()).unwrap_or(u64::MAX);
-        if !self.egress_byte_budget.try_account(peer, message_bytes) {
-            log::info!(
-                "The egress byte budget is exhausted; disconnecting peer {peer} without sending the message"
-            );
-            return self.destroy_peer(peer);
+        if !self.egress_byte_budget.try_account(peer, message_bytes)
+            && !self.handle_egress_budget_exhaustion(peer, message_bytes)?
+        {
+            // The peer has been disconnected because of the budget exhaustion, so the
+            // message is dropped; the peer manager has been notified of the peer's
+            // misbehavior, if the disconnected peer has been found at fault.
+            return Ok(());
         }
 
         match backend_event_sender.try_send(BackendEvent::SendMessage(Box::new(message))) {
@@ -403,14 +407,115 @@ where
                 // misbehavior event must reach the peer manager before the disconnection
                 // event, so that the score is recorded while the peer is still connected.
                 log::info!("The event queue of peer {peer} is full; disconnecting it");
-                let _ = self.conn_event_sender.send(ConnectivityEvent::Misbehaved {
-                    peer_id: peer,
-                    error: P2pError::ProtocolError(ProtocolError::EgressQueueFull),
-                });
+                self.send_misbehavior_event(peer);
                 self.destroy_peer(peer)
             }
             Err(TrySendError::Closed(_)) => Err(P2pError::ChannelClosed),
         }
+    }
+
+    /// Handle the failure of [`EgressByteBudget::try_account`] for a message to `target`.
+    ///
+    /// The budget is a shared resource mostly held by the data the peers haven't read
+    /// (the messages sit in the peers' queues only while their writes are pending), so
+    /// the peer whose message doesn't fit into the remaining budget isn't necessarily
+    /// the one at fault. Since the number of the peers is bounded and the peers holding
+    /// no more than their fair share of the budget (see
+    /// [`Backend::egress_budget_significant_share`]) cannot fill it up together, the
+    /// peers over the fair share are the likely culprits: the target itself, if it holds
+    /// a significant share, is reported as misbehaving like a peer with an overflown
+    /// event queue (see the `EgressQueueFull` handling in [`Backend::send_message`]),
+    /// otherwise the peer holding the largest account is disconnected instead of the
+    /// target, which frees the budget for the target's message. Only when nobody holds a
+    /// significant share (e.g. the message doesn't fit into the remaining budget spread
+    /// across many small accounts) is the target disconnected without a score, since it
+    /// is no more at fault than the others.
+    ///
+    /// Returns whether the message has been accounted and may be sent (i.e. `false` when
+    /// the target has been disconnected and the message is dropped).
+    fn handle_egress_budget_exhaustion(
+        &mut self,
+        target: PeerId,
+        message_bytes: u64,
+    ) -> crate::Result<bool> {
+        let (target_queued_bytes, largest_account) =
+            self.egress_byte_budget.own_and_largest_accounts(target);
+        let significant_share = self.egress_budget_significant_share();
+
+        if target_queued_bytes > significant_share {
+            // The target holds a significant share of the budget, so it's the likely
+            // non-reading culprit; report and disconnect it.
+            log::info!(
+                "The egress byte budget is exhausted by peer {target} holding {target_queued_bytes} queued bytes (over the significant share of {significant_share} bytes); disconnecting it"
+            );
+            self.send_misbehavior_event(target);
+            self.destroy_peer(target)?;
+            return Ok(false);
+        }
+
+        if let Some((hoarder, hoarded_bytes)) =
+            largest_account.filter(|&(account_peer, bytes)| {
+                account_peer != target && bytes > significant_share
+            })
+        {
+            // Another peer holds a significant share of the budget, so it's the likely
+            // culprit; disconnect it instead of the (probably innocent) target, which
+            // releases everything queued for the hoarder and frees the budget.
+            log::info!(
+                "The egress byte budget is exhausted by peer {hoarder} holding {hoarded_bytes} queued bytes (over the significant share of {significant_share} bytes); disconnecting it instead of peer {target}"
+            );
+            self.send_misbehavior_event(hoarder);
+            self.destroy_peer(hoarder)?;
+
+            // The hoarder's bytes are released by `destroy_peer`, so the message usually
+            // fits now; if it still doesn't (the budget is also exhausted by the other
+            // peers), fall through to the unscored handling below.
+            if self.egress_byte_budget.try_account(target, message_bytes) {
+                return Ok(true);
+            }
+        }
+
+        // Nobody holds a significant share of the budget, so nobody can be reasonably
+        // blamed for its exhaustion: disconnect the target without a score, which also
+        // releases everything queued for it, possibly freeing the budget for the others.
+        log::info!(
+            "The egress byte budget is exhausted; disconnecting peer {target} without sending the message"
+        );
+        self.destroy_peer(target)?;
+        Ok(false)
+    }
+
+    /// The share of the node-wide egress byte budget that a single peer can hold without
+    /// being treated as a suspect of the budget exhaustion: the whole budget divided by
+    /// the maximum number of peers the node can be connected to, so that not all of the
+    /// peers can stay under it while filling the budget up; hence a peer holding more
+    /// than that has an unusually large backlog of unread data, i.e. it likely doesn't
+    /// read what it asked for.
+    fn egress_budget_significant_share(&self) -> u64 {
+        let peer_manager_config = &self.p2p_config.peer_manager_config;
+        let max_peer_count: u64 = (*peer_manager_config.max_inbound_connections
+            + *peer_manager_config.outbound_full_relay_count
+            + *peer_manager_config.outbound_full_relay_extra_count
+            + *peer_manager_config.outbound_block_relay_count
+            + *peer_manager_config.outbound_block_relay_extra_count)
+            as u64;
+        let budget = *self.p2p_config.protocol_config.node_egress_byte_budget;
+        budget / max_peer_count.max(1)
+    }
+
+    /// Report the peer's egress-related misbehavior to the peer manager. The event must
+    /// precede the peer's disconnection event on the same channel, so that the score is
+    /// recorded while the peer is still connected and then remembered when the
+    /// connection is closed (see `PeerManager::connection_closed`), which eventually
+    /// leads to the repeated offender's discouragement.
+    fn send_misbehavior_event(&self, peer_id: PeerId) {
+        // Ignore a send to a closed channel: the receiver is only dropped on the backend
+        // shutdown, in which case the connection destruction by the caller reports the
+        // closure anyway.
+        let _ = self.conn_event_sender.send(ConnectivityEvent::Misbehaved {
+            peer_id,
+            error: P2pError::ProtocolError(ProtocolError::EgressQueueFull),
+        });
     }
 
     /// Send an event that the peer's task must receive for the connection to function
