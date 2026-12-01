@@ -1142,7 +1142,16 @@ Returns:
 
 Subscribe to mempool events, such as tx processed.
 
-After a successful subscription, the node will message the subscriber with a message on every event.
+After a successful subscription, the node will message the subscriber with a message
+on every event.
+
+Delivery policy: the node keeps up with the events, not with the subscribers. At most
+8 subscriptions are served at a time (a further one is rejected; try again later), and
+at most 1024 events are buffered per subscriber. A subscriber that falls behind by a
+full buffer loses its subscription, which the client sees as the
+"subscription closed by the node: the subscriber fell behind or the stream ended"
+error; a client that cannot keep up re-subscribes and re-derives what it missed
+through the regular mempool queries.
 
 
 Parameters:
@@ -1589,7 +1598,9 @@ hex string
 Collect the search data needed by the `timestamp_searcher` module.
 
 See `timestamp_searcher::collect_timestamp_search_data` for the details about
-the parameters.
+the parameters. The height range length, the distance from the chain tip to the
+range and `seconds_to_check_for_height` are capped; the call fails with an error
+if the caps are exceeded.
 
 
 Parameters:
