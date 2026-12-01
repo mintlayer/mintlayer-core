@@ -857,7 +857,16 @@ pub async fn transactions<T: ApiServerStorage>(
         ));
     }
 
-    let offset_and_items = get_offset_and_items(&params)?;
+    let offset_and_items = match offset_mode {
+        // the absolute mode is a seek: its offset parameter is a transaction
+        // global index bound, not a skip count, so it is exempt from the skip
+        // cap and bounded by the transaction index range instead; a request
+        // carrying a cursor has rejected the offset modes above, so the cursor
+        // mode takes the legacy branch, where the cap only gates the offset
+        // the cursor ignores
+        OffsetMode::Absolute => get_absolute_offset_and_items(&params)?,
+        OffsetMode::Legacy => get_offset_and_items(&params)?,
+    };
 
     let db_tx = state.db.transaction_ro().await.map_err(|e| {
         logging::log::error!("internal error: {e}");
@@ -2075,12 +2084,20 @@ pub async fn coin_statistics<T: ApiServerStorage>(
             statistics.remove(&CoinOrTokenStatistic::Staked).unwrap_or(Amount::ZERO),
             state.chain_config.coin_decimals(),
         ),
-        // The value locked in open HTLC outputs; the reconciliation identity of
-        // the served balances reads circulating_supply == sum(address balances)
-        // + locked balances + staked + open_htlc (each unit of circulating
-        // supply is attributable to exactly one of the buckets).
+        // The value locked in open HTLC outputs and open order accounts; the
+        // reconciliation identity of the served balances reads
+        // circulating_supply == sum(address balances) + locked balances +
+        // staked + open_htlc + open_order (each unit of circulating supply is
+        // attributable to exactly one of the buckets).
         "open_htlc": amount_to_json(
             statistics.remove(&CoinOrTokenStatistic::OpenHtlc).unwrap_or(Amount::ZERO),
+            state.chain_config.coin_decimals(),
+        ),
+        // The value locked in open order accounts: the makers' remaining give
+        // amounts plus the takers' accumulated ask payments, both released at
+        // the conclusion (the scanner's OpenOrder statistic).
+        "open_order": amount_to_json(
+            statistics.remove(&CoinOrTokenStatistic::OpenOrder).unwrap_or(Amount::ZERO),
             state.chain_config.coin_decimals(),
         ),
     })))
@@ -2137,10 +2154,14 @@ pub async fn token_statistics<T: ApiServerStorage>(
             statistics.remove(&CoinOrTokenStatistic::Staked).unwrap_or(Amount::ZERO),
             token_decimals,
         ),
-        // The token amount locked in open HTLC outputs; see the
-        // reconciliation note in coin_statistics above.
+        // The token amount locked in open HTLC outputs and open order
+        // accounts; see the reconciliation note in coin_statistics above.
         "open_htlc": amount_to_json(
             statistics.remove(&CoinOrTokenStatistic::OpenHtlc).unwrap_or(Amount::ZERO),
+            token_decimals,
+        ),
+        "open_order": amount_to_json(
+            statistics.remove(&CoinOrTokenStatistic::OpenOrder).unwrap_or(Amount::ZERO),
             token_decimals,
         ),
     })))
@@ -2982,27 +3003,42 @@ async fn currency_decimals_for_pair(
     Ok(decimals)
 }
 
+/// The largest accepted `offset` of the legacy offset pagination. A positional
+/// offset cannot seek: the backend (a Postgres `OFFSET`, the in-memory `skip`) has
+/// to produce and discard the skipped rows on every request, so an unbounded offset
+/// lets a single request force a near-complete walk of the underlying index (the
+/// order book listing even window-functions the complete order history first). The
+/// cap bounds one request to skipping at most a million rows, which covers the
+/// plausible reach of the existing skip-count consumers with a wide margin; clients
+/// walking deeper into a listing must use its keyset (cursor) pagination, which
+/// carries no skipped-row cost.
+const OFFSET_MAX: u64 = 1_000_000;
+
 struct OffsetAndItems {
     offset: u64,
     items: u32,
 }
 
-fn get_offset_and_items(
-    params: &BTreeMap<String, String>,
-) -> Result<OffsetAndItems, ApiServerWebServerError> {
+/// Parses the `offset` query parameter as an unsigned decimal.
+fn parse_offset(params: &BTreeMap<String, String>) -> Result<u64, ApiServerWebServerError> {
     const OFFSET: &str = "offset";
-    const ITEMS: &str = "items";
-    const DEFAULT_NUM_ITEMS: u32 = 10;
-    const MAX_NUM_ITEMS: u32 = 100;
 
-    let offset = params
+    Ok(params
         .get(OFFSET)
         .map(|offset| u64::from_str(offset))
         .transpose()
         .map_err(|_| {
             ApiServerWebServerError::ClientError(ApiServerWebServerClientError::InvalidOffset)
         })?
-        .unwrap_or_default();
+        .unwrap_or_default())
+}
+
+/// Parses the `items` query parameter into a page size bounded by `MAX_NUM_ITEMS`,
+/// defaulting to `DEFAULT_NUM_ITEMS` when the parameter is absent.
+fn parse_num_items(params: &BTreeMap<String, String>) -> Result<u32, ApiServerWebServerError> {
+    const ITEMS: &str = "items";
+    const DEFAULT_NUM_ITEMS: u32 = 10;
+    const MAX_NUM_ITEMS: u32 = 100;
 
     let items = params
         .get(ITEMS)
@@ -3024,7 +3060,56 @@ fn get_offset_and_items(
         ApiServerWebServerError::ClientError(ApiServerWebServerClientError::InvalidNumItems)
     );
 
-    Ok(OffsetAndItems { offset, items })
+    Ok(items)
+}
+
+/// The parser of the legacy offset pagination: the offset is a skip count, capped
+/// at [`OFFSET_MAX`] rows.
+fn get_offset_and_items(
+    params: &BTreeMap<String, String>,
+) -> Result<OffsetAndItems, ApiServerWebServerError> {
+    let offset = parse_offset(params)?;
+    // past the documented cap the request is rejected as a client error instead of
+    // being served; the error names the cap and points at the cursor pagination
+    ensure!(
+        offset <= OFFSET_MAX,
+        ApiServerWebServerError::ClientError(ApiServerWebServerClientError::OffsetTooLarge(
+            OFFSET_MAX
+        ))
+    );
+
+    Ok(OffsetAndItems {
+        offset,
+        items: parse_num_items(params)?,
+    })
+}
+
+/// The parser of the absolute offset mode of `/api/v2/transaction`: its `offset`
+/// parameter is a transaction global index bound the backends seek with
+/// (`WHERE tx_global_index < $1` in the Postgres backend, `range(..tx_global_index)`
+/// in the in-memory one), not a skip count, so the skipped-row cap of
+/// [`get_offset_and_items`] doesn't apply and the index is only bounded by the
+/// signed 64-bit range it occupies in the Postgres storage; past that range the
+/// request is rejected here as a client error instead of surfacing as the
+/// storage-layer `TxGlobalIndexTooHigh` overflow, which the endpoint maps to an
+/// internal server error.
+fn get_absolute_offset_and_items(
+    params: &BTreeMap<String, String>,
+) -> Result<OffsetAndItems, ApiServerWebServerError> {
+    const TX_GLOBAL_INDEX_MAX: u64 = i64::MAX as u64;
+
+    let offset = parse_offset(params)?;
+    ensure!(
+        offset <= TX_GLOBAL_INDEX_MAX,
+        ApiServerWebServerError::ClientError(ApiServerWebServerClientError::TxGlobalIndexTooHigh(
+            TX_GLOBAL_INDEX_MAX
+        ))
+    );
+
+    Ok(OffsetAndItems {
+        offset,
+        items: parse_num_items(params)?,
+    })
 }
 
 #[cfg(test)]
@@ -3126,5 +3211,48 @@ mod tests {
                 "truncated": true,
             })
         );
+    }
+
+    /// The legacy offset parser rejects an offset past the skip cap as a client
+    /// error naming the cap, and accepts the cap boundary.
+    #[test]
+    fn legacy_offset_parser_caps_the_skip_count() {
+        let params = BTreeMap::from([("offset".to_string(), "1000001".to_string())]);
+        assert!(matches!(
+            get_offset_and_items(&params),
+            Err(ApiServerWebServerError::ClientError(
+                ApiServerWebServerClientError::OffsetTooLarge(OFFSET_MAX)
+            ))
+        ));
+
+        let params = BTreeMap::from([("offset".to_string(), "1000000".to_string())]);
+        let offset_and_items =
+            get_offset_and_items(&params).expect("the cap boundary offset is valid");
+        assert_eq!(offset_and_items.offset, OFFSET_MAX);
+    }
+
+    /// The absolute offset parser is exempt from the skip cap: its offset is a
+    /// transaction global index bound, not a skip count, so an index past the cap
+    /// parses fine and only the signed 64-bit range of the index is rejected.
+    #[test]
+    fn absolute_offset_parser_is_exempt_from_the_skip_cap() {
+        let params = BTreeMap::from([("offset".to_string(), "1000001".to_string())]);
+        let offset_and_items =
+            get_absolute_offset_and_items(&params).expect("a seek bound needs no skip cap");
+        assert_eq!(offset_and_items.offset, 1000001);
+
+        let params = BTreeMap::from([("offset".to_string(), (i64::MAX as u64 + 1).to_string())]);
+        let index_range_bound = i64::MAX as u64;
+        assert!(matches!(
+            get_absolute_offset_and_items(&params),
+            Err(ApiServerWebServerError::ClientError(
+                ApiServerWebServerClientError::TxGlobalIndexTooHigh(bound)
+            )) if bound == index_range_bound
+        ));
+
+        let params = BTreeMap::from([("offset".to_string(), i64::MAX.to_string())]);
+        let offset_and_items =
+            get_absolute_offset_and_items(&params).expect("the index range boundary is valid");
+        assert_eq!(offset_and_items.offset, i64::MAX as u64);
     }
 }

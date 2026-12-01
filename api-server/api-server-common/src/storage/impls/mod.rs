@@ -17,7 +17,7 @@
 // drop-and-rescan; do it whenever a change alters how already-indexed rows
 // are derived (schema changes, new derived columns or statistics), so that
 // databases written by older builds do not keep serving stale derived data.
-pub const CURRENT_STORAGE_VERSION: u32 = 30;
+pub const CURRENT_STORAGE_VERSION: u32 = 31;
 
 pub mod in_memory;
 pub mod postgres;

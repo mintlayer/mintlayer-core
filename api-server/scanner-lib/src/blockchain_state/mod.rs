@@ -813,7 +813,13 @@ async fn capture_main_chain_block_ids<T: ApiServerStorageRead>(
 // re-drives them from `get_locked_utxos_until_now`; deleting the row would
 // permanently lose the unlock (the balance would stay locked and the UTXO
 // unservable). Expired rows are only removed by the reorg cleanup above the
-// lock's creation height.
+// lock's creation height. This holds for consumed UTXOs as well: the same
+// rollback deletes the unlocked UTXO row written at the expiry height, and
+// the re-driven unlock is what lets the reconnected spending block consume
+// it again, so the retention cannot stop at "already spent". Bounding it to
+// expiry + N blocks needs an agreed reorg-horizon bound; without one, this
+// table is the one storage that grows with every lock ever created (the
+// per-block expiry lookup itself is served from the expiry indexes).
 mod perf_timing;
 
 use perf_timing::{
@@ -1049,6 +1055,82 @@ async fn decrease_statistic_amount(
     _block_height: BlockHeight,
 ) -> Result<(), ApiServerStorageError> {
     acc.add_statistic_delta(statistic, coin_or_token_id, -amount_delta_i128(amount));
+    Ok(())
+}
+
+/// The open-order statistic deltas of a fill, shared by the deprecated V0
+/// (`TxInput::AccountCommand`) and the V1 (`TxInput::OrderAccountCommand`)
+/// arms, so the two wirings cannot drift apart. The fill pays the give amount
+/// it matched out of the order to the taker and locks the taker's ask payment
+/// in the order until the conclusion; both sides move the bucket credited at
+/// the order creation (see the CreateOrder arm of
+/// update_tables_from_transaction_outputs). The arithmetic cannot underflow
+/// on consensus-valid blocks (the filled amount is bounded by the give
+/// balance and a fill cannot exceed the ask balance), so an underflow means
+/// the indexed state diverged from the chain: surface it as an invalid-block
+/// error that rejects the batch instead of panicking mid-batch.
+async fn open_order_fill_deltas(
+    acc: &mut BalanceAccumulator,
+    order_id: &OrderId,
+    order: &Order,
+    filled_order: &Order,
+    fill_amount_in_ask_currency: &Amount,
+    block_height: BlockHeight,
+) -> Result<(), ApiServerStorageError> {
+    let filled_amount = (order.give_balance - filled_order.give_balance).ok_or_else(|| {
+        ApiServerStorageError::InvalidBlock(format!(
+            "open order {order_id}: fill amount underflow at height {block_height}"
+        ))
+    })?;
+    decrease_statistic_amount(
+        acc,
+        CoinOrTokenStatistic::OpenOrder,
+        &filled_amount,
+        order.give_currency,
+        block_height,
+    )
+    .await?;
+    increase_statistic_amount(
+        acc,
+        CoinOrTokenStatistic::OpenOrder,
+        fill_amount_in_ask_currency,
+        order.ask_currency,
+        block_height,
+    )
+    .await?;
+    Ok(())
+}
+
+/// The open-order statistic deltas of a conclusion, shared by the V0 and V1
+/// arms (see `open_order_fill_deltas`): the conclusion releases the remaining
+/// give balance and the accumulated ask-currency payments of the fills.
+async fn open_order_conclusion_deltas(
+    acc: &mut BalanceAccumulator,
+    order_id: &OrderId,
+    order: &Order,
+    block_height: BlockHeight,
+) -> Result<(), ApiServerStorageError> {
+    let accumulated_ask_amount = (order.initially_asked - order.ask_balance).ok_or_else(|| {
+        ApiServerStorageError::InvalidBlock(format!(
+            "open order {order_id}: ask balance underflow at height {block_height}"
+        ))
+    })?;
+    decrease_statistic_amount(
+        acc,
+        CoinOrTokenStatistic::OpenOrder,
+        &order.give_balance,
+        order.give_currency,
+        block_height,
+    )
+    .await?;
+    decrease_statistic_amount(
+        acc,
+        CoinOrTokenStatistic::OpenOrder,
+        &accumulated_ask_amount,
+        order.ask_currency,
+        block_height,
+    )
+    .await?;
     Ok(())
 }
 
@@ -2482,18 +2564,34 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                         .get_order_at_or_below_height(*order_id, block_height)
                         .await?
                         .expect("must exist");
-                    let order =
-                        order.fill(&chain_config, block_height, *fill_amount_in_ask_currency);
+                    let filled_order = order.clone().fill(
+                        &chain_config,
+                        block_height,
+                        *fill_amount_in_ask_currency,
+                    );
 
-                    db_tx.set_order_at_height(*order_id, &order, block_height).await?;
+                    open_order_fill_deltas(
+                        acc,
+                        order_id,
+                        &order,
+                        &filled_order,
+                        fill_amount_in_ask_currency,
+                        block_height,
+                    )
+                    .await?;
 
-                    update_tokens_for_order(&order, &mut transaction_tokens);
+                    db_tx.set_order_at_height(*order_id, &filled_order, block_height).await?;
+
+                    update_tokens_for_order(&filled_order, &mut transaction_tokens);
                 }
                 AccountCommand::ConcludeOrder(order_id) => {
                     let order = db_tx
                         .get_order_at_or_below_height(*order_id, block_height)
                         .await?
                         .expect("must exist");
+
+                    open_order_conclusion_deltas(acc, order_id, &order, block_height).await?;
+
                     let order = order.conclude();
 
                     db_tx.set_order_at_height(*order_id, &order, block_height).await?;
@@ -2507,17 +2605,33 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                         .get_order_at_or_below_height(*order_id, block_height)
                         .await?
                         .expect("must exist");
-                    let order =
-                        order.fill(&chain_config, block_height, *fill_amount_in_ask_currency);
+                    let filled_order = order.clone().fill(
+                        &chain_config,
+                        block_height,
+                        *fill_amount_in_ask_currency,
+                    );
 
-                    db_tx.set_order_at_height(*order_id, &order, block_height).await?;
-                    update_tokens_for_order(&order, &mut transaction_tokens);
+                    open_order_fill_deltas(
+                        acc,
+                        order_id,
+                        &order,
+                        &filled_order,
+                        fill_amount_in_ask_currency,
+                        block_height,
+                    )
+                    .await?;
+
+                    db_tx.set_order_at_height(*order_id, &filled_order, block_height).await?;
+                    update_tokens_for_order(&filled_order, &mut transaction_tokens);
                 }
                 OrderAccountCommand::ConcludeOrder(order_id) => {
                     let order = db_tx
                         .get_order_at_or_below_height(*order_id, block_height)
                         .await?
                         .expect("must exist");
+
+                    open_order_conclusion_deltas(acc, order_id, &order, block_height).await?;
+
                     let order = order.conclude();
 
                     db_tx.set_order_at_height(*order_id, &order, block_height).await?;
@@ -3326,6 +3440,28 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
 
                 let (ask_currency, ask_balance) = amount_and_currency(order_data.ask());
                 let (give_currency, give_balance) = amount_and_currency(order_data.give());
+
+                // Only the give amount is locked by the order (the ask amount
+                // is the price the takers pay into it), and it is neither an
+                // address balance nor a pool/stake balance while the order is
+                // open, so it is credited to its own statistic bucket. The
+                // fills pay the give amount out to the takers and hold the
+                // takers' ask payments, and the conclusion releases both (see
+                // the FillOrder/ConcludeOrder arms of
+                // update_tables_from_transaction_inputs). Block-reward-sourced
+                // orders are impossible (the reward purposes check admits only
+                // stake-kernel outputs) and genesis orders are not indexed at
+                // all, so the no-op CreateOrder arm of
+                // update_tables_from_block_reward stays symmetric with the
+                // fill/conclude arms.
+                increase_statistic_amount(
+                    acc,
+                    CoinOrTokenStatistic::OpenOrder,
+                    &give_balance,
+                    give_currency,
+                    block_height,
+                )
+                .await?;
 
                 let order = Order {
                     creation_block_height: block_height,

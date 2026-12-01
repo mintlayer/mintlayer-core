@@ -2014,12 +2014,8 @@ where
 
         let random_token_id = TokenId::random_using(&mut rng);
         let random_coin_or_token_id = CoinOrTokenId::TokenId(random_token_id);
-        let random_statistic = match rng.random_range(0..4) {
-            0 => CoinOrTokenStatistic::CirculatingSupply,
-            1 => CoinOrTokenStatistic::Staked,
-            2 => CoinOrTokenStatistic::Burned,
-            _ => CoinOrTokenStatistic::Preminted,
-        };
+        let random_statistic = CoinOrTokenStatistic::VARIANTS
+            [rng.random_range(0..CoinOrTokenStatistic::VARIANTS.len())];
 
         let amount = db_tx.get_statistic(random_statistic, random_coin_or_token_id).await.unwrap();
         assert!(amount.is_none());
@@ -2682,6 +2678,159 @@ where
 }
 
 /// Holders of an asset: the top address amounts with keyset (cursor) pagination.
+/// The stored rows must keep the reconciliation identity: the open-order
+/// bucket must attribute exactly the stored order's locked value (the
+/// remaining give balance plus the accumulated ask payments of the fills,
+/// `accumulated_ask`). Returns the stored order for the caller's follow-up
+/// assertions.
+async fn assert_open_order_identity<T: ApiServerStorageRead>(
+    db_tx: &T,
+    order_id: OrderId,
+    accumulated_ask: Amount,
+) -> Order {
+    let order = db_tx.get_order(order_id).await.unwrap().expect("order row missing");
+    assert_eq!(
+        db_tx
+            .get_statistic(CoinOrTokenStatistic::OpenOrder, order.give_currency)
+            .await
+            .unwrap()
+            .unwrap_or(Amount::ZERO),
+        order.give_balance
+    );
+    assert_eq!(
+        db_tx
+            .get_statistic(CoinOrTokenStatistic::OpenOrder, order.ask_currency)
+            .await
+            .unwrap()
+            .unwrap_or(Amount::ZERO),
+        accumulated_ask
+    );
+    order
+}
+
+/// The order rows and the open-order statistic rows must mirror each other
+/// through the order lifecycle (creation, fill, conclusion) and roll back
+/// together above the reorg cut, so the storage keeps the reconciliation
+/// identity (the open-order bucket holds exactly the locked value of the
+/// stored orders) exact in both directions.
+async fn open_order_statistic_reconciles_and_rolls_back<S, Fut, F>(
+    storage_maker: Arc<F>,
+    seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(seed_maker());
+
+    let mut storage = storage_maker().await;
+    let mut db_tx = storage.transaction_rw().await.unwrap();
+    let chain_config = create_unit_test_config();
+    db_tx.reinitialize_storage(&chain_config).await.unwrap();
+
+    let (h10, h20, h30) = (
+        BlockHeight::new(10),
+        BlockHeight::new(20),
+        BlockHeight::new(30),
+    );
+    let token_id = TokenId::random_using(&mut rng);
+
+    // the order gives tokens for coins, so both statistic dimensions move
+    let (order_id, order_created) = random_order(
+        &mut rng,
+        h10,
+        CoinOrTokenId::Coin,
+        CoinOrTokenId::TokenId(token_id),
+    );
+    let fill_amount = (order_created.initially_asked / 2).unwrap();
+    let order_filled = order_created.clone().fill(&chain_config, h20, fill_amount);
+    let order_concluded = order_filled.clone().conclude();
+
+    // creation: the give amount is credited to the open-order bucket
+    db_tx.set_order_at_height(order_id, &order_created, h10).await.unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_created.give_currency,
+            h10,
+            order_created.give_balance,
+        )
+        .await
+        .unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_created.ask_currency,
+            h10,
+            Amount::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_open_order_identity(&db_tx, order_id, Amount::ZERO).await;
+
+    // fill: the give payout leaves the bucket and the taker's ask payment is
+    // locked in it until the conclusion
+    db_tx.set_order_at_height(order_id, &order_filled, h20).await.unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_filled.give_currency,
+            h20,
+            order_filled.give_balance,
+        )
+        .await
+        .unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_filled.ask_currency,
+            h20,
+            fill_amount,
+        )
+        .await
+        .unwrap();
+    assert_open_order_identity(&db_tx, order_id, fill_amount).await;
+
+    // conclusion: both balances are released
+    db_tx.set_order_at_height(order_id, &order_concluded, h30).await.unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_concluded.give_currency,
+            h30,
+            Amount::ZERO,
+        )
+        .await
+        .unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_concluded.ask_currency,
+            h30,
+            Amount::ZERO,
+        )
+        .await
+        .unwrap();
+    let concluded = assert_open_order_identity(&db_tx, order_id, Amount::ZERO).await;
+    assert_eq!(concluded, order_concluded);
+
+    // the reorg cuts: the order rows and the statistic rows roll back above
+    // the same height, restoring the previous lifecycle states exactly
+    db_tx.del_orders_above_height(h20).await.unwrap();
+    db_tx.del_statistics_above_height(h20).await.unwrap();
+    let filled = assert_open_order_identity(&db_tx, order_id, fill_amount).await;
+    assert_eq!(filled, order_filled);
+
+    db_tx.del_orders_above_height(h10).await.unwrap();
+    db_tx.del_statistics_above_height(h10).await.unwrap();
+    let created = assert_open_order_identity(&db_tx, order_id, Amount::ZERO).await;
+    assert_eq!(created, order_created);
+
+    db_tx.commit().await.unwrap();
+    Ok(())
+}
+
 async fn top_address_amounts<S, Fut, F>(
     storage_maker: Arc<F>,
     seed_maker: Box<dyn Fn() -> Seed + Send>,
@@ -3042,6 +3191,49 @@ where
     assert!(entries.windows(2).all(|pair| pair[0].0 >= pair[1].0));
     assert!(!has_more);
 
+    // REGRESSION GUARD (mixed magnitudes): balances whose TEXT representation
+    // orders differently from their numeric value. The Postgres select casts
+    // the balances to text; a bare name in ORDER BY resolves to the OUTPUT
+    // column first, so an unaliased `ask_balance::text` makes
+    // `ORDER BY ask_balance DESC` sort by the text of the atoms ('99' above
+    // '100' and above '1000000000000000000'), returning a lexicographic book
+    // instead of the numeric balance order both backends must honor — and,
+    // once the cap truncates the book, deciding which live orders are
+    // omitted. 10^18 must rank above 100, which must rank above 99.
+    let mixed_give = Amount::from_atoms(1000);
+    let mixed_orders = [
+        (BlockHeight::new(201), Amount::from_atoms(99)),
+        (BlockHeight::new(202), Amount::from_atoms(100)),
+        (
+            BlockHeight::new(203),
+            Amount::from_atoms(10_000_000_000_000_000_000),
+        ),
+    ];
+    for (creation_height, ask_amount) in mixed_orders {
+        let (order_id, order) = order_with_balances(
+            &mut rng,
+            creation_height,
+            CoinOrTokenId::Coin,
+            CoinOrTokenId::TokenId(token2),
+            ask_amount,
+            mixed_give,
+        );
+        db_tx.set_order_at_height(order_id, &order, creation_height).await.unwrap();
+    }
+    let (mixed_entries, has_more) = db_tx
+        .get_order_book_entries(CoinOrTokenId::Coin, CoinOrTokenId::TokenId(token2))
+        .await
+        .unwrap();
+    assert_eq!(
+        mixed_entries,
+        vec![
+            (Amount::from_atoms(10_000_000_000_000_000_000), mixed_give),
+            (Amount::from_atoms(100), mixed_give),
+            (Amount::from_atoms(99), mixed_give),
+        ]
+    );
+    assert!(!has_more);
+
     db_tx.commit().await.unwrap();
     Ok(())
 }
@@ -3382,6 +3574,35 @@ fn random_order(
     (order_id, order)
 }
 
+/// `random_order` with pinned balances: the mixed-magnitude order-book
+/// regression below needs ask balances whose text order disagrees with their
+/// numeric order, which random four-digit balances cannot produce.
+fn order_with_balances(
+    rng: &mut impl CryptoRng,
+    creation_height: BlockHeight,
+    ask_currency: CoinOrTokenId,
+    give_currency: CoinOrTokenId,
+    ask_amount: Amount,
+    give_amount: Amount,
+) -> (OrderId, Order) {
+    let order_id = OrderId::random_using(rng);
+    let (_, pk) = PrivateKey::new_from_rng(rng, KeyKind::Secp256k1Schnorr);
+    let conclude_destination = Destination::PublicKeyHash(PublicKeyHash::from(&pk));
+    let order = Order {
+        creation_block_height: creation_height,
+        conclude_destination,
+        give_currency,
+        initially_given: give_amount,
+        give_balance: give_amount,
+        ask_currency,
+        initially_asked: ask_amount,
+        ask_balance: ask_amount,
+        is_frozen: false,
+        next_nonce: AccountNonce::new(rng.random::<u64>()),
+    };
+    (order_id, order)
+}
+
 /// The offset passed to `get_token_transactions` skips over the newest entries of the token's
 /// transaction list, matching the skip-N semantics of the offset parameter the HTTP API passes:
 /// offset 0 starts at the newest transaction, and an offset at or past the end of the list
@@ -3461,6 +3682,292 @@ where
     Ok(())
 }
 
+/// The expiry lookup must return exactly the locked UTXOs whose latest lock
+/// matches, across re-creations and rollbacks: fresh rows of both lock kinds,
+/// a re-creation with a different lock kind (the reorg path deletes the row
+/// above a height and re-inserts it), and the deletion of that re-created
+/// row. Both backends resolve this lookup through their expiry indexes, so
+/// any index drift shows up as a missing or stale row here.
+pub async fn locked_utxo_expiry_lookups_track_relocks<S, Fut, F>(
+    storage_maker: Arc<F>,
+    _seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(Seed::from_entropy_and_print("locked_utxo_expiry_lookups"));
+    let chain_config = create_unit_test_config();
+    let (_, alice_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let alice_destination = Destination::PublicKeyHash(PublicKeyHash::from(&alice_pk));
+    let alice_address = Address::<Destination>::new(&chain_config, alice_destination.clone())
+        .expect("Unable to encode destination");
+
+    let mut storage = storage_maker().await;
+
+    {
+        let mut tx = storage.transaction_rw().await.unwrap();
+        tx.reinitialize_storage(&chain_config).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let creation_height = BlockHeight::new(100);
+    let base_time = BlockTimestamp::from_int_seconds(1_000_000);
+
+    async fn set_locked<T: ApiServerTransactionRw>(
+        db_tx: &mut T,
+        destination: &Destination,
+        address: &Address<Destination>,
+        amount: u128,
+        outpoint: &UtxoOutPoint,
+        lock: UtxoLock,
+        height: BlockHeight,
+    ) {
+        let locked_utxo = LockedUtxo::new(
+            TxOutput::Transfer(
+                OutputValue::Coin(Amount::from_atoms(amount)),
+                destination.clone(),
+            ),
+            None,
+            lock,
+        );
+        db_tx
+            .set_locked_utxo_at_height(outpoint.clone(), locked_utxo, &[address.as_str()], height)
+            .await
+            .unwrap();
+    }
+
+    let random_outpoint = |rng: &mut _| {
+        UtxoOutPoint::new(
+            OutPointSourceId::Transaction(Id::<Transaction>::random_using(rng)),
+            0,
+        )
+    };
+
+    // The outpoints are stable across the rollbacks below, like the scanner's
+    // reorg path, which re-creates the same row after deleting it.
+    let height_one = random_outpoint(&mut rng);
+    let height_two_a = random_outpoint(&mut rng);
+    let height_two_b = random_outpoint(&mut rng);
+    let time_one = random_outpoint(&mut rng);
+    let time_two = random_outpoint(&mut rng);
+
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+
+        macro_rules! lookup {
+            ($height:expr, $from:expr, $to:expr) => {{
+                db_tx
+                    .get_locked_utxos_until_now($height, ($from, $to))
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|(outpoint, _)| outpoint)
+                    .collect::<BTreeSet<UtxoOutPoint>>()
+            }};
+        }
+
+        let time_at = |seconds| base_time.add_int_seconds(seconds).unwrap();
+
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1001,
+            &height_one,
+            UtxoLock::UntilHeight(BlockHeight::new(101)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1002,
+            &height_two_a,
+            UtxoLock::UntilHeight(BlockHeight::new(102)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1003,
+            &height_two_b,
+            UtxoLock::UntilHeight(BlockHeight::new(102)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1004,
+            &time_one,
+            UtxoLock::UntilTime(time_at(100)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1005,
+            &time_two,
+            UtxoLock::UntilTime(time_at(200)),
+            creation_height,
+        )
+        .await;
+
+        // Fresh rows: each expiry position returns exactly its own rows, at
+        // and around both lock kinds' boundaries.
+        let no_rows = BTreeSet::new();
+        assert_eq!(
+            lookup!(creation_height, base_time, base_time),
+            no_rows,
+            "nothing expires at the creation height/time"
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(101), base_time, base_time),
+            BTreeSet::from_iter([height_one.clone()]),
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(102), base_time, base_time),
+            BTreeSet::from_iter([height_two_a.clone(), height_two_b.clone()]),
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(103), base_time, base_time),
+            no_rows,
+            "the height lookup must not match past its exact expiry height"
+        );
+        assert_eq!(lookup!(creation_height, base_time, time_at(99)), no_rows,);
+        assert_eq!(
+            lookup!(creation_height, base_time, time_at(100)),
+            BTreeSet::from_iter([time_one.clone()]),
+            "the lower time boundary is exclusive"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(100), time_at(200)),
+            BTreeSet::from_iter([time_two.clone()]),
+            "the upper time boundary is inclusive"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(200), time_at(300)),
+            no_rows,
+            "the time lookup must not match past its exact expiry time"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(300), time_at(0)),
+            no_rows,
+            "an inverted time window (the median time past can move backwards) must be empty"
+        );
+
+        // Re-create `height_one` under a time lock after rolling everything
+        // back above the creation height minus one (the reorg path): the
+        // height expiry must stop matching that outpoint and the time expiry
+        // must pick the row up.
+        db_tx
+            .del_locked_utxo_above_height(creation_height.prev_height().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            lookup!(BlockHeight::new(101), base_time, base_time),
+            no_rows,
+            "the rolled-back rows must be gone"
+        );
+
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1006,
+            &height_two_a,
+            UtxoLock::UntilHeight(BlockHeight::new(102)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1007,
+            &height_two_b,
+            UtxoLock::UntilHeight(BlockHeight::new(102)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1008,
+            &time_one,
+            UtxoLock::UntilTime(time_at(100)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1009,
+            &time_two,
+            UtxoLock::UntilTime(time_at(200)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1010,
+            &height_one,
+            UtxoLock::UntilTime(time_at(50)),
+            creation_height.next_height(),
+        )
+        .await;
+
+        assert_eq!(
+            lookup!(BlockHeight::new(101), base_time, base_time),
+            no_rows,
+            "the re-created row must no longer expire by height"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(50), time_at(100)),
+            BTreeSet::from_iter([time_one.clone()]),
+            "a lock expiring exactly at the lower bound is not yet expired"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(49), time_at(100)),
+            BTreeSet::from_iter([height_one.clone(), time_one.clone()]),
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(102), base_time, base_time),
+            BTreeSet::from_iter([height_two_a.clone(), height_two_b.clone()]),
+        );
+
+        // Deleting the re-created row (a rollback above its creation height)
+        // must remove it from the time expiry again.
+        db_tx.del_locked_utxo_above_height(creation_height).await.unwrap();
+        assert_eq!(
+            lookup!(creation_height, time_at(49), time_at(100)),
+            BTreeSet::from_iter([time_one.clone()]),
+            "the deleted re-creation must stop matching its time expiry"
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(102), base_time, base_time),
+            BTreeSet::from_iter([height_two_a.clone(), height_two_b.clone()]),
+            "untouched rows must keep matching"
+        );
+
+        db_tx.rollback().await.unwrap();
+    }
+
+    Ok(())
+}
+
 pub fn build_tests<S, Fut, F: Fn() -> Fut + Send + Sync + 'static>(
     storage_maker: Arc<F>,
 ) -> impl Iterator<Item = libtest_mimic::Trial>
@@ -3471,6 +3978,10 @@ where
     vec![
         make_test!(initialization, storage_maker.clone()),
         make_test!(set_get, storage_maker.clone()),
+        make_test!(
+            locked_utxo_expiry_lookups_track_relocks,
+            storage_maker.clone()
+        ),
         make_test!(token_transactions_offset_paging, storage_maker.clone()),
         make_test!(pool_data_keyset, storage_maker.clone()),
         make_test!(
@@ -3478,6 +3989,10 @@ where
             storage_maker.clone()
         ),
         make_test!(point_in_time_order_and_token_reads, storage_maker.clone()),
+        make_test!(
+            open_order_statistic_reconciles_and_rolls_back,
+            storage_maker.clone()
+        ),
         make_test!(top_address_amounts, storage_maker.clone()),
         make_test!(order_book_entries, storage_maker.clone()),
         make_test!(get_utxos_batch_semantics, storage_maker.clone()),

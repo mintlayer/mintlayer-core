@@ -35,8 +35,9 @@ use common::{
     chain::{
         AccountCommand, AccountNonce, AccountSpending, AccountType, ChainConfig,
         ChainstateUpgradeBuilder, ConsensusUpgrade, DelegationId, Destination, GenBlockId,
-        NetUpgrades, OrderId, OutPointSourceId, PoSChainConfigBuilder, PoolId,
-        TokenIdGenerationVersion, Transaction, TxInput, TxOutput, UtxoOutPoint,
+        NetUpgrades, OrderAccountCommand, OrderId, OrdersVersion, OutPointSourceId,
+        PoSChainConfigBuilder, PoolId, TokenIdGenerationVersion, Transaction, TxInput, TxOutput,
+        UtxoOutPoint,
         block::timestamp::BlockTimestamp,
         config::create_unit_test_config,
         make_delegation_id, make_order_id, make_token_id,
@@ -50,7 +51,9 @@ use crypto::{
     key::{KeyKind, PrivateKey},
     vrf::{VRFKeyKind, VRFPrivateKey},
 };
-use orders_accounting::{OrderData, OrdersAccountingOperations, OrdersAccountingView};
+use orders_accounting::{
+    OrderData, OrdersAccountingOperations, OrdersAccountingView, calculate_filled_amount,
+};
 use pos_accounting::PoSAccountingView;
 use randomness::RngExt as _;
 use rstest::rstest;
@@ -384,6 +387,16 @@ async fn simulation(
 
             let orders_store = OrderAccountingAdapterToCheckFees::new(tf.chainstate.as_ref());
             let mut new_orders_cache = orders_accounting::OrdersAccountingCache::new(&orders_store);
+            // The cache the statistics oracle replays the block's fill and
+            // conclusion commands on, so the expected deltas of the later
+            // commands of the same block (e.g. a conclusion right after a fill)
+            // derive from the balances including them, mirroring the maker's
+            // sequential replay of the block's transactions. The fee
+            // accumulator below replays each transaction's commands on its own
+            // per-transaction delta over `new_orders_cache`, which must
+            // therefore stay at the post-create state.
+            let mut statistics_orders_cache =
+                orders_accounting::OrdersAccountingCache::new(&orders_store);
 
             let mut all_inputs_utxos = Vec::new();
             for tx in block.transactions() {
@@ -431,6 +444,9 @@ async fn simulation(
                         let _ = new_orders_cache
                             .create_order(order_id, order_data.as_ref().clone().into())
                             .unwrap();
+                        let _ = statistics_orders_cache
+                            .create_order(order_id, order_data.as_ref().clone().into())
+                            .unwrap();
                         order_ids.insert(order_id);
                     }
                 });
@@ -440,6 +456,7 @@ async fn simulation(
                     tx.transaction(),
                     &chain_config,
                     tf.chainstate.as_ref(),
+                    &mut statistics_orders_cache,
                     inputs_utxos.as_slice(),
                     block_height,
                 );
@@ -543,6 +560,121 @@ async fn simulation(
     }
 }
 
+/// Credit `amount` of `coin_or_token` to the open-order bucket.
+fn add_open_order_value(
+    statistics: &mut BTreeMap<CoinOrTokenStatistic, BTreeMap<CoinOrTokenId, Amount>>,
+    coin_or_token: CoinOrTokenId,
+    amount: Amount,
+) {
+    statistics
+        .entry(CoinOrTokenStatistic::OpenOrder)
+        .or_default()
+        .entry(coin_or_token)
+        .and_modify(|entry| *entry = (*entry + amount).unwrap())
+        .or_insert(amount);
+}
+
+/// Debit `amount` of `coin_or_token` from the open-order bucket.
+fn subtract_open_order_value(
+    statistics: &mut BTreeMap<CoinOrTokenStatistic, BTreeMap<CoinOrTokenId, Amount>>,
+    coin_or_token: CoinOrTokenId,
+    amount: Amount,
+) {
+    let open_order = statistics
+        .entry(CoinOrTokenStatistic::OpenOrder)
+        .or_default()
+        .entry(coin_or_token)
+        .or_insert(Amount::ZERO);
+    *open_order = (*open_order - amount)
+        .unwrap_or_else(|| panic!("OpenOrder statistic underflow for {coin_or_token:?}"));
+}
+
+/// The fill's effect on the open-order bucket: the give amount the fill pays
+/// out leaves the bucket and the taker's ask payment is locked in it until
+/// the conclusion, mirroring the scanner's computation of the filled amount
+/// (original price in orders v1, remaining balances in orders v0). The fill is
+/// also replayed on the orders cache so the expected deltas of the later
+/// commands of the same block derive from the balances including it.
+fn apply_fill_to_open_order<
+    O: OrdersAccountingView<Error = orders_accounting::Error> + OrdersAccountingOperations,
+>(
+    statistics: &mut BTreeMap<CoinOrTokenStatistic, BTreeMap<CoinOrTokenId, Amount>>,
+    chain_config: &ChainConfig,
+    block_height: BlockHeight,
+    orders_cache: &mut O,
+    order_id: &OrderId,
+    fill_amount_in_ask_currency: Amount,
+) {
+    let order_data = orders_cache
+        .get_order_data(order_id)
+        .unwrap()
+        .unwrap_or_else(|| panic!("order {order_id:x} filled by the simulation must exist"));
+    let ask_balance = orders_cache.get_ask_balance(order_id).unwrap();
+    let give_balance = orders_cache.get_give_balance(order_id).unwrap();
+    let orders_version = chain_config
+        .chainstate_upgrades()
+        .version_at_height(block_height)
+        .1
+        .orders_version();
+    let filled_amount = match orders_version {
+        OrdersVersion::V0 => {
+            calculate_filled_amount(ask_balance, give_balance, fill_amount_in_ask_currency)
+        }
+        OrdersVersion::V1 => calculate_filled_amount(
+            order_data.ask().amount(),
+            order_data.give().amount(),
+            fill_amount_in_ask_currency,
+        ),
+    }
+    .unwrap_or_else(|| panic!("no fill amount overflow in the simulation"));
+
+    let ask_currency = CoinOrTokenId::from_output_value(order_data.ask())
+        .expect("no token v0 orders in the simulation");
+    let give_currency = CoinOrTokenId::from_output_value(order_data.give())
+        .expect("no token v0 orders in the simulation");
+
+    subtract_open_order_value(statistics, give_currency, filled_amount);
+    add_open_order_value(statistics, ask_currency, fill_amount_in_ask_currency);
+
+    let _ = orders_cache
+        .fill_order(*order_id, fill_amount_in_ask_currency, orders_version)
+        .unwrap();
+}
+
+/// The conclusion's effect on the open-order bucket: the remaining give
+/// balance and the accumulated ask payments of the fills leave it, mirroring
+/// the scanner's computation of the released amounts. The conclusion is also
+/// replayed on the orders cache so the later commands of the same block see
+/// the order as concluded.
+fn apply_conclusion_to_open_order<
+    O: OrdersAccountingView<Error = orders_accounting::Error> + OrdersAccountingOperations,
+>(
+    statistics: &mut BTreeMap<CoinOrTokenStatistic, BTreeMap<CoinOrTokenId, Amount>>,
+    orders_cache: &mut O,
+    order_id: &OrderId,
+) {
+    let order_data = orders_cache
+        .get_order_data(order_id)
+        .unwrap()
+        .unwrap_or_else(|| panic!("order {order_id:x} concluded by the simulation must exist"));
+    let ask_balance = orders_cache.get_ask_balance(order_id).unwrap();
+    let give_balance = orders_cache.get_give_balance(order_id).unwrap();
+
+    let ask_currency = CoinOrTokenId::from_output_value(order_data.ask())
+        .expect("no token v0 orders in the simulation");
+    let give_currency = CoinOrTokenId::from_output_value(order_data.give())
+        .expect("no token v0 orders in the simulation");
+
+    subtract_open_order_value(statistics, give_currency, give_balance);
+    subtract_open_order_value(
+        statistics,
+        ask_currency,
+        (order_data.ask().amount() - ask_balance).unwrap(),
+    );
+
+    let _ = orders_cache.conclude_order(*order_id).unwrap();
+}
+
 fn burn_value(
     statistics: &mut BTreeMap<CoinOrTokenStatistic, BTreeMap<CoinOrTokenId, Amount>>,
     burn: &OutputValue,
@@ -571,11 +703,14 @@ fn burn_value(
     *circulating_supply = (*circulating_supply - burn_amount).unwrap();
 }
 
-fn update_statistics(
+fn update_statistics<
+    O: OrdersAccountingView<Error = orders_accounting::Error> + OrdersAccountingOperations,
+>(
     statistics: &mut BTreeMap<CoinOrTokenStatistic, BTreeMap<CoinOrTokenId, Amount>>,
     tx: &Transaction,
     chain_config: &ChainConfig,
     chainstate: &dyn ChainstateInterface,
+    orders_cache: &mut O,
     inputs_utxos: &[Option<TxOutput>],
     block_height: BlockHeight,
 ) {
@@ -624,6 +759,19 @@ fn update_statistics(
             let data_deposit_fee = chain_config.data_deposit_fee(BlockHeight::zero());
             burn_coins(statistics, data_deposit_fee);
         }
+        TxOutput::CreateOrder(order_data) => {
+            // Mirror the scanner: only the give amount is locked by the order
+            // (the ask amount is the price the takers pay into it), so the
+            // give amount is credited to the open-order bucket at creation.
+            let (coin_or_token, give_amount) = match order_data.give() {
+                OutputValue::Coin(amount) => (CoinOrTokenId::Coin, *amount),
+                OutputValue::TokenV0(_) => panic!("unsupported token"),
+                OutputValue::TokenV1(token_id, amount) => {
+                    (CoinOrTokenId::TokenId(*token_id), *amount)
+                }
+            };
+            add_open_order_value(statistics, coin_or_token, give_amount);
+        }
         TxOutput::DelegateStaking(to_stake, _) => {
             statistics
                 .entry(CoinOrTokenStatistic::Staked)
@@ -635,8 +783,7 @@ fn update_statistics(
         | TxOutput::CreateDelegationId(_, _)
         | TxOutput::Transfer(_, _)
         | TxOutput::LockThenTransfer(_, _, _)
-        | TxOutput::ProduceBlockFromStake(_, _)
-        | TxOutput::CreateOrder(_) => {}
+        | TxOutput::ProduceBlockFromStake(_, _) => {}
     });
 
     let mut spent_pools = BTreeSet::new();
@@ -754,9 +901,36 @@ fn update_statistics(
                 let token_change_metadata_fee = chain_config.token_change_metadata_uri_fee();
                 burn_coins(statistics, token_change_metadata_fee);
             }
-            AccountCommand::ConcludeOrder(_) | AccountCommand::FillOrder(_, _, _) => {}
+            AccountCommand::ConcludeOrder(order_id) => {
+                apply_conclusion_to_open_order(statistics, orders_cache, order_id);
+            }
+            AccountCommand::FillOrder(order_id, fill_amount_in_ask_currency, _) => {
+                apply_fill_to_open_order(
+                    statistics,
+                    chain_config,
+                    block_height,
+                    orders_cache,
+                    order_id,
+                    *fill_amount_in_ask_currency,
+                );
+            }
         },
-        TxInput::OrderAccountCommand(..) => {}
+        TxInput::OrderAccountCommand(cmd) => match cmd {
+            OrderAccountCommand::ConcludeOrder(order_id) => {
+                apply_conclusion_to_open_order(statistics, orders_cache, order_id);
+            }
+            OrderAccountCommand::FillOrder(order_id, fill_amount_in_ask_currency) => {
+                apply_fill_to_open_order(
+                    statistics,
+                    chain_config,
+                    block_height,
+                    orders_cache,
+                    order_id,
+                    *fill_amount_in_ask_currency,
+                );
+            }
+            OrderAccountCommand::FreezeOrder(_) => {}
+        },
     });
 }
 
@@ -820,6 +994,14 @@ async fn check_all_statistics(
     check_statistic(
         local_state,
         CoinOrTokenStatistic::OpenHtlc,
+        coin_or_token,
+        statistics,
+    )
+    .await;
+
+    check_statistic(
+        local_state,
+        CoinOrTokenStatistic::OpenOrder,
         coin_or_token,
         statistics,
     )

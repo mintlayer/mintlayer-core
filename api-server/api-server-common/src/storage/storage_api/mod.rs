@@ -97,13 +97,23 @@ pub enum CoinOrTokenStatistic {
     /// exceed the sum of the served balances by exactly the open HTLC
     /// amounts.
     OpenHtlc,
+    /// The value currently locked in open order accounts. An order account
+    /// holds two live balances that no served balance bucket tracks: the
+    /// remaining give amount locked by the maker at creation, and the
+    /// accumulated ask-currency payments of the takers' fills (released to
+    /// the maker at conclusion). The bucket is credited with the give amount
+    /// when the order is created, pays out the give amount and holds the ask
+    /// payment on each fill, and is emptied by the conclusion; without it the
+    /// circulating supply would exceed the sum of the served balances by
+    /// exactly the open order amounts.
+    OpenOrder,
 }
 
 impl CoinOrTokenStatistic {
     /// Order matters: the array is serialized into the `ANY($1)` statistics filter
     /// as text (via `to_string`), so it must stay in sync with the enum variants
     /// AND their string spellings.
-    pub const VARIANTS: [Self; 5] = {
+    pub const VARIANTS: [Self; 6] = {
         // compile-time exhaustiveness guard: adding a variant without updating the
         // array below fails to compile here because this match has no wildcard
         match Self::CirculatingSupply {
@@ -111,7 +121,8 @@ impl CoinOrTokenStatistic {
             | Self::Staked
             | Self::Burned
             | Self::Preminted
-            | Self::OpenHtlc => {}
+            | Self::OpenHtlc
+            | Self::OpenOrder => {}
         }
         [
             Self::CirculatingSupply,
@@ -119,6 +130,7 @@ impl CoinOrTokenStatistic {
             Self::Burned,
             Self::Preminted,
             Self::OpenHtlc,
+            Self::OpenOrder,
         ]
     };
 }
@@ -133,6 +145,7 @@ impl FromStr for CoinOrTokenStatistic {
             "Burned" => Self::Burned,
             "Preminted" => Self::Preminted,
             "OpenHtlc" => Self::OpenHtlc,
+            "OpenOrder" => Self::OpenOrder,
             _ => {
                 return Err(ApiServerStorageError::DeserializationError(format!(
                     "invalid coin or token statistic type: {s}"
@@ -152,6 +165,7 @@ impl Display for CoinOrTokenStatistic {
             Self::Burned => "Burned",
             Self::Preminted => "Preminted",
             Self::OpenHtlc => "OpenHtlc",
+            Self::OpenOrder => "OpenOrder",
         };
 
         f.write_str(str)
@@ -386,7 +400,7 @@ impl Order {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UtxoLock {
     UntilHeight(BlockHeight),
     UntilTime(BlockTimestamp),
@@ -894,7 +908,10 @@ pub trait ApiServerStorageRead: Sync {
     /// expiry block re-drives them from this query. Deleting expired rows
     /// would permanently lose the unlock (the balance would stay locked and
     /// the UTXO unservable), so rows are only removed by the reorg cleanup
-    /// above the lock's creation height.
+    /// above the lock's creation height. This holds for already-consumed
+    /// locks too: the rollback also deletes the unlocked UTXO row stamped at
+    /// the expiry height, and re-driving the unlock is what lets the
+    /// reconnected spending block consume it again.
     async fn get_locked_utxos_until_now(
         &self,
         block_height: BlockHeight,
@@ -1373,6 +1390,21 @@ mod tests {
             .expect("exact spend must succeed");
         assert_eq!(spent.balance(), &Amount::ZERO);
         assert_eq!(spent.next_nonce(), &AccountNonce::new(9));
+    }
+
+    /// The `VARIANTS` array is serialized into the postgres `ANY($1)` statistics
+    /// filter as text and the rows are parsed back with `from_str` (see the
+    /// comment on `VARIANTS`), so every variant's `Display` spelling must
+    /// round-trip through `FromStr`: a drift would make the historical rows
+    /// unparseable or silently unmatched by the filter.
+    #[test]
+    fn coin_or_token_statistic_spelling_roundtrips() {
+        for variant in CoinOrTokenStatistic::VARIANTS {
+            assert_eq!(
+                CoinOrTokenStatistic::from_str(&variant.to_string()),
+                Ok(variant)
+            );
+        }
     }
 
     #[test]
