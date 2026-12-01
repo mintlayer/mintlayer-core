@@ -632,5 +632,24 @@ async fn coin_holders(#[case] seed: Seed) {
     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["error"].as_str().unwrap(), "Invalid cursor");
 
+    // a cursor with the wrong number of keys is rejected, not silently misread: the
+    // holders cursor carries exactly one key, so a cursor carrying more keys than that
+    // is a client error even when its tag matches
+    for keys in [vec!["1", "1"], vec!["1", "1", "1"]] {
+        let keys = keys.into_iter().map(str::to_owned).collect();
+        let cursor = Cursor::new("holders", keys, alice_address.clone().into_string()).encode();
+        let response = reqwest::get(format!(
+            "http://{}:{}/api/v2/statistics/coin/holders?cursor={cursor}",
+            addr.ip(),
+            addr.port()
+        ))
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 400);
+        let body = response.text().await.unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"].as_str().unwrap(), "Invalid cursor");
+    }
+
     shutdown_task(task).await;
 }

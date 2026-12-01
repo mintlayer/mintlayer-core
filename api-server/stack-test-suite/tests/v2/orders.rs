@@ -442,6 +442,19 @@ async fn order_pair_book(#[case] seed: Seed) {
         assert_eq!(body["error"].as_str().unwrap(), "Invalid cursor");
     }
 
+    // a cursor with the wrong number of keys is rejected, not silently misread: the book
+    // cursor keys are exactly (numerator, denominator), so a cursor carrying fewer or
+    // more keys than that is a client error even when its tag matches
+    for keys in [vec!["1"], vec!["1", "1", "1"]] {
+        let keys = keys.into_iter().map(str::to_owned).collect();
+        let cursor = Cursor::new("book-ask", keys, "".to_owned()).encode();
+        let url = format!("/api/v2/order/pair/{ml}_{tkn}/book?side=ask&cursor={cursor}");
+        let (status, body) = get_json(url).await;
+        assert_eq!(status, 400);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"].as_str().unwrap(), "Invalid cursor");
+    }
+
     shutdown_task(task).await;
 }
 

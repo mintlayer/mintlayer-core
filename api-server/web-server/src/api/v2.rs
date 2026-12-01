@@ -2174,6 +2174,14 @@ async fn holders_response<T: ApiServerStorage>(
         Some(cursor_str) => match Cursor::decode_start(cursor_str)? {
             Some(cursor) => {
                 let (keys, tie_break_id) = cursor.into_parts("holders")?;
+                // the holders cursor carries exactly one key; reject anything else
+                // instead of silently ignoring extra entries
+                ensure!(
+                    keys.len() == 1,
+                    ApiServerWebServerError::ClientError(
+                        ApiServerWebServerClientError::InvalidCursor
+                    )
+                );
                 // `Amount::from_atoms` does not range-check, so reject atoms above
                 // the representable maximum up front: a fabricated boundary amount
                 // would otherwise be handed to the storage layer unchecked
@@ -2696,6 +2704,12 @@ pub async fn order_pair_book<T: ApiServerStorage>(
                 let (keys, tie_break_id) = cursor.into_parts(cursor_tag)?;
                 // the book cursor keys are exactly (numerator, denominator) and the
                 // tie-break id is always empty; reject anything else up front
+                ensure!(
+                    keys.len() == 2,
+                    ApiServerWebServerError::ClientError(
+                        ApiServerWebServerClientError::InvalidCursor
+                    )
+                );
                 ensure!(
                     tie_break_id.is_empty(),
                     ApiServerWebServerError::ClientError(

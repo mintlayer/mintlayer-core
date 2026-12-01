@@ -60,6 +60,7 @@ use api_server_common::storage::{
 use api_web_server::{
     ApiServerWebServerState, CachedValues, MempoolQueryClient,
     api::{
+        cursor::Cursor,
         json_helpers::{TokenDecimals, txoutput_to_json},
         web_server,
     },
