@@ -937,3 +937,29 @@ fn connect_disconnect_connect_for_mempool(#[case] seed: Seed) {
     let consumed_derived_verifier = derived_verifier.consume().unwrap();
     flush::flush_to_storage(&mut base_verifier, consumed_derived_verifier).unwrap();
 }
+
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+fn take_tx_undo_from_erased_block_undo(#[case] seed: Seed) {
+    let mut rng = test_utils::random::make_seedable_rng(seed);
+
+    let block_id: Id<Block> = H256::random_using(&mut rng).into();
+    let tx_id: Id<Transaction> = H256::random_using(&mut rng).into();
+    let tx_source = TransactionSource::Chain(block_id);
+
+    // A block whose undo data has been fully consumed and is scheduled for erasure.
+    let mut block_undo_cache =
+        UtxosBlockUndoCache::new_for_test(BTreeMap::from([(tx_source, CachedOperation::Erase)]));
+
+    let fetch_block_undo =
+        |_| -> Result<Option<CachedUtxosBlockUndo>, ConnectTransactionError> { Ok(None) };
+
+    // Taking an undo from such a block must fail with a typed error instead of panicking,
+    // so that callers can fall back to their recovery/invalidation logic.
+    let result = block_undo_cache.take_tx_undo(&tx_source, &tx_id, fetch_block_undo);
+    assert_eq!(
+        result.unwrap_err(),
+        ConnectTransactionError::MissingBlockUndo(tx_source)
+    );
+}
