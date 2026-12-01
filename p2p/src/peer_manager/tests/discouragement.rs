@@ -932,9 +932,7 @@ async fn discouraged_address_repeat_offenses_do_not_re_discourage(#[case] seed: 
     for _ in 0..2 {
         peer_mgr.adjust_peer_score_on_failed_handshake(peer_addr, 60, "test offense");
     }
-    assert!(peer_mgr
-        .peerdb()
-        .is_address_discouraged(&peer_addr.as_bannable()));
+    assert!(peer_mgr.peerdb().is_address_discouraged(&peer_addr.as_bannable()));
 
     let discouragement_expiries = peer_mgr
         .peerdb()
@@ -950,9 +948,7 @@ async fn discouraged_address_repeat_offenses_do_not_re_discourage(#[case] seed: 
         time_getter.advance_time(Duration::from_secs(10));
         peer_mgr.adjust_peer_score_on_failed_handshake(peer_addr, 60, "test offense");
 
-        assert!(peer_mgr
-            .peerdb()
-            .is_address_discouraged(&peer_addr.as_bannable()));
+        assert!(peer_mgr.peerdb().is_address_discouraged(&peer_addr.as_bannable()));
         assert_eq!(
             peer_mgr
                 .peerdb()
