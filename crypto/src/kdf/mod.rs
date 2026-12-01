@@ -63,21 +63,27 @@ pub enum KdfResult {
 }
 
 impl KdfResult {
+    /// Converts the hash length into its storage representation, refusing to
+    /// silently truncate values that don't fit.
+    fn hash_length_as_u32(hash_length: usize) -> Result<u32, KdfError> {
+        hash_length.try_into().map_err(|_| KdfError::InvalidHashSize)
+    }
+
     /// Removes the hashed password from a hashing operation.
     /// This is appropriate for storage as header for encrypted
     /// data (such as wallets, where the hashed password is the
     /// symmetric encryption key)
-    pub fn into_challenge(self) -> KdfChallenge {
+    pub fn into_challenge(self) -> Result<KdfChallenge, KdfError> {
         match self {
             KdfResult::Argon2id {
                 config,
                 salt,
                 hashed_password,
-            } => KdfChallenge::Argon2id {
+            } => Ok(KdfChallenge::Argon2id {
                 config,
                 salt,
-                password_hash_len: hashed_password.len() as u32,
-            },
+                password_hash_len: Self::hash_length_as_u32(hashed_password.len())?,
+            }),
         }
     }
 }
@@ -277,11 +283,25 @@ pub mod test {
             .unwrap()
         );
 
-        let challenge = password_hash.into_challenge();
+        let challenge = password_hash.into_challenge().unwrap();
 
         let challenge_recreated = hash_from_challenge(challenge.clone(), password).unwrap();
 
-        assert_eq!(challenge_recreated.into_challenge(), challenge);
+        assert_eq!(challenge_recreated.into_challenge().unwrap(), challenge);
+    }
+
+    /// A hash size that doesn't fit into its storage representation must be rejected
+    /// with a typed error instead of being silently truncated.
+    #[test]
+    fn into_challenge_rejects_hash_sizes_that_do_not_fit() {
+        assert_eq!(
+            KdfResult::hash_length_as_u32(u32::MAX as usize),
+            Ok(u32::MAX)
+        );
+        assert_eq!(
+            KdfResult::hash_length_as_u32(u32::MAX as usize + 1),
+            Err(KdfError::InvalidHashSize)
+        );
     }
 
     /// A crafted (e.g. decoded from a tampered wallet file) challenge must be rejected

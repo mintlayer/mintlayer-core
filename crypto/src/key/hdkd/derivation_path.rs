@@ -64,8 +64,10 @@ impl DerivationPath {
 impl Encode for DerivationPath {
     fn encode_to<T: Output + ?Sized>(&self, dest: &mut T) {
         let size = self.0.len();
-        debug_assert!(size <= MAX_PATH_SIZE);
-        let size = size as u8;
+        // Note: this is a release-mode check. Silently truncating the size (and thus silently
+        // corrupting the encoding) would be worse than failing loudly; paths longer than
+        // `MAX_PATH_SIZE` are supposed to be rejected by the `TryFrom` implementation.
+        let size = u8::try_from(size).expect("derivation path length must fit into u8");
         dest.push_byte(size);
         for num in &self.0 {
             dest.write(&num.into_encoded_be_bytes());
@@ -140,6 +142,7 @@ mod tests {
     use super::*;
     use randomness::Rng;
     use rstest::rstest;
+    use serialization::DecodeAll;
     use test_utils::random::{Seed, make_seedable_rng};
     use test_utils::{assert_encoded_eq, decode_from_hex};
 
@@ -370,6 +373,25 @@ mod tests {
         let decoded_path: DerivationPath = decode_from_hex(path_encoded_hex);
         assert_eq!(path_string, decoded_path.to_string());
         assert_eq!(path, decoded_path);
+    }
+
+    #[test]
+    fn max_size_path_encoding_roundtrip() {
+        let path = DerivationPath(vec![ChildNumber::ZERO; MAX_PATH_SIZE]);
+
+        let encoded = path.encode();
+        let decoded_path = DerivationPath::decode_all(&mut encoded.as_slice()).unwrap();
+
+        assert_eq!(path, decoded_path);
+    }
+
+    /// An oversized path must fail loudly on encoding instead of silently truncating
+    /// the length prefix and corrupting the encoding.
+    #[test]
+    #[should_panic(expected = "derivation path length must fit into u8")]
+    fn oversized_path_encoding_fails_loudly() {
+        let path = DerivationPath(vec![ChildNumber::ZERO; MAX_PATH_SIZE + 1]);
+        let _ = path.encode();
     }
 
     #[test]
