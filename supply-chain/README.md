@@ -115,6 +115,16 @@ will be automatically removed by `cargo vet`, while `cargo vet --locked` will co
     Normally this is done by putting them to the `policy` table in `config.toml` and setting its
     `audit-as-crates-io` key to `false`.
 
+    Note that marking a fork `audit-as-crates-io = false` also takes it out of the audit
+    coverage: `cargo vet` neither audits it itself nor requires an audit for it, so this is a
+    deliberate trust decision, not an omission. At the time of writing this covers
+    `file-rotate`, `lmdb-rkv-sys`, `reedline`, `serde_with`, `serde_with_macros` and
+    `trezor-client`. Every fork's provenance (repository and pinned revision) and the reason
+    it exists are documented next to the corresponding entry in the workspace `Cargo.toml`
+    (the `[patch.crates-io]` section and the dependency tables) and, for the source
+    allow-list, in the `[sources]` section of `deny.toml`. Reviewing a fork against its
+    upstream version remains a manual step for whoever bumps its pinned revision.
+
 ## What to do when a dependency gets updated and `cagro vet` starts complaining.
 
 - First of all, run `cargo vet check` (i.e. without `--locked`), which may pull some new audits.
