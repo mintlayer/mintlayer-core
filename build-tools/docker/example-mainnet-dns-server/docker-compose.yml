@@ -1,6 +1,16 @@
+# Caps the docker json-file log driver: the dns-server writes to stderr without bound,
+# so without these options the container logs grow until they fill the disk.
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   dns-server:
     image: $ML_DOCKERHUB_USERNAME/dns-server:$ML_DOCKER_IMAGE_TAG
+    restart: unless-stopped
+    logging: *default-logging
     volumes:
       - ./mintlayer-data:/home/mintlayer
     command: dns-server

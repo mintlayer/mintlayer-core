@@ -255,6 +255,99 @@ async fn handshake_outbound_noise() {
     handshake_outbound::<TestTransportNoise, NoiseTcpTransport>().await;
 }
 
+// The remote peer can end the outbound handshake with a WillDisconnect message instead
+// of HelloAck. Its reason string is peer-supplied and only bounded by the message size
+// limit, so it is truncated for logging and a reason longer than the protocol bound (see
+// `WillDisconnectMessage::REASON_MAX_CHARS`) is additionally reported as misbehavior,
+// while a reason within the bound carries no ban score.
+async fn outbound_handshake_will_disconnect<A, T>(oversized_reason: bool)
+where
+    A: TestTransportMaker<Transport = T>,
+    T: TransportSocket,
+{
+    let (socket1, socket2) = get_two_connected_sockets::<A, T>().await;
+    let chain_config = Arc::new(common::chain::config::create_unit_test_config());
+    let p2p_config = Arc::new(test_p2p_config());
+    let (peer_event_sender, mut peer_event_receiver) = mpsc::channel(TEST_CHAN_BUF_SIZE);
+    let cur_time = Arc::new(SeqCstAtomicU64::new(123456));
+    let time_getter = mocked_time_getter_seconds(Arc::clone(&cur_time));
+
+    let (mut socket1_reader, mut socket1_writer) =
+        new_message_stream(socket1, Some(*p2p_config.protocol_config.max_message_size));
+    let handshake_handler = HandshakeHandler::new(
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).into(),
+        ConnectionInfo::Outbound {
+            handshake_nonce: 1,
+            local_services_override: None,
+        },
+        Arc::clone(&chain_config),
+        Arc::clone(&p2p_config),
+        TEST_PROTOCOL_VERSION.into(),
+        time_getter,
+    );
+
+    let handle = tokio_spawn_in_current_tracing_span(
+        async move {
+            handshake_handler
+                .run_handshake(&peer_event_sender, &mut socket1_reader, &mut socket1_writer)
+                .await
+        },
+        "",
+    );
+
+    let (mut socket2_reader, mut socket2_writer) =
+        new_message_stream(socket2, Some(*p2p_config.protocol_config.max_message_size));
+    socket2_reader.recv().await.unwrap();
+    assert!(
+        socket2_writer
+            .send(Message::WillDisconnect(WillDisconnectMessage {
+                reason: "a".repeat(if oversized_reason {
+                    WillDisconnectMessage::REASON_MAX_CHARS + 1
+                } else {
+                    WillDisconnectMessage::REASON_MAX_CHARS
+                }),
+            }))
+            .await
+            .is_ok()
+    );
+
+    // The handshake fails with the peer's disconnection notification.
+    let handshake_result = handle.await.unwrap();
+    assert!(matches!(
+        handshake_result,
+        Err(P2pError::PeerError(PeerError::PeerWillDisconnect))
+    ));
+
+    // Only the oversized reason is reported as misbehavior, with the standard soft-limit
+    // score; no other events are sent.
+    if oversized_reason {
+        let error = match peer_event_receiver.recv().await.unwrap() {
+            PeerEvent::MisbehavedOnHandshake { error } => error,
+            event => panic!("Unexpected peer event: {event:?}"),
+        };
+        assert_eq!(error.ban_score(), 20);
+    }
+    assert!(peer_event_receiver.try_recv().is_err());
+}
+
+#[tracing::instrument]
+#[tokio::test]
+async fn outbound_handshake_will_disconnect_oversized_reason_tcp() {
+    outbound_handshake_will_disconnect::<TestTransportTcp, TcpTransportSocket>(true).await;
+}
+
+#[tracing::instrument]
+#[tokio::test]
+async fn outbound_handshake_will_disconnect_bounded_reason_tcp() {
+    outbound_handshake_will_disconnect::<TestTransportTcp, TcpTransportSocket>(false).await;
+}
+
+#[tracing::instrument]
+#[tokio::test]
+async fn outbound_handshake_will_disconnect_oversized_reason_noise() {
+    outbound_handshake_will_disconnect::<TestTransportNoise, NoiseTcpTransport>(true).await;
+}
+
 async fn handshake_different_network<A, T>()
 where
     A: TestTransportMaker<Transport = T>,

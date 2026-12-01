@@ -137,12 +137,26 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
       every entry and has a new encoding: a node and a wallet built from different sides
       of this change fail to decode each other's search data with an opaque decode
       error.
+      mode of operation when the download/bootstrapping finishes. The node now logs a
+      startup warning when the mode is enabled (by default or explicitly), documenting
+      the risk: the db stays unsynced for the whole duration of the download, so a slow
+      or attacker-delayed sync extends the window in which a crash can corrupt the db.
     - p2p: the data served in response to block and header requests is metered per peer:
       requests beyond the serving budget are served once the budget refills (throttled,
       not punished), and only a request that exceeds the whole budget bucket is refused
       with a ban score. A peer that stops reading from its socket is punished and
       disconnected when the node's socket writes to it time out, and a peer whose egress
-      backlog exceeds the pipeline capacity is disconnected without punishment.
+      backlog exceeds the pipeline capacity is disconnected without punishment. The
+      serving budget of a fresh peer now starts partially filled (one full request's
+      worth instead of the whole bucket), the queued egress data of all peers is
+      additionally bounded by a node-wide byte budget (256 MiB by default), and a peer
+      whose egress queue overflows now accrues a ban score, so a peer that repeatedly
+      requests data without reading it eventually gets discouraged. The default maximum
+      size of a p2p message is reduced from 10 MiB to 4 MiB, roughly twice the size of
+      the largest legitimate message (a block response carrying a maximum-size block).
+    - p2p: inbound peer eviction no longer lets a single network group consume the whole
+      netgroup protection: at most half of the protected slots (rounded up) can go to
+      the peers of one netgroup, with the remaining slots given to the other netgroups.
 
   - Node CLI:
     - the help text now documents the accepted values and defaults of the constrained

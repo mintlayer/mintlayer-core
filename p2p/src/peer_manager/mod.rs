@@ -118,6 +118,12 @@ const REPEATED_ADDR_LIST_REQUESTS_BUCKET_SIZE: u32 = 10;
 /// The ban score of a repeated address list request that exceeds the tolerated rate.
 const REPEATED_ADDR_LIST_REQUESTS_BAN_SCORE: u32 = 20;
 
+/// The ban score of a WillDisconnect reason that exceeds the protocol bound (see
+/// `WillDisconnectMessage::REASON_MAX_CHARS`), following the soft-limit score convention:
+/// a few offenses reach the discouragement threshold, so a reconnecting abuser is
+/// discouraged instead of being able to repeat the abuse indefinitely.
+const WILL_DISCONNECT_OVERSIZED_REASON_BAN_SCORE: u32 = 20;
+
 /// To how many peers resend received address
 const PEER_ADDRESS_RESEND_COUNT: usize = 2;
 
@@ -599,7 +605,12 @@ where
                     );
                     self.discourage(address);
                 } else {
-                    log::info!(
+                    // Note: this log is at debug level, because a peer can trigger this
+                    // path at connection rate (e.g. by repeating a sub-threshold offense,
+                    // or a zero-score connection rejection like the inbound cap), which
+                    // would otherwise allow it to produce an info log per attempt. The
+                    // discouragement below is the operator-worthy, bounded summary.
+                    log::debug!(
                         concat!(
                             "Remembering a peer score adjustment on {} for peer at address {} ",
                             "because the adjustment is below the threshold and has no immediate ",
@@ -945,7 +956,9 @@ where
                     >= *self.p2p_config.peer_manager_config.max_inbound_connections
                 {
                     if self.peerdb.is_address_discouraged(&address.as_bannable()) {
-                        log::info!(
+                        // Peer-triggerable (connection rate), so debug; see also the logging
+                        // TODO comment in the backend's connection accept loop.
+                        log::debug!(
                             "Rejecting inbound connection from a discouraged address - too many peers"
                         );
                         return Err(P2pError::ConnectionValidationFailed(
@@ -954,7 +967,7 @@ where
                     }
 
                     if !self.try_evict_random_inbound_connection() {
-                        log::info!(
+                        log::debug!(
                             "Rejecting inbound connection - too many peers and none of them can be evicted"
                         );
                         return Err(P2pError::ConnectionValidationFailed(
@@ -1027,7 +1040,10 @@ where
         );
 
         if let Some(peer_id) = peer_id_opt {
-            log::info!("Inbound peer {peer_id} is selected for eviction");
+            // Peer-triggerable at inbound connection rate (the eviction happens on each
+            // rejected attempt at the inbound cap), so debug; see also the logging TODO
+            // comment in the backend's connection accept loop.
+            log::debug!("Inbound peer {peer_id} is selected for eviction");
             self.disconnect(
                 peer_id,
                 PeerDisconnectionDbAction::Keep,
@@ -1123,7 +1139,16 @@ where
 
         self.peer_connectivity_handle.accept(peer_id)?;
 
-        log::info!(
+        // An inbound acceptance is peer-triggerable at connection rate, so it's reported at
+        // debug for inbound peers (see also the logging TODO comment in the backend's
+        // connection accept loop), while node-initiated connections stay operator-worthy.
+        let log_level = if peer_role == PeerRole::Inbound {
+            log::Level::Debug
+        } else {
+            log::Level::Info
+        };
+        log::log!(
+            log_level,
             "New peer accepted, peer_id: {}, address: {:?}, role: {:?}, protocol_version: {:?}, user agent: {} v{}",
             peer_id,
             peer_address,
@@ -1928,14 +1953,35 @@ where
     }
 
     fn handle_will_disconnect_messgae(&mut self, peer_id: PeerId, msg: WillDisconnectMessage) {
-        log::info!(
+        // The reason is attacker-controlled and only bounded by the message size limit, so
+        // a reason longer than the protocol bound is a protocol abuse that accrues a ban
+        // score. This must happen while the peer is still connected, so that the score is
+        // remembered for the peer's address when the disconnection is completed by
+        // `connection_closed`.
+        if msg.oversized_reason() {
+            self.adjust_peer_score(
+                peer_id,
+                WILL_DISCONNECT_OVERSIZED_REASON_BAN_SCORE,
+                "Oversized WillDisconnect reason",
+            );
+        }
+
+        // The reason is peer-supplied and now both punished and truncated, so the
+        // per-connection log entry is kept out of the default verbosity (a peer can
+        // produce one line per connection otherwise; see the logging TODO comment in the
+        // backend's connection accept loop).
+        log::debug!(
             "Peer {peer_id} is going to disconnect us with the reason: {}",
-            msg.reason
+            msg.reason_for_log()
         );
 
         // Initiate the disconnection as well, to prevent malfunctioning/malicious peers from
         // flooding us with "WillDisconnect", while not actually disconnecting.
-        self.disconnect(peer_id, PeerDisconnectionDbAction::Keep, None, None);
+        // Skip it if the score adjustment above has already initiated a disconnection
+        // (i.e. by discouraging the peer).
+        if !self.pending_disconnects.contains_key(&peer_id) {
+            self.disconnect(peer_id, PeerDisconnectionDbAction::Keep, None, None);
+        }
     }
 
     /// Handle control event.

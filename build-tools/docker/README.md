@@ -36,6 +36,23 @@ If you want to display logs you can pass the `-e RUST_LOG=info` argument, such a
 docker run -d -p 13030:13030 -p 13031:13031 -e RUST_LOG=info --network=mintlayer-net --name mintlayer_node_daemon --user "$(id -u):$(id -g)" -v ~/.mintlayer:/root/.mintlayer mintlayer/node-daemon:latest node-daemon testnet  --rpc-bind-address 0.0.0.0:13030
 ```
 
+### Log rotation
+
+The daemons log to stderr, which docker captures with the `json-file` driver
+and, by default, without any size limit. The example compose projects
+(`example-mainnet/`, `example-mainnet-dns-server/`) already cap the driver with
+`max-size`/`max-file` options. If you run the images with plain `docker run`
+instead, pass the same limits explicitly, e.g.:
+
+```bash
+--log-driver json-file --log-opt max-size=10m --log-opt max-file=5
+```
+
+or set daemon-wide defaults via `log-driver`/`log-opts` in
+`/etc/docker/daemon.json`. On bare-metal installs (the native packages run the
+daemons under systemd), stderr goes to the systemd journal, which applies its
+own size limits and rotation (see `SystemMaxUse` in `journald.conf`).
+
 ## Mintlayer Wallet-CLI
 
 Pull the docker image for `wallet-cli`:

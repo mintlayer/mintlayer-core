@@ -72,6 +72,8 @@ pub enum ProtocolError {
     UnsolicitedTransactionResponse(Id<Transaction>),
     #[error("A peer requested blocks while this node is in initial block download")]
     BlockRequestDuringInitialBlockDownload,
+    #[error("The peer doesn't read from its socket fast enough, so the data queued for it exceeds the node's egress limits")]
+    EgressQueueFull,
 }
 
 /// Peer state errors (Errors either for an individual peer or for the [`PeerManager`](crate::peer_manager::PeerManager))
@@ -316,6 +318,10 @@ impl BanScore for ProtocolError {
             ProtocolError::SyncServingRateLimitExceeded(_) => 20,
             ProtocolError::UnsolicitedTransactionResponse(_) => 20,
             ProtocolError::BlockRequestDuringInitialBlockDownload => 20,
+            // A full egress queue means the peer isn't reading the data it asked for, so
+            // it's an offense, though possibly caused by a network problem on the peer's
+            // side; hence the moderate score.
+            ProtocolError::EgressQueueFull => 20,
         }
     }
 }

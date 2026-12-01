@@ -19,9 +19,9 @@ use rpc_description::ValueHint as VH;
 #[derive(Clone, Copy, Eq, PartialEq, Debug, serde::Serialize, serde::Deserialize, Default)]
 pub enum TxTrustPolicy {
     /// Not supported: the mempool policy-check bypass this variant describes was never
-    /// implemented. RPC surfaces reject it with [TrustedTrustPolicyUnsupported] instead of
-    /// silently downgrading it; if it ever reaches the mempool internally, all the standard
-    /// policy checks apply.
+    /// implemented. Both the mempool and the RPC surfaces reject the value with
+    /// [TrustedTrustPolicyUnsupported] instead of silently downgrading it to the standard
+    /// policy checks.
     Trusted,
 
     /// Transaction is subject to all the usual mempool policy checks.
@@ -33,7 +33,7 @@ pub enum TxTrustPolicy {
 ///
 /// The `Trusted` policy is documented as a mempool policy-check bypass, but the bypass was
 /// never implemented: the transaction would have gone through all the standard checks. To
-/// avoid a misleading contract, RPC surfaces reject the value with this error.
+/// avoid a misleading contract, the mempool and RPC surfaces reject the value with this error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrustedTrustPolicyUnsupported;
 
@@ -133,6 +133,11 @@ impl TxOptionsOverrides {
         self.trust_policy
     }
 
+    /// Create overrides with the given trust policy
+    pub fn with_trust_policy(trust_policy: Option<TxTrustPolicy>) -> Self {
+        Self { trust_policy }
+    }
+
     /// Reject the unsupported [TxTrustPolicy::Trusted] override.
     pub fn reject_unsupported_trust_policy(&self) -> Result<(), TrustedTrustPolicyUnsupported> {
         match self.trust_policy {
@@ -142,11 +147,47 @@ impl TxOptionsOverrides {
     }
 }
 
+/// RPC value hint for [TxOptionsOverrides].
+///
+/// `Trusted` is deliberately not offered as a choice: it is always rejected with
+/// [TrustedTrustPolicyUnsupported], so advertising it would push clients that follow the
+/// hint into a guaranteed runtime rejection.
 impl rpc_description::HasValueHint for TxOptionsOverrides {
-    const HINT_SER: VH = VH::Object(&[(
-        "trust_policy",
-        &VH::Choice(&[&VH::StrLit("Trusted"), &VH::StrLit("Untrusted")]),
-    )]);
+    const HINT_SER: VH = VH::Object(&[("trust_policy", &VH::Choice(&[&VH::StrLit("Untrusted")]))]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_and_untrusted_overrides_pass() {
+        let absent = TxOptionsOverrides::default();
+        assert_eq!(absent.trust_policy(), None);
+        assert_eq!(absent.reject_unsupported_trust_policy(), Ok(()));
+
+        let untrusted = TxOptionsOverrides {
+            trust_policy: Some(TxTrustPolicy::Untrusted),
+        };
+        assert_eq!(untrusted.trust_policy(), Some(TxTrustPolicy::Untrusted));
+        assert_eq!(untrusted.reject_unsupported_trust_policy(), Ok(()));
+    }
+
+    #[test]
+    fn trusted_override_is_rejected() {
+        let overrides = TxOptionsOverrides {
+            trust_policy: Some(TxTrustPolicy::Trusted),
+        };
+        assert_eq!(overrides.trust_policy(), Some(TxTrustPolicy::Trusted));
+        assert_eq!(
+            overrides.reject_unsupported_trust_policy(),
+            Err(TrustedTrustPolicyUnsupported)
+        );
+        assert_eq!(
+            TrustedTrustPolicyUnsupported.to_string(),
+            "Trusted mempool trust policy is not supported"
+        );
+    }
 }
 
 #[cfg(test)]

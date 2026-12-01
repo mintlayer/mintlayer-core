@@ -38,6 +38,7 @@ use networking::{
 };
 use p2p_types::socket_address::SocketAddress;
 use randomness::{RngExt as _, make_pseudo_rng};
+use serialization::Encode as _;
 use utils::{
     atomics::SeqCstAtomicBool, debug_panic_or_log, eventhandler::EventsController,
     set_flag::SetFlag, shallow_clone::ShallowClone, tokio_spawn_in_current_tracing_span,
@@ -47,9 +48,10 @@ use crate::{
     P2pEvent, P2pEventHandler,
     config::P2pConfig,
     disconnection_reason::DisconnectionReason,
-    error::{DialError, P2pError, PeerError},
+    error::{DialError, P2pError, PeerError, ProtocolError},
     net::{
         default_backend::{
+            egress_byte_budget::EgressByteBudget,
             peer,
             types::{BackendEvent, BackendObserver, Command, PeerEvent},
         },
@@ -90,7 +92,7 @@ const PEER_EVENT_CHAN_BUF_SIZE: usize = 1000;
 /// events continuously (it never blocks on delivering them further), so the channel only
 /// absorbs short bursts of events; if it's ever full, the peer is treated as a slow reader:
 /// it's penalized and disconnected instead of being buffered indefinitely.
-const BACKEND_PEER_EVENT_CHAN_BUF_SIZE: usize = 128;
+pub(crate) const BACKEND_PEER_EVENT_CHAN_BUF_SIZE: usize = 128;
 
 /// Active peer data
 struct PeerContext {
@@ -149,6 +151,12 @@ pub struct Backend<T: TransportSocket> {
 
     /// A p2p specific configuration.
     p2p_config: Arc<P2pConfig>,
+
+    /// The node-wide budget of the egress bytes queued for the peers.
+    ///
+    /// Shared with the peers' socket writer tasks, which release the bytes of the messages
+    /// they have written out; see `egress_byte_budget` for the accounting rules.
+    egress_byte_budget: Arc<EgressByteBudget>,
 
     time_getter: TimeGetter,
 
@@ -220,6 +228,13 @@ where
             cmd_receiver,
             conn_event_sender,
             chain_config,
+            egress_byte_budget: Arc::new(EgressByteBudget::new(
+                // A zero budget would make every non-empty message fail the accounting,
+                // disconnecting each peer on its first outbound message and silently
+                // making the node unusable, so clamp the value like the sync serving
+                // settings are (see `block_manager.rs`).
+                (*p2p_config.protocol_config.node_egress_byte_budget).max(1),
+            )),
             p2p_config,
             time_getter,
             syncing_event_sender,
@@ -339,6 +354,9 @@ where
                 // The peer's event queue is full, which means it's not processing events,
                 // most likely because it doesn't read from its socket. Destroy the connection
                 // forcefully instead of buffering the disconnection request indefinitely.
+                // Note that this path isn't scored, because the disconnection was already
+                // initiated by the peer manager for its own reasons, which may have nothing
+                // to do with the peer's reading rate.
                 log::info!(
                     "The event queue of peer {peer_id} is full; disconnecting it forcefully"
                 );
@@ -354,22 +372,150 @@ where
             Some(peer) => peer.backend_event_sender.clone(),
             None => return Err(P2pError::PeerError(PeerError::PeerDoesntExist)),
         };
+
+        // The message's bytes are accounted for from now on (while they sit in the peer's
+        // backend event queue, its socket writer queue, or the socket write itself) until
+        // the message is written to the peer's socket or dropped along with the connection,
+        // which bounds the amount of egress data buffered for all peers node-wide (see the
+        // `NodeEgressByteBudget` protocol config value). If the budget is exhausted, the
+        // peer holding most of the queued bytes is disconnected, which releases everything
+        // queued for it (see `handle_egress_budget_exhaustion`).
+        let message_bytes = u64::try_from(message.encoded_size()).unwrap_or(u64::MAX);
+        if !self.egress_byte_budget.try_account(peer, message_bytes)
+            && !self.handle_egress_budget_exhaustion(peer, message_bytes)?
+        {
+            // The peer has been disconnected because of the budget exhaustion, so the
+            // message is dropped; the peer manager has been notified of the peer's
+            // misbehavior, if the disconnected peer has been found at fault.
+            return Ok(());
+        }
+
         match backend_event_sender.try_send(BackendEvent::SendMessage(Box::new(message))) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 // The peer's event queue is full, i.e. its peer task consumes the messages
                 // slower than they are produced (the peer task itself applies backpressure
-                // by awaiting the capacity of the socket writer queue). This isn't
-                // misbehavior: e.g. a peer on a slow link builds up such a backlog while
-                // being served a large batch of blocks. Destroy the connection without
-                // adjusting the ban score; a peer that doesn't read from its socket at all
-                // is punished by the socket write timeout instead (see the peer's
-                // `writer_loop`).
+                // by awaiting the capacity of the socket writer queue). A peer on a slow
+                // link can build up such a backlog while being served a large batch of
+                // blocks, so the score is moderate enough to tolerate that; but a peer
+                // that repeatedly sends requests without reading the responses gets its
+                // connection destroyed this way over and over, so the offense is reported
+                // to the peer manager before the connection is closed. The peer manager
+                // accrues a ban score for it and remembers it when the connection is
+                // closed (see `PeerManager::connection_closed`), which eventually leads to
+                // the repeated offender's discouragement. Note the event order: the
+                // misbehavior event must reach the peer manager before the disconnection
+                // event, so that the score is recorded while the peer is still connected.
                 log::info!("The event queue of peer {peer} is full; disconnecting it");
+                self.send_misbehavior_event(peer);
                 self.destroy_peer(peer)
             }
             Err(TrySendError::Closed(_)) => Err(P2pError::ChannelClosed),
         }
+    }
+
+    /// Handle the failure of [`EgressByteBudget::try_account`] for a message to `target`.
+    ///
+    /// The budget is a shared resource mostly held by the data the peers haven't read
+    /// (the messages sit in the peers' queues only while their writes are pending), so
+    /// the peer whose message doesn't fit into the remaining budget isn't necessarily
+    /// the one at fault. Since the number of the peers is bounded and the peers holding
+    /// no more than their fair share of the budget (see
+    /// [`Backend::egress_budget_significant_share`]) cannot fill it up together, the
+    /// peers over the fair share are the likely culprits: the target itself, if it holds
+    /// a significant share, is reported as misbehaving like a peer with an overflown
+    /// event queue (see the `EgressQueueFull` handling in [`Backend::send_message`]),
+    /// otherwise the peer holding the largest account is disconnected instead of the
+    /// target, which frees the budget for the target's message. Only when nobody holds a
+    /// significant share (e.g. the message doesn't fit into the remaining budget spread
+    /// across many small accounts) is the target disconnected without a score, since it
+    /// is no more at fault than the others.
+    ///
+    /// Returns whether the message has been accounted and may be sent (i.e. `false` when
+    /// the target has been disconnected and the message is dropped).
+    fn handle_egress_budget_exhaustion(
+        &mut self,
+        target: PeerId,
+        message_bytes: u64,
+    ) -> crate::Result<bool> {
+        let (target_queued_bytes, largest_account) =
+            self.egress_byte_budget.own_and_largest_accounts(target);
+        let significant_share = self.egress_budget_significant_share();
+
+        if target_queued_bytes > significant_share {
+            // The target holds a significant share of the budget, so it's the likely
+            // non-reading culprit; report and disconnect it.
+            log::info!(
+                "The egress byte budget is exhausted by peer {target} holding {target_queued_bytes} queued bytes (over the significant share of {significant_share} bytes); disconnecting it"
+            );
+            self.send_misbehavior_event(target);
+            self.destroy_peer(target)?;
+            return Ok(false);
+        }
+
+        if let Some((hoarder, hoarded_bytes)) =
+            largest_account.filter(|&(account_peer, bytes)| {
+                account_peer != target && bytes > significant_share
+            })
+        {
+            // Another peer holds a significant share of the budget, so it's the likely
+            // culprit; disconnect it instead of the (probably innocent) target, which
+            // releases everything queued for the hoarder and frees the budget.
+            log::info!(
+                "The egress byte budget is exhausted by peer {hoarder} holding {hoarded_bytes} queued bytes (over the significant share of {significant_share} bytes); disconnecting it instead of peer {target}"
+            );
+            self.send_misbehavior_event(hoarder);
+            self.destroy_peer(hoarder)?;
+
+            // The hoarder's bytes are released by `destroy_peer`, so the message usually
+            // fits now; if it still doesn't (the budget is also exhausted by the other
+            // peers), fall through to the unscored handling below.
+            if self.egress_byte_budget.try_account(target, message_bytes) {
+                return Ok(true);
+            }
+        }
+
+        // Nobody holds a significant share of the budget, so nobody can be reasonably
+        // blamed for its exhaustion: disconnect the target without a score, which also
+        // releases everything queued for it, possibly freeing the budget for the others.
+        log::info!(
+            "The egress byte budget is exhausted; disconnecting peer {target} without sending the message"
+        );
+        self.destroy_peer(target)?;
+        Ok(false)
+    }
+
+    /// The share of the node-wide egress byte budget that a single peer can hold without
+    /// being treated as a suspect of the budget exhaustion: the whole budget divided by
+    /// the maximum number of peers the node can be connected to, so that not all of the
+    /// peers can stay under it while filling the budget up; hence a peer holding more
+    /// than that has an unusually large backlog of unread data, i.e. it likely doesn't
+    /// read what it asked for.
+    fn egress_budget_significant_share(&self) -> u64 {
+        let peer_manager_config = &self.p2p_config.peer_manager_config;
+        let max_peer_count: u64 = (*peer_manager_config.max_inbound_connections
+            + *peer_manager_config.outbound_full_relay_count
+            + *peer_manager_config.outbound_full_relay_extra_count
+            + *peer_manager_config.outbound_block_relay_count
+            + *peer_manager_config.outbound_block_relay_extra_count)
+            as u64;
+        let budget = *self.p2p_config.protocol_config.node_egress_byte_budget;
+        budget / max_peer_count.max(1)
+    }
+
+    /// Report the peer's egress-related misbehavior to the peer manager. The event must
+    /// precede the peer's disconnection event on the same channel, so that the score is
+    /// recorded while the peer is still connected and then remembered when the
+    /// connection is closed (see `PeerManager::connection_closed`), which eventually
+    /// leads to the repeated offender's discouragement.
+    fn send_misbehavior_event(&self, peer_id: PeerId) {
+        // Ignore a send to a closed channel: the receiver is only dropped on the backend
+        // shutdown, in which case the connection destruction by the caller reports the
+        // closure anyway.
+        let _ = self.conn_event_sender.send(ConnectivityEvent::Misbehaved {
+            peer_id,
+            error: P2pError::ProtocolError(ProtocolError::EgressQueueFull),
+        });
     }
 
     /// Send an event that the peer's task must receive for the connection to function
@@ -486,7 +632,17 @@ where
         let (backend_event_sender, backend_event_receiver) =
             mpsc::channel(BACKEND_PEER_EVENT_CHAN_BUF_SIZE);
 
-        log::info!("Assigning peer id {peer_id} to peer at address {peer_address:?}");
+        // The line is peer-triggerable for inbound connections, so it's demoted to debug
+        // for them (see the logging TODO comment in the connection accept loop), while
+        // node-initiated (outbound) connections stay operator-worthy.
+        let assign_log_level = match connection_info.as_direction() {
+            ConnectionDirection::Inbound => log::Level::Debug,
+            ConnectionDirection::Outbound => log::Level::Info,
+        };
+        log::log!(
+            assign_log_level,
+            "Assigning peer id {peer_id} to peer at address {peer_address:?}"
+        );
 
         let (peer_event_sender, peer_event_receiver) = mpsc::channel(PEER_EVENT_CHAN_BUF_SIZE);
         let peer_event_stream = ReceiverStream::new(peer_event_receiver);
@@ -497,6 +653,7 @@ where
         let peer = peer::Peer::<T>::new(
             peer_id,
             connection_info,
+            self.egress_byte_budget.shallow_clone(),
             self.chain_config.shallow_clone(),
             self.p2p_config.shallow_clone(),
             socket,
@@ -627,6 +784,12 @@ where
             .peers
             .remove(&peer_id)
             .ok_or(P2pError::PeerError(PeerError::PeerDoesntExist))?;
+
+        // Release the egress bytes still queued for the peer: the messages that the peer
+        // didn't read are dropped along with its queues (the releases of the messages the
+        // socket writer has already written out have happened before or happen after this,
+        // and they are no-ops for the removed account).
+        self.egress_byte_budget.release_all_for_peer(peer_id);
 
         if peer.was_accepted.test() {
             Self::send_syncing_event(
@@ -791,7 +954,10 @@ where
         // Do not process remaining messages if the peer has been forcibly disconnected (for example, after being banned).
         // Without this check, the backend might send messages to the sync and peer managers after sending the disconnect notification.
         if !self.peers.contains_key(&peer_id) {
-            log::info!("ignore received messaged from a disconnected peer {peer_id}");
+            // Peer-triggerable once per still-queued message of a peer that has just been
+            // disconnected, so debug; see also the logging TODO comment in the connection
+            // accept loop.
+            log::debug!("ignore received messaged from a disconnected peer {peer_id}");
             return Ok(());
         }
 

@@ -986,9 +986,7 @@ Parameters:
 {
     "tx": hex string,
     "do_not_store": bool,
-    "options": { "trust_policy": EITHER OF
-         1) "Trusted"
-         2) "Untrusted" },
+    "options": { "trust_policy": "Untrusted" },
 }
 ```
 

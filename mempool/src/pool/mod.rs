@@ -38,7 +38,7 @@ use crate::{
         make_tx_rejected_event,
     },
     tx_accumulator::{PackingStrategy, TransactionAccumulator},
-    tx_options::{TxOptions, TxTrustPolicy},
+    tx_options::{TrustedTrustPolicyUnsupported, TxOptions, TxTrustPolicy},
     tx_origin::TxOrigin,
 };
 
@@ -49,7 +49,7 @@ use self::{
     fee::Fee,
     memory_usage_estimator::MemoryUsageEstimator,
     orphans::{OrphanType, TxOrphanPool},
-    tx_pool::{TxAdditionOutcome, TxPool},
+    tx_pool::{ReorgTxOutcome, TxAdditionOutcome, TxPool},
 };
 
 pub use self::{
@@ -339,10 +339,10 @@ impl<M: MemoryUsageEstimator> MempoolStateAfterIbd<M> {
     pub fn add_transaction(&mut self, transaction: TxEntry) -> Result<TxStatus, Error> {
         match transaction.options().trust_policy() {
             TxTrustPolicy::Trusted => {
-                log::warn!(concat!(
-                    "Trusted mempool processing policy not yet implemented, ",
-                    "transaction will go through all the standard checks",
-                ))
+                // The policy-check bypass this value describes was never implemented; reject
+                // it instead of silently applying the standard checks (which would hide the
+                // mismatch between the documented and the actual behavior).
+                return Err(TrustedTrustPolicyUnsupported.into());
             }
             TxTrustPolicy::Untrusted => (),
         }
@@ -540,11 +540,11 @@ impl<M: MemoryUsageEstimator + ShallowClone> Mempool<M> {
             }
             MempoolState::AfterIbd(state) => {
                 // The rebuild below may enqueue orphans for reprocessing (e.g. parked
-                // local-origin transactions whose parents have just been re-added from
-                // blocks). Pump a bounded number of work units afterwards so they don't
-                // have to wait for an external trigger, while keeping per-event
-                // processing latency bounded; the rest stays in the work queue for the
-                // round-based scheduler.
+                // orphans whose missing parents have just been mined into connected blocks
+                // or re-added from disconnected ones). Pump a bounded number of work units
+                // afterwards so they don't have to wait for an external trigger, while
+                // keeping per-event processing latency bounded; the rest stays in the work
+                // queue for the round-based scheduler.
                 const MAX_WORK_UNITS_PER_TIP: usize = 64;
 
                 log::debug!("New tip {block_id:x} at height {height} (AfterIbd)");
@@ -557,10 +557,22 @@ impl<M: MemoryUsageEstimator + ShallowClone> Mempool<M> {
                 );
 
                 state.tx_pool.reorg(block_id, height, |outcome, tx_pool| {
-                    match finalizer.finalize_tx(tx_pool, outcome) {
-                        Ok(status) => log::debug!("Transaction status after reorg: {status}"),
-                        Err(error) => {
-                            log::debug!("Transaction no longer validates after reorg: {error}")
+                    match outcome {
+                        ReorgTxOutcome::Addition(outcome) => {
+                            match finalizer.finalize_tx(tx_pool, outcome) {
+                                Ok(status) => {
+                                    log::debug!("Transaction status after reorg: {status}")
+                                }
+                                Err(error) => {
+                                    log::debug!(
+                                        "Transaction no longer validates after reorg: {error}"
+                                    )
+                                }
+                            }
+                        }
+                        ReorgTxOutcome::ConnectedTransaction(tx) => {
+                            // The children of mined transactions may have become promotable.
+                            finalizer.enqueue_children(&tx);
                         }
                     }
                 })?;

@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 
 use chainstate::chainstate_interface::ChainstateInterface;
 use common::{
-    chain::{Block, GenBlock},
+    chain::{Block, GenBlock, SignedTransaction},
     primitives::{Id, Idable, time::Time},
 };
 use logging::log;
@@ -28,6 +28,19 @@ use utxo::UtxosStorageRead;
 
 use super::{MemoryUsageEstimator, TxAdditionOutcome, TxEntry, TxPool};
 use crate::error::ReorgError;
+
+/// Outcome of processing a transaction as part of a mempool reorg
+#[derive(Clone, Debug)]
+pub enum ReorgTxOutcome<'a> {
+    /// Outcome of (re-)adding a transaction to the mempool
+    Addition(TxAdditionOutcome<'a>),
+
+    /// A transaction that got connected (mined) to the new tip. It is not re-added to the
+    /// mempool, but it is fed through the same orphan promotion path as mempool additions
+    /// so that its orphan children get re-checked for promotion right away instead of
+    /// lingering in the orphan pool until they expire.
+    ConnectedTransaction(TxEntry),
+}
 
 /// Collect blocks between the given two points
 fn collect_blocks<C: ChainstateInterface + ?Sized>(
@@ -82,36 +95,57 @@ impl ReorgData {
         })
     }
 
-    /// Get transactions that have been disconnected and not reconnected
-    fn into_disconnected_transactions(self, now: Time) -> impl Iterator<Item = TxEntry> {
-        let connected_txs: BTreeSet<_> = self
+    /// Make a mempool entry for a transaction that was part of a block affected by the reorg
+    fn make_past_block_tx_entry(tx: SignedTransaction, now: Time) -> TxEntry {
+        let origin = crate::tx_origin::LocalTxOrigin::PastBlock.into();
+        let options = crate::tx_options::TxOptions::default_for(origin);
+        TxEntry::new(tx, now, origin, options)
+    }
+
+    /// Split into transactions to re-add to the mempool and transactions connected to the
+    /// new tip.
+    ///
+    /// Transactions connected (mined) to the new tip are not re-added to the mempool; they
+    /// are reported to the finalizer, see [`ReorgTxOutcome::ConnectedTransaction`].
+    fn into_reorg_transactions(
+        self,
+        now: Time,
+    ) -> (impl Iterator<Item = TxEntry>, impl Iterator<Item = TxEntry>) {
+        let connected_entries: Vec<_> = self
             .connected
             .into_iter()
-            .flat_map(|block| {
-                block.into_transactions().into_iter().map(|tx| tx.transaction().get_id())
-            })
+            .flat_map(|block| block.into_transactions())
+            .map(|tx| Self::make_past_block_tx_entry(tx, now))
             .collect();
+        let connected_txs: BTreeSet<_> =
+            connected_entries.iter().map(|entry| *entry.tx_id()).collect();
 
         // The blocks are returned in the order of them being disconnected which is the
         // opposite of what we want for connecting, so we need to reverse the iterator here.
-        self.disconnected
+        let to_insert = self
+            .disconnected
             .into_iter()
             .rev()
             .flat_map(|block| block.into_transactions())
             .filter_map(move |tx| {
-                let origin = crate::tx_origin::LocalTxOrigin::PastBlock.into();
-                let options = crate::tx_options::TxOptions::default_for(origin);
-                let tx = TxEntry::new(tx, now, origin, options);
-                ensure!(!connected_txs.contains(tx.tx_id()));
-                Some(tx)
-            })
+                ensure!(!connected_txs.contains(&tx.transaction().get_id()));
+                Some(Self::make_past_block_tx_entry(tx, now))
+            });
+
+        (to_insert, connected_entries.into_iter())
     }
 }
 
 fn fetch_disconnected_txs<M>(
     tx_pool: &TxPool<M>,
     new_tip: Id<GenBlock>,
-) -> Result<impl Iterator<Item = TxEntry> + use<M>, ReorgError> {
+) -> Result<
+    (
+        impl Iterator<Item = TxEntry> + use<M>,
+        impl Iterator<Item = TxEntry> + use<M>,
+    ),
+    ReorgError,
+> {
     let old_tip = tx_pool
         .tx_verifier
         .get_best_block_for_utxos()
@@ -124,13 +158,13 @@ fn fetch_disconnected_txs<M>(
     tx_pool
         .blocking_chainstate_handle()
         .call(move |c| ReorgData::from_chainstate(c, old_tip, new_tip))?
-        .map(|data| data.into_disconnected_transactions(now))
+        .map(|data| data.into_reorg_transactions(now))
 }
 
 pub fn handle_new_tip<M: MemoryUsageEstimator>(
     tx_pool: &mut TxPool<M>,
     new_tip: Id<GenBlock>,
-    finalizer: impl FnMut(TxAdditionOutcome, &TxPool<M>),
+    finalizer: impl for<'b> FnMut(ReorgTxOutcome<'b>, &'b TxPool<M>),
 ) -> Result<(), ReorgError> {
     tx_pool.rolling_fee_rate.get_mut().set_block_since_last_rolling_fee_bump(true);
 
@@ -154,11 +188,10 @@ pub fn handle_new_tip<M: MemoryUsageEstimator>(
         return Ok(());
     }
 
-    // TODO: also check whether any of the existing txs in the orphan pool are no longer orphans
-    // due to the newly mined txs.
-
     match fetch_disconnected_txs(tx_pool, new_tip) {
-        Ok(to_insert) => reorg_mempool_transactions(tx_pool, to_insert, finalizer),
+        Ok((to_insert, connected_txs)) => {
+            reorg_mempool_transactions(tx_pool, to_insert, connected_txs, finalizer)
+        }
         Err(err) => {
             log::error!("Error fetching disconnected transactions after reorg: {err}");
             refresh_mempool(tx_pool, finalizer)
@@ -169,7 +202,8 @@ pub fn handle_new_tip<M: MemoryUsageEstimator>(
 fn reorg_mempool_transactions<M: MemoryUsageEstimator>(
     tx_pool: &mut TxPool<M>,
     txs_to_insert: impl Iterator<Item = TxEntry>,
-    mut finalizer: impl FnMut(TxAdditionOutcome, &TxPool<M>),
+    connected_txs: impl Iterator<Item = TxEntry>,
+    mut finalizer: impl for<'b> FnMut(ReorgTxOutcome<'b>, &'b TxPool<M>),
 ) -> Result<(), ReorgError> {
     let old_transactions = tx_pool.reset();
 
@@ -184,7 +218,9 @@ fn reorg_mempool_transactions<M: MemoryUsageEstimator>(
     for tx in txs_to_insert {
         let tx_id = *tx.tx_id();
         log::trace!("Adding {tx_id:x} after reorg");
-        if let Err(e) = tx_pool.add_transaction(tx, &mut finalizer) {
+        if let Err(e) = tx_pool.add_transaction(tx, |outcome, tx_pool| {
+            finalizer(ReorgTxOutcome::Addition(outcome), tx_pool)
+        }) {
             log::debug!("Disconnected transaction {tx_id:x} no longer validates: {e:?}")
         }
     }
@@ -193,9 +229,17 @@ fn reorg_mempool_transactions<M: MemoryUsageEstimator>(
     for tx in old_transactions {
         let tx_id = *tx.tx_id();
         log::trace!("Adding {tx_id:x} after reorg");
-        if let Err(e) = tx_pool.add_transaction(tx, &mut finalizer) {
+        if let Err(e) = tx_pool.add_transaction(tx, |outcome, tx_pool| {
+            finalizer(ReorgTxOutcome::Addition(outcome), tx_pool)
+        }) {
             log::debug!("Evicting {tx_id:x} from mempool: {e:?}")
         }
+    }
+
+    // Connected transactions are not re-added to the mempool; they go to the
+    // finalizer for orphan promotion, see `ReorgTxOutcome::ConnectedTransaction`.
+    for tx in connected_txs {
+        finalizer(ReorgTxOutcome::ConnectedTransaction(tx), tx_pool);
     }
 
     Ok(())
@@ -203,7 +247,7 @@ fn reorg_mempool_transactions<M: MemoryUsageEstimator>(
 
 pub fn refresh_mempool<M: MemoryUsageEstimator>(
     tx_pool: &mut TxPool<M>,
-    finalizer: impl FnMut(TxAdditionOutcome, &TxPool<M>),
+    finalizer: impl for<'b> FnMut(ReorgTxOutcome<'b>, &'b TxPool<M>),
 ) -> Result<(), ReorgError> {
-    reorg_mempool_transactions(tx_pool, std::iter::empty(), finalizer)
+    reorg_mempool_transactions(tx_pool, std::iter::empty(), std::iter::empty(), finalizer)
 }

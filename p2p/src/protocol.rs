@@ -84,11 +84,32 @@ pub fn choose_common_protocol_version(
 make_config_setting!(HeaderLimit, usize, 2000);
 make_config_setting!(MaxLocatorSize, usize, 101);
 make_config_setting!(RequestedBlocksLimit, usize, 500);
-make_config_setting!(MaxMessageSize, usize, 10 * 1024 * 1024);
+make_config_setting!(MaxMessageSize, usize, 4 * 1024 * 1024);
 make_config_setting!(MaxPeerTxAnnouncements, usize, 5000);
 make_config_setting!(MaxUnconnectedHeaders, usize, 10);
 make_config_setting!(MaxAddrListResponseAddressCount, usize, 1000);
 make_config_setting!(ForkDownloadLimit, usize, 2000);
+
+// The maximum number of egress bytes that can be simultaneously queued for all peers.
+//
+// The egress path buffers the data waiting to be written to the peers' sockets in the
+// per-peer backend event queues (see `BACKEND_PEER_EVENT_CHAN_BUF_SIZE`) and socket
+// writer queues (see `WRITER_MSG_QUEUE_CAPACITY`); every queued message can be as large
+// as `MaxMessageSize`. With the bounds in message counts alone, the buffered egress data
+// would scale linearly with the number of peer slots and could reach tens of gigabytes
+// when many peers request large responses without reading them. This budget accounts the
+// encoded size of every queued message node-wide; a peer whose message doesn't fit into
+// the remaining budget is disconnected, which releases everything queued for it.
+//
+// The default caps the buffered egress at 256 MiB, which is a few times more than what
+// honest synchronization produces: the per-peer serving budget starts partially filled
+// (see the `SyncServing*` settings) and the serving pace keeps the queues of a reading
+// peer small, so the budget is only exhausted by peers that don't read what they asked
+// for (or by a malfunctioning node). When it happens, the peer holding more than its
+// fair share of the budget is disconnected with a ban score, while a peer holding no
+// more than its fair share is disconnected unscored, since it isn't necessarily the one
+// at fault (see `Backend::send_message` for the exact handling).
+make_config_setting!(NodeEgressByteBudget, u64, 256 * 1024 * 1024);
 make_config_setting!(
     ForkDownloadRefillInterval,
     std::time::Duration,
@@ -103,16 +124,20 @@ make_config_setting!(
 // one served header (a few hundred bytes); a served block costs `SyncServingBlockCost` tokens,
 // since blocks are typically orders of magnitude larger than headers.
 //
-// With the default values, a peer can instantly receive up to 2000 blocks or 200000 headers
-// (`SyncServingBucketSize`) and then up to 100 blocks or 10000 headers per second
-// (`SyncServingRefillRate`) on a sustained basis. These amounts are far above the needs of
-// honest synchronization (a peer can only request data it intends to store, and its own
-// processing limits its request rate). Once the budget is exhausted, further responses are
-// delayed (paced) until enough budget accrues, which throttles peers that honestly
-// synchronize faster than the refill rate instead of punishing them, while still bounding
-// the sustained serving rate. Only a request whose serving weight exceeds the whole bucket
-// can never be served; it's refused with a ban score, eventually leading to the peer's
-// discouragement.
+// The bucket starts partially filled: with one full request's worth of data
+// (`max_request_blocks_count` blocks, i.e. up to 500 blocks or 50000 headers with the default
+// values, but never less than the refill rate), so that a freshly connected peer cannot
+// instantly draw the whole bucket of data into its egress queues without reading it.
+// Afterwards, up to 100 blocks or 10000 headers per second (`SyncServingRefillRate`) are
+// served on a sustained basis, and the whole bucket (`SyncServingBucketSize`) is only
+// reachable by a peer that keeps reading and requesting over time. These amounts are far
+// above the needs of honest synchronization (a peer can only request data it intends to
+// store, and its own processing limits its request rate). Once the budget is exhausted,
+// further responses are delayed (paced) until enough budget accrues, which throttles peers
+// that honestly synchronize faster than the refill rate instead of punishing them, while
+// still bounding the sustained serving rate. Only a request whose serving weight exceeds
+// the whole bucket can never be served; it's refused with a ban score, eventually leading
+// to the peer's discouragement.
 make_config_setting!(SyncServingBucketSize, u32, 200_000);
 make_config_setting!(SyncServingRefillRate, u32, 10_000);
 make_config_setting!(SyncServingBlockCost, u32, 100);
@@ -140,6 +165,14 @@ pub struct ProtocolConfig {
     /// The maximum number of elements in a locator.
     pub msg_max_locator_count: MaxLocatorSize,
     /// The maximum size of a p2p message in bytes.
+    ///
+    /// The default covers the largest legitimate message with a roughly twofold margin: a
+    /// block response carries a single block, whose encoded size the consensus limits to
+    /// `max_block_header_size` + `max_block_size_from_std_scripts` +
+    /// `max_block_size_from_smart_contracts` (about 2 MiB with the default chain config
+    /// values), and a header list announcement is bounded by `HeaderLimit` headers of up
+    /// to `max_block_header_size` each. A chain config with larger block size limits
+    /// needs a correspondingly larger value.
     pub max_message_size: MaxMessageSize,
     /// The maximum number of announcements (hashes) for which we haven't received transactions.
     pub max_peer_tx_announcements: MaxPeerTxAnnouncements,
@@ -157,4 +190,7 @@ pub struct ProtocolConfig {
     pub sync_serving_refill_rate: SyncServingRefillRate,
     /// The token cost of serving a single block. Serving a header costs 1 token.
     pub sync_serving_block_cost: SyncServingBlockCost,
+    /// The maximum number of egress bytes that can be simultaneously queued for all
+    /// peers. See the explanation of the `NodeEgressByteBudget` setting above.
+    pub node_egress_byte_budget: NodeEgressByteBudget,
 }

@@ -26,6 +26,8 @@ use common::chain::{
 use test_utils::BasicTestTimeGetter;
 
 use crate::event::NewTipEvent;
+use crate::tx_options::TxOptionsOverrides;
+use crate::tx_origin::LocalTxOrigin;
 
 use super::*;
 
@@ -584,4 +586,44 @@ async fn get_all_txs_in_insertion_order(#[case] seed: Seed) {
 
     let actual_txs = mempool.get_all_in_insertion_order();
     assert_eq!(actual_txs, expected_txs);
+}
+
+// The Trusted trust policy (documented as a mempool policy-check bypass) is not
+// implemented; a transaction submitted with it must be rejected with a typed error at the
+// mempool boundary instead of silently going through the standard checks.
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_trust_policy_is_rejected(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let tf = TestFramework::builder(&mut rng).build();
+    let genesis_id = tf.genesis().get_id();
+
+    let tx = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(genesis_id.into(), 0),
+            empty_witness(&mut rng),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(90_000_000)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_id = tx.transaction().get_id();
+
+    let mut mempool = setup_with_chainstate(tf.chainstate());
+
+    let origin = LocalTxOrigin::Mempool.into();
+    let options = TxOptions::default_for(origin).with_overrides(
+        TxOptionsOverrides::with_trust_policy(Some(TxTrustPolicy::Trusted)),
+    );
+    let entry = TxEntry::new(tx, mempool.clock().get_time(), origin, options);
+
+    assert_eq!(
+        mempool.add_transaction(entry),
+        Err(Error::TrustPolicy(TrustedTrustPolicyUnsupported))
+    );
+    assert!(!mempool.contains_transaction(&tx_id));
+    assert!(!mempool.contains_orphan_transaction(&tx_id));
 }

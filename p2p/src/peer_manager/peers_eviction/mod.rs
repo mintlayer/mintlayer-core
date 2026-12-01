@@ -121,12 +121,40 @@ fn filter_mature_peers(
 
 // Deterministically select peers to preserve by netgroup.
 // An attacker cannot predict which netgroups will be preserved.
+// No netgroup can take more than half of the preserved slots (rounded up), so that an
+// attacker with many connections from one netgroup cannot consume the whole netgroup
+// protection with them; the slots freed by the cap are given to the other netgroups,
+// following the eviction logic of Bitcoin Core this function is based on.
 fn filter_address_group(
     mut candidates: Vec<EvictionCandidate>,
     count: usize,
 ) -> Vec<EvictionCandidate> {
     candidates.sort_unstable_by_key(|peer| peer.net_group_keyed);
-    candidates.truncate(candidates.len().saturating_sub(count));
+
+    let max_preserved_per_group = count.div_ceil(2);
+    let mut preserved_peer_ids = std::collections::HashSet::new();
+    // The candidates are sorted by netgroup, so the peers of each netgroup form a
+    // contiguous run; walk the runs from the highest key down, preserving the peers of
+    // each netgroup until the per-netgroup cap or the overall count is reached.
+    let mut run_end = candidates.len();
+    while run_end > 0 && preserved_peer_ids.len() < count {
+        let group_key = candidates[run_end - 1].net_group_keyed;
+        let run_start = candidates[..run_end]
+            .iter()
+            .rposition(|candidate| candidate.net_group_keyed != group_key)
+            .map_or(0, |offset| offset + 1);
+        let preserved_in_group = (run_end - run_start)
+            .min(max_preserved_per_group)
+            .min(count - preserved_peer_ids.len());
+        preserved_peer_ids.extend(
+            candidates[run_end - preserved_in_group..run_end]
+                .iter()
+                .map(|candidate| candidate.peer_id),
+        );
+        run_end = run_start;
+    }
+
+    candidates.retain(|candidate| !preserved_peer_ids.contains(&candidate.peer_id));
     candidates
 }
 

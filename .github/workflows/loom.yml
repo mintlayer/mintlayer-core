@@ -11,6 +11,10 @@ on:
   schedule:
     - cron: '15 0 * * *'  # every day at 00:15 UTC
 
+# Read-only: the job checks out the code and runs local tests only.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: --cfg=loom
@@ -22,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout the repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: recursive
 
@@ -33,7 +37,7 @@ jobs:
         run: sudo apt-get install -yqq --no-install-recommends build-essential pkg-config libssl-dev
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: './build-tools/.python-version'
 

@@ -32,7 +32,7 @@ use test_utils::{
     mock_time_getter::mocked_time_getter_seconds,
     random::{Seed, make_seedable_rng},
 };
-use utils::atomics::SeqCstAtomicU64;
+use utils::{atomics::SeqCstAtomicU64, tokio_spawn_in_current_tracing_span};
 
 use crate::{
     PeerManagerEvent,
@@ -196,10 +196,28 @@ async fn no_unexpected_disconnects_in_ibd(#[case] seed: Seed) {
 
         // Simulate a normal block sync process.
         // There should be no unexpected disconnects.
+        //
+        // The node serving the blocks paces the serving to the refill rate of the
+        // (partially filled) serving budget once the peer has drawn the initial budget,
+        // and the refill is driven by the (mocked) clock, so the clock has to advance
+        // while the exchanges run; a concurrent ticker mirrors the passage of real time
+        // (the paced serving also blocks the message exchanges, so advancing the clock
+        // between them would deadlock).
+        let time_getter_for_ticker = time_getter.clone();
+        let clock_ticker = tokio_spawn_in_current_tracing_span(
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    time_getter_for_ticker.advance_time(Duration::from_millis(10));
+                }
+            },
+            "clock ticker",
+        );
         while !nodes.all_in_sync(&top_block_id.into()).await {
             nodes.exchange_block_sync_messages(&mut rng).await;
             time_getter.advance_time(Duration::from_millis(10));
         }
+        clock_ticker.abort();
 
         nodes.join_subsystem_managers().await;
     })

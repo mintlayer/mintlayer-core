@@ -101,12 +101,31 @@ async fn initialize(
     // user configured it explicitly. The library default remains opt-in, so
     // this branch's behavior cannot leak through cherry-picked library code.
     let mut chainstate_config = node_config.chainstate.clone().unwrap_or_default();
-    if chainstate_config.chainstate_config.enable_db_reckless_mode_in_ibd.is_none() {
-        log::info!(
-            "db reckless mode enabled by default during IBD (db sync disabled); \
-             set --enable-db-reckless-mode-in-ibd=false to opt out"
-        );
-        chainstate_config.chainstate_config.enable_db_reckless_mode_in_ibd = Some(true);
+    match chainstate_config.chainstate_config.enable_db_reckless_mode_in_ibd {
+        None => {
+            log::warn!(concat!(
+                "db reckless mode is enabled by default during IBD (db sync disabled): ",
+                "a system crash while the initial block download is in progress can ",
+                "corrupt the chainstate db (the corruption may not be detectable by the ",
+                "db engine), in which case the db must be deleted and the node re-synced; ",
+                "also note that the db stays unsynced for the whole duration of the ",
+                "initial block download, so a slow or attacker-delayed sync extends the ",
+                "at-risk window; set --enable-db-reckless-mode-in-ibd=false to opt out"
+            ));
+            chainstate_config.chainstate_config.enable_db_reckless_mode_in_ibd = Some(true);
+        }
+        Some(true) => {
+            log::warn!(concat!(
+                "db reckless mode is explicitly enabled during IBD (db sync disabled): ",
+                "a system crash while the initial block download is in progress can ",
+                "corrupt the chainstate db (the corruption may not be detectable by the ",
+                "db engine), in which case the db must be deleted and the node re-synced; ",
+                "also note that the db stays unsynced for the whole duration of the ",
+                "initial block download, so a slow or attacker-delayed sync extends the ",
+                "at-risk window"
+            ));
+        }
+        Some(false) => {}
     }
     let chainstate_maker = chainstate_launcher::create_chainstate_maker(
         data_dir,
@@ -620,6 +639,18 @@ fn file_writer_settings(
     // reopens the file by path (applying the mode again at creation, and at every rotation),
     // so a path swapped in between redirects the stream: accepted, because swapping requires
     // write access to the operator-controlled log directory.
+    // Two processes writing to the same path would also race the rotation (each renaming and
+    // recreating the file independently), so the path is claimed with a cross-process lock
+    // before the file is opened; a contested path fails the startup instead of corrupting
+    // the output of both writers.
+    let log_lock = lock_log_file(&log_file_path)?;
+    // The lock has to live as long as the process writes to the file, and the rotating writer
+    // is kept alive by the logging subscriber, which is never torn down, so the lock file
+    // handle is leaked to match that lifetime (a single descriptor, like the span guard in
+    // `logging::enrichment`). A `--clean-data` run unlinks the lock file together with the
+    // logs directory while it is held, which is safe: the lock stays with the unlinked inode,
+    // and such a run excludes concurrent instances through the data-dir lock anyway.
+    std::mem::forget(log_lock);
     let log_file = open_options
         .open(&log_file_path)
         .with_context(|| format!("Failed to open the log file {:?}", log_file_path))?;
@@ -682,6 +713,40 @@ fn lock_data_dir(data_dir: &PathBuf) -> Result<std::fs::File> {
         .map_err(|e| anyhow!("Cannot create lock file in {data_dir:?}: {e}"))?;
     fs4::fs_std::FileExt::try_lock_exclusive(&lock)
         .map_err(|e| anyhow!("Cannot lock directory {data_dir:?}: {e}"))?;
+    Ok(lock)
+}
+
+/// Creates and exclusively locks the lock file of the log file `log_file_path`.
+///
+/// The data-dir lock cannot keep two processes from sharing a log file: a custom log file
+/// path may be used by processes with different data directories, and the rotating writer
+/// renames and recreates the file independently in each process, racing the rotation and
+/// interleaving the writes. The lock file lives next to the log file (`<log file>.lock`),
+/// so the contention happens on the shared path itself. Same advisory locking as the
+/// data-dir lock ([`fs4`]); the lock is granted at most once at a time, whether the
+/// contenders are in the same or in different processes.
+fn lock_log_file(log_file_path: &Path) -> Result<File> {
+    let mut lock_path = log_file_path.to_path_buf().into_os_string();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+
+    let mut open_options = OpenOptions::new();
+    open_options.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // The mode only applies to a file created here; the lock file holds no data,
+        // so an existing file is left as it is.
+        open_options.mode(0o600);
+    }
+    let lock = open_options
+        .open(&lock_path)
+        .with_context(|| format!("Failed to create the log lock file {lock_path:?}"))?;
+    fs4::fs_std::FileExt::try_lock_exclusive(&lock).map_err(|e| {
+        anyhow!(
+            "Cannot lock the log file {log_file_path:?}: another process is already using it ({e})"
+        )
+    })?;
     Ok(lock)
 }
 
@@ -758,4 +823,28 @@ async fn start(
     };
 
     Ok((manager, controller))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The guard of [`file_writer_settings`]: a log file claimed by one instance must not
+    // be claimable by a second one, and the claim must be released with the handle.
+    #[test]
+    fn log_file_lock_is_exclusive_and_released_with_the_handle() {
+        let log_dir = tempfile::TempDir::new().unwrap();
+        let log_path = log_dir.path().join("logs").join("node.log");
+        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+
+        let first = lock_log_file(&log_path).unwrap();
+        assert!(
+            lock_log_file(&log_path).is_err(),
+            "a second lock on the same log file path must fail while the first one is held"
+        );
+
+        drop(first);
+        let second = lock_log_file(&log_path).unwrap();
+        drop(second);
+    }
 }
