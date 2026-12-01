@@ -62,6 +62,10 @@ pub enum PropertyQueryError {
     TokenInfoMissing(TokenId),
     #[error("Locator distances have wrong order")]
     InvariantErrorLocatorDistancesWrongOrder,
+    #[error("Invariant error: genesis block received at non-zero height {0}")]
+    InvariantErrorGenesisAtNonZeroHeight(BlockHeight),
+    #[error("Cannot calculate median time past: the block timestamp window is empty")]
+    EmptyTimestampWindow,
 }
 
 #[derive(Error, Debug, PartialEq, Eq, Clone)]
