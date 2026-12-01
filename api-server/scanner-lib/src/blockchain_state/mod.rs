@@ -1243,8 +1243,36 @@ async fn update_tables_from_block_reward<T: ApiServerStorageWrite>(
     for (idx, output) in block_rewards.iter().enumerate() {
         let outpoint = UtxoOutPoint::new(OutPointSourceId::BlockReward(block_id), idx as u32);
         match output {
-            TxOutput::Burn(_)
-            | TxOutput::CreateDelegationId(_, _)
+            TxOutput::Burn(output_value) => {
+                // Genesis (and, on custom configs, block-reward) burn outputs
+                // destroy value that was never credited to any address
+                // balance and never counted in the circulating supply, so
+                // only the Burned statistic is updated: the destruction is
+                // recorded, the served balances stay reconciled with the
+                // supply (the value was never in any bucket), and the burned
+                // amount completes the minted total that chain_total_supply
+                // computes for these outputs. This output type is not indexed
+                // as a spendable UTXO; exotic genesis outputs that are spent
+                // later surface as scan errors instead (see the input arms).
+                let (coin_or_token_id, amount) = match output_value {
+                    OutputValue::Coin(amount) => (CoinOrTokenId::Coin, amount),
+                    OutputValue::TokenV0(_) => {
+                        continue;
+                    }
+                    OutputValue::TokenV1(token_id, amount) => {
+                        (CoinOrTokenId::TokenId(*token_id), amount)
+                    }
+                };
+                increase_statistic_amount(
+                    acc,
+                    CoinOrTokenStatistic::Burned,
+                    amount,
+                    coin_or_token_id,
+                    block_height,
+                )
+                .await?;
+            }
+            TxOutput::CreateDelegationId(_, _)
             | TxOutput::DataDeposit(_)
             | TxOutput::DelegateStaking(_, _)
             | TxOutput::IssueFungibleToken(_)

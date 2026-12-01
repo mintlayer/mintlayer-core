@@ -39,8 +39,10 @@ use common::{
     address::{Address, pubkeyhash::PublicKeyHash},
     chain::{
         AccountCommand, AccountNonce, AccountOutPoint, AccountSpending, BlockTxFees, CoinUnit,
-        Destination, OrderAccountCommand, OrderData, OrderId, OutPointSourceId, PoolId,
+        Destination, Genesis, OrderAccountCommand, OrderData, OrderId, OutPointSourceId, PoolId,
         SignedTransaction, Transaction, TxInput, TxOutput, UtxoOutPoint,
+        block::timestamp::BlockTimestamp,
+        config::create_unit_test_config_builder,
         htlc::{HashedTimelockContract, HtlcSecret},
         make_delegation_id, make_order_id, make_token_id,
         output_value::OutputValue,
@@ -3207,6 +3209,81 @@ async fn open_htlc_statistic_reconciles_and_rolls_back(#[case] seed: Seed) {
 
     assert_eq!(open_htlc_statistic(&local_state).await, Amount::ZERO);
     assert_eq!(coin_reconciliation_gap(&local_state).await, gap_after_prep);
+}
+
+/// A genesis Burn output must be counted in the Burned statistic (and removed
+/// from the circulating supply) exactly like a transaction burn output, so
+/// the supply statistics of a chain whose genesis burns value stay
+/// reconciled with the served balances.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn genesis_burn_counts_in_burned_statistic(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let mint_amount = Amount::from_atoms(1_000_000);
+    let burned_amount = Amount::from_atoms(5_000);
+    let genesis = Genesis::new(
+        String::new(),
+        BlockTimestamp::from_int_seconds(1639975460),
+        vec![
+            TxOutput::Transfer(OutputValue::Coin(mint_amount), Destination::AnyoneCanSpend),
+            TxOutput::Burn(OutputValue::Coin(burned_amount)),
+        ],
+    );
+    let chain_config = Arc::new(create_unit_test_config_builder().genesis_custom(genesis).build());
+
+    let mut tf = TestFramework::builder(&mut rng)
+        .with_chain_config((*chain_config).clone())
+        .build();
+
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+    let stats = local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_all_statistic(CoinOrTokenId::Coin)
+        .await
+        .unwrap();
+
+    // The genesis burn is counted in the Burned statistic; it never entered
+    // the circulating supply (nothing was credited for it), so the supply is
+    // the premint alone and the total keeps reconciling as circulating plus
+    // burned (which is also how chain_total_supply counts the mint).
+    assert_eq!(
+        statistic_value(&stats, CoinOrTokenStatistic::Burned),
+        burned_amount
+    );
+    assert_eq!(
+        statistic_value(&stats, CoinOrTokenStatistic::CirculatingSupply),
+        mint_amount
+    );
+
+    // The burned output is not a spendable balance, so the served balances
+    // (the premint only) still reconcile exactly with the circulating supply.
+    let db_tx = local_state.storage().transaction_ro().await.unwrap();
+    let premint_balance = db_tx
+        .get_address_balance(
+            Address::new(&chain_config, Destination::AnyoneCanSpend).unwrap().as_str(),
+            CoinOrTokenId::Coin,
+        )
+        .await
+        .unwrap()
+        .expect("the premint destination must have a balance");
+    drop(db_tx);
+    assert_eq!(premint_balance, mint_amount);
+    assert_eq!(coin_reconciliation_gap(&local_state).await, 0);
 }
 
 fn create_command_tx(
