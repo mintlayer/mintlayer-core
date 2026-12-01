@@ -173,6 +173,12 @@ The API serves no web pages of its own, so a request that carries an `Origin` he
 
 Requests that carry no `Origin` header (curl, server-to-server clients, same-origin tools) are not affected.
 
+#### Request rate limiting
+
+Every client IP address is served with its own token-bucket request budget: a burst of 600 requests, refilled at 100 requests per second. A request that finds the budget spent is answered with `429 Too Many Requests` (with a `Retry-After` hint) without being processed. The limits are sized so that an explorer (including one whose traffic arrives through a reverse proxy, sharing the proxy's address) is unaffected in normal use, while a flood of requests from a single address — for example, hammering the transaction submission endpoint where it is enabled, or the expensive listings — is rejected once the budget is spent.
+
+The limiter tracks at most 65536 client addresses at a time; a client cannot grow its memory by connecting from many addresses at once (addresses idle for over an hour can be evicted when the bound is hit, and while the bound stays exhausted, further new addresses are not served).
+
 If you intentionally expose the API to browser applications served from another origin (for example, an explorer front end on a different domain), front the web server with a reverse proxy that strips or rewrites the `Origin` header of the requests it forwards (and serves the API on the same origin as the front end, or as a path of it). Barring that, the browser clients of such a deployment receive `403` responses to every cross-origin request.
 
 ### Testing the API web server

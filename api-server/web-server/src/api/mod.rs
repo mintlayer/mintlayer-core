@@ -15,6 +15,7 @@
 
 pub mod cursor;
 pub mod json_helpers;
+pub mod rate_limit;
 pub mod stream;
 pub mod v2;
 
@@ -263,6 +264,15 @@ pub fn web_server<
         .fallback(bad_request)
         .with_state(state)
         .layer(cors_layer)
+        // Note: the per-client request rate limit sits inside the CORS and the browser
+        // request policy layers, so that the requests they reject do not consume the
+        // budget of their client, and outside the handlers, so that every endpoint is
+        // covered (including the unauthenticated POST /transaction when it is enabled);
+        // see api::rate_limit for the limits and their rationale.
+        .layer(axum::middleware::from_fn_with_state(
+            api::rate_limit::RequestRateLimiter::new(),
+            api::rate_limit::limit_request_rate,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             policy,
             reject_disallowed_browser_requests,
