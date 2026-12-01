@@ -117,6 +117,65 @@ async fn offset_at_cap_boundary() {
     shutdown_task(task).await;
 }
 
+/// The absolute offset mode is exempt from the skip cap: its offset parameter is
+/// a transaction global index bound the backend seeks with, not a skip count, so
+/// an index past the cap is served as a (here empty) page instead of being
+/// rejected.
+#[tokio::test]
+async fn absolute_offset_beyond_skip_cap() {
+    let (task, response) =
+        spawn_webserver("/api/v2/transaction?offset_mode=absolute&offset=1000001&items=1").await;
+
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "[]");
+
+    shutdown_task(task).await;
+}
+
+/// The boundary of the absolute offset mode range — the signed 64-bit range the
+/// transaction index occupies in the storage — passes and is served as a (here
+/// empty) page.
+#[tokio::test]
+async fn absolute_offset_at_index_range_boundary() {
+    let (task, response) = spawn_webserver(&format!(
+        "/api/v2/transaction?offset_mode=absolute&offset={}&items=1",
+        i64::MAX
+    ))
+    .await;
+
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "[]");
+
+    shutdown_task(task).await;
+}
+
+/// A transaction global index past the signed 64-bit range of the index is
+/// rejected as a client error naming the bound, instead of surfacing as the
+/// storage-layer overflow this used to map to an internal server error.
+#[tokio::test]
+async fn absolute_offset_beyond_index_range() {
+    let (task, response) = spawn_webserver(&format!(
+        "/api/v2/transaction?offset_mode=absolute&offset={}&items=1",
+        i64::MAX as u64 + 1
+    ))
+    .await;
+
+    assert_eq!(response.status(), 400);
+
+    let body = response.text().await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+    assert_eq!(
+        body["error"].as_str().unwrap(),
+        format!(
+            "Offset too large: in the absolute offset mode the offset is a transaction global index, which cannot exceed {}",
+            i64::MAX
+        )
+    );
+
+    shutdown_task(task).await;
+}
+
 #[rstest]
 #[trace]
 #[case(Seed::from_entropy())]

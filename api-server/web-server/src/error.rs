@@ -109,6 +109,10 @@ pub enum ApiServerWebServerClientError {
     InvalidOffset,
     #[error("Offset too large: legacy offset pagination is capped at {0}, use cursor pagination")]
     OffsetTooLarge(u64),
+    #[error(
+        "Offset too large: in the absolute offset mode the offset is a transaction global index, which cannot exceed {0}"
+    )]
+    TxGlobalIndexTooHigh(u64),
     #[error("Invalid offset mode")]
     InvalidOffsetMode,
     #[error("Invalid transaction ordering")]
