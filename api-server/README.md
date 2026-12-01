@@ -169,7 +169,7 @@ Note that the event pump behind the stream uses the PostgreSQL LISTEN/NOTIFY mec
 The API serves no web pages of its own, so a request that carries an `Origin` header is a browser request issued by some other site. To protect the default localhost-bound deployment against drive-by requests from visited web pages (and against DNS rebinding), the web server rejects such requests:
 
 - Requests with an `Origin` header are only accepted from the origin of the server itself (derived from `--bind-address`) or from other loopback addresses (local tools running on the same machine). Requests naming any other origin are answered with `403 Forbidden`.
-- When the server is bound to a loopback address, the `Host` header must name a loopback host on the listening port (`127.0.0.1:3000`, `localhost:3000`, `[::1]:3000` for the default binding), which defeats DNS rebinding. For other bindings the check is skipped, since such deployments may be reached through operator-chosen domain names.
+- When the server is bound to a loopback address, the `Host` header must name a loopback host on the listening port (`127.0.0.1:3000`, `localhost:3000`, `[::1]:3000` for the default binding), which defeats DNS rebinding. On other bindings the operator's domain names are accepted (the server cannot know them), but a `Host` header naming a loopback host is rejected, since the server is not reachable through a loopback name there (a wildcard bind `0.0.0.0`/`::` is reachable through them, so no `Host` restriction applies there).
 
 Requests that carry no `Origin` header (curl, server-to-server clients, same-origin tools) are not affected.
 

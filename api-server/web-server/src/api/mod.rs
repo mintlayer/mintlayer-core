@@ -45,8 +45,7 @@ use crate::{
 };
 
 /// The browser request policy: which `Origin` headers a browser client is allowed to
-/// present, and (when the server is bound to a loopback address) which `Host` headers
-/// are accepted.
+/// present, and which `Host` headers are accepted.
 ///
 /// The API serves no web pages of its own, so a request carrying an `Origin` header
 /// is a browser request issued by some other site. Allowing arbitrary origins would
@@ -56,22 +55,30 @@ use crate::{
 /// running on the same machine) are accepted, and requests naming any other origin
 /// are rejected.
 ///
-/// When the server is bound to a loopback address, the `Host` header is validated
-/// against the loopback names of the listening port as well: a DNS rebinding attack
-/// makes a browser send requests with an attacker-chosen `Host` header, which cannot
-/// be a loopback name of the listening port. For a non-loopback binding the check is
-/// skipped, since such a deployment may be reached through operator-chosen domain
-/// names that the server cannot know; operators exposing the API beyond the loopback
-/// (or serving a browser application from another origin) are expected to front the
-/// server with a reverse proxy that strips or rewrites the `Origin` header.
+/// The `Host` header is validated per binding kind. When the server is bound to a
+/// loopback address, the `Host` header must name a loopback host of the listening
+/// port: a DNS rebinding attack makes a browser send requests with an attacker-chosen
+/// `Host` header, which cannot be a loopback name of the listening port. When the
+/// server is bound to a specific non-loopback address, the deployment may be reached
+/// through operator-chosen domain names the server cannot know, so those stay
+/// accepted — but the server is provably not reachable through a loopback name there,
+/// so a `Host` header naming one is a rebinding-shaped (or misrouted) request and is
+/// rejected; a wildcard bind (`0.0.0.0`/`::`) is reachable through the loopback names,
+/// so its requests carry no `Host` restriction. Operators exposing the API beyond the
+/// loopback (or serving a browser application from another origin) are expected to
+/// front the server with a reverse proxy that strips or rewrites the `Origin` header.
 #[derive(Clone)]
 struct BrowserRequestPolicy {
     /// The `scheme://host:port` origins of this server, lowercased (e.g.
     /// `http://127.0.0.1:3000`), derived from the listening address.
     own_origins: Arc<[String]>,
     /// Whether the server is bound to a loopback address; only then is the `Host`
-    /// header validated (see the type documentation).
+    /// header validated against the loopback names of the listening port (see the type
+    /// documentation).
     strict_host_validation: bool,
+    /// Whether the server is bound to a specific non-loopback address; only then are
+    /// loopback-named `Host` headers rejected (see the type documentation).
+    reject_loopback_hosts: bool,
     /// The listening port, accepted in the `Host` header in the strict mode.
     listen_port: u16,
 }
@@ -91,6 +98,10 @@ impl BrowserRequestPolicy {
         Self {
             own_origins: origins.into(),
             strict_host_validation: listener_addr.ip().is_loopback(),
+            // Note: a wildcard bind is reachable through the loopback names too, so a
+            // loopback-named Host is legitimate there and cannot be rejected.
+            reject_loopback_hosts: !listener_addr.ip().is_loopback()
+                && !listener_addr.ip().is_unspecified(),
             listen_port: listener_addr.port(),
         }
     }
@@ -132,6 +143,27 @@ impl BrowserRequestPolicy {
                     return false;
                 }
             }
+        } else if self.reject_loopback_hosts {
+            let mut host_seen = false;
+            for host in headers.get_all(header::HOST) {
+                let Some(host) = host.to_str().ok() else {
+                    return false;
+                };
+                host_seen = true;
+                if !self.host_not_loopback(host) {
+                    return false;
+                }
+            }
+            // In HTTP/2 the authority is carried by the URI instead of a Host header.
+            if !host_seen && let Some(uri_host) = uri_host {
+                let authority = match uri_port {
+                    Some(port) => format!("{uri_host}:{port}"),
+                    None => uri_host.to_owned(),
+                };
+                if !self.host_not_loopback(&authority) {
+                    return false;
+                }
+            }
         }
         true
     }
@@ -156,6 +188,23 @@ impl BrowserRequestPolicy {
             Some((host, port)) => {
                 is_loopback_host(&host) && port.is_none_or(|port| port == self.listen_port)
             }
+            None => false,
+        }
+    }
+
+    /// Whether the given `Host` header value (or URI authority) is acceptable on a
+    /// specific non-loopback binding: not naming a loopback host (the server is
+    /// provably not reachable there) and carrying no characters an authority cannot
+    /// have (whitespace), which fails closed like the strict mode does. Operator
+    /// domain names stay accepted, as does the bind address itself; the port is not
+    /// checked, since the public port of a proxied deployment differs from the
+    /// listening one.
+    fn host_not_loopback(&self, authority: &str) -> bool {
+        if authority.split_whitespace().count() != 1 {
+            return false;
+        }
+        match parse_authority(authority) {
+            Some((host, _port)) => !is_loopback_host(&host),
             None => false,
         }
     }
@@ -300,6 +349,10 @@ mod tests {
         BrowserRequestPolicy::new(SocketAddr::from(([192, 168, 1, 5], port)))
     }
 
+    fn wildcard_policy(port: u16) -> BrowserRequestPolicy {
+        BrowserRequestPolicy::new(SocketAddr::from(([0, 0, 0, 0], port)))
+    }
+
     fn headers(entries: &[(&str, &str)]) -> HeaderMap {
         let mut headers = HeaderMap::new();
         for (name, value) in entries {
@@ -371,12 +424,17 @@ mod tests {
     fn public_policy_skips_the_host_check_but_keeps_the_origin_check() {
         let policy = public_policy(3000);
         // Without an Origin header (non-browser traffic, possibly through the
-        // operator's proxy setup) the Host header may name the operator's domain:
-        // it is not checked in the non-strict mode.
+        // operator's proxy setup) the Host header may name the operator's domain or the
+        // bind address: those are not checked in the non-strict mode.
         assert!(policy.request_allowed(
             &headers(&[("host", "api.operator.example")]),
             Some("api.operator.example"),
             None,
+        ));
+        assert!(policy.request_allowed(
+            &headers(&[("host", "192.168.1.5:3000")]),
+            Some("192.168.1.5"),
+            Some(3000),
         ));
         // A cross-origin browser request naming another site is rejected regardless
         // of the Host header value (an operator serving a browser client from another
@@ -392,6 +450,34 @@ mod tests {
             Some("api.operator.example"),
             None,
         ));
+    }
+
+    #[test]
+    fn public_policy_rejects_loopback_named_hosts() {
+        let policy = public_policy(3000);
+        // A specific non-loopback binding is provably not reachable through the loopback
+        // names, so a Host header naming one is a rebinding-shaped (or misrouted)
+        // request and is rejected, whatever the port.
+        for host in
+            ["localhost", "localhost:3000", "LOCALHOST:3000", "127.0.0.1:3000", "[::1]:3000"]
+        {
+            assert!(
+                !policy.request_allowed(&headers(&[("host", host)]), None, None),
+                "loopback-named host {host} must be rejected"
+            );
+        }
+        // An unparseable Host header fails closed, as in the strict mode.
+        assert!(!policy.request_allowed(&headers(&[("host", "not an authority")]), None, None));
+    }
+
+    #[test]
+    fn wildcard_policy_keeps_accepting_loopback_named_hosts() {
+        let policy = wildcard_policy(3000);
+        // A wildcard bind is reachable through the loopback names too, so their Host
+        // headers are legitimate there and no Host check applies at all.
+        assert!(policy.request_allowed(&headers(&[("host", "localhost:3000")]), None, None));
+        assert!(policy.request_allowed(&headers(&[("host", "127.0.0.1:3000")]), None, None));
+        assert!(policy.request_allowed(&headers(&[("host", "evil.example")]), None, None));
     }
 
     #[test]
