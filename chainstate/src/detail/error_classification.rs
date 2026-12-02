@@ -545,6 +545,7 @@ impl BlockProcessingErrorClassification for UtxosBlockUndoError {
             UtxosBlockUndoError::UndoAlreadyExists(_)
             | UtxosBlockUndoError::UndoAlreadyExistsForReward
             | UtxosBlockUndoError::TxUndoWithDependency(_) => BlockProcessingErrorClass::BadBlock,
+            UtxosBlockUndoError::CacheInvariantViolation => BlockProcessingErrorClass::General,
         }
     }
 }
@@ -557,6 +558,7 @@ impl BlockProcessingErrorClassification for accounting::BlockUndoError {
             BlockUndoError::UndoAlreadyExists(_)
             | BlockUndoError::MissingTxUndo(_)
             | BlockUndoError::UndoAlreadyExistsForReward => BlockProcessingErrorClass::BadBlock,
+            BlockUndoError::CacheInvariantViolation => BlockProcessingErrorClass::General,
         }
     }
 }
