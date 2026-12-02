@@ -124,6 +124,12 @@ const REPEATED_ADDR_LIST_REQUESTS_BAN_SCORE: u32 = 20;
 /// discouraged instead of being able to repeat the abuse indefinitely.
 const WILL_DISCONNECT_OVERSIZED_REASON_BAN_SCORE: u32 = 20;
 
+/// Token bucket limits for inbound `PingRequest` handling per peer.
+const PING_REQUESTS_RATE_PER_SECOND: f64 = 0.5;
+const PING_REQUESTS_INITIAL_TOKENS: u32 = 5;
+const PING_REQUESTS_BUCKET_SIZE: u32 = 5;
+const PING_REQUESTS_BAN_SCORE: u32 = 20;
+
 /// To how many peers resend received address
 const PEER_ADDRESS_RESEND_COUNT: usize = 2;
 
@@ -767,7 +773,7 @@ where
             );
         }
 
-        self.peerdb.discourage(address);
+        self.peerdb.discourage_if_needed(address);
 
         if let Some(o) = self.observer.as_mut() {
             o.on_peer_discouragement(address);
@@ -1226,6 +1232,13 @@ where
             REPEATED_ADDR_LIST_REQUESTS_BUCKET_SIZE,
         );
 
+        let ping_requests_rate_limiter = RateLimiter::new(
+            self.time_getter.get_time(),
+            PING_REQUESTS_RATE_PER_SECOND,
+            PING_REQUESTS_INITIAL_TOKENS,
+            PING_REQUESTS_BUCKET_SIZE,
+        );
+
         // Inherit (part of) the recent offenses of the peer's address, so that a rapid
         // reconnect can't reset the ban score accumulated before the disconnection.
         // See `PeerDb::record_recent_offense`.
@@ -1269,6 +1282,7 @@ where
             addr_list_resp_received: SetFlag::new(),
             announced_addresses,
             address_rate_limiter,
+            ping_requests_rate_limiter,
             repeated_addr_list_requests_rate_limiter,
             discovered_own_address,
             last_tip_block_time: None,
@@ -1955,10 +1969,18 @@ where
         }
     }
 
-    fn handle_ping_request(&mut self, peer: PeerId, nonce: u64) {
+    fn handle_ping_request(&mut self, peer_id: PeerId, nonce: u64) {
+        let now = self.time_getter.get_time();
+        let peer = self.peers.get_mut(&peer_id).expect("peer must be known");
+        if !peer.ping_requests_rate_limiter.accept(now) {
+            log::debug!("Ping request rate limit exceeded for peer {peer_id}");
+            self.adjust_peer_score(peer_id, PING_REQUESTS_BAN_SCORE, "Too many ping requests");
+            return;
+        }
+
         Self::send_peer_message(
             &mut self.peer_connectivity_handle,
-            peer,
+            peer_id,
             PeerManagerMessage::PingResponse(PingResponse { nonce }),
         );
     }
@@ -2210,14 +2232,10 @@ where
                 software_version: context.info.software_version.to_string(),
                 ping_wait: context.sent_ping.as_ref().map(|sent_ping| {
                     duration_to_int(&(now - sent_ping.timestamp).unwrap_or_default())
-                        .expect("valid timestamp expected (ping_wait)")
+                        .unwrap_or(u64::MAX)
                 }),
-                ping_last: context.ping_last.map(|time| {
-                    duration_to_int(&time).expect("valid timestamp expected (ping_last)")
-                }),
-                ping_min: context.ping_min.map(|time| {
-                    duration_to_int(&time).expect("valid timestamp expected (ping_min)")
-                }),
+                ping_last: context.ping_last.map(|time| duration_to_int(&time).unwrap_or(u64::MAX)),
+                ping_min: context.ping_min.map(|time| duration_to_int(&time).unwrap_or(u64::MAX)),
                 last_tip_block_time: context
                     .last_tip_block_time
                     .map(|time| time.as_secs_since_epoch()),
@@ -2645,9 +2663,12 @@ where
                     self.ping_check();
                 }
 
-                // Advertise local address regularly
+                // Cap per-tick address resend catch-up after large forward clock steps.
+                const MAX_RESEND_OWN_ADDRESS_PER_TICK: usize = 128;
+                let mut resends = 0;
                 while next_time_resend_own_address <= now {
                     self.resend_own_address_randomly();
+                    resends += 1;
 
                     // Pick a random outbound peer to resend the listening address to.
                     // The delay has this value because normally there are at most
@@ -2661,8 +2682,12 @@ where
                     let delay = (RESEND_OWN_ADDRESS_TO_PEER_PERIOD / delay_divisor as u32).mul_f64(
                         utils::exp_rand::exponential_rand(Self::lock_rng(&self.rng).deref_mut()),
                     );
-                    next_time_resend_own_address = (next_time_resend_own_address + delay)
-                        .expect("Time derived from local clock; cannot fail");
+                    if resends >= MAX_RESEND_OWN_ADDRESS_PER_TICK {
+                        next_time_resend_own_address = now.saturating_duration_add(delay);
+                        break;
+                    }
+                    next_time_resend_own_address =
+                        next_time_resend_own_address.saturating_duration_add(delay);
                 }
             }
         }

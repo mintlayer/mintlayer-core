@@ -69,6 +69,9 @@ pub struct PeerContext {
 
     pub address_rate_limiter: RateLimiter,
 
+    /// Token bucket bounding inbound `PingRequest` handling per peer.
+    pub ping_requests_rate_limiter: RateLimiter,
+
     /// Token bucket bounding the rate of repeated (or otherwise unexpected) address list
     /// requests that is tolerated without a ban score penalty; see
     /// `REPEATED_ADDR_LIST_REQUESTS_RATE_PER_SECOND` for details.
