@@ -590,3 +590,89 @@ async fn block_request_during_initial_block_download(#[case] seed: Seed) {
     })
     .await;
 }
+
+// Check that pacing a block response behind the serving rate limiter does not stall
+// inbound message processing on the same peer task.
+#[tracing::instrument(skip(seed))]
+#[rstest::rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_serving_pacing_does_not_block_incoming_sync_messages(#[case] seed: Seed) {
+    for_each_protocol_version(|protocol_version| async move {
+        let mut rng = test_utils::random::make_seedable_rng(seed);
+
+        let chain_config = Arc::new(create_unit_test_config());
+        let mut tf = TestFramework::builder(&mut rng)
+            .with_chain_config(chain_config.as_ref().clone())
+            .build();
+        let block1_index = tf.make_block_builder().build_and_process(&mut rng).unwrap().unwrap();
+        let block2_index = tf.make_block_builder().build_and_process(&mut rng).unwrap().unwrap();
+        let block1 = tf.block(*block1_index.block_id());
+        let block2 = tf.block(*block2_index.block_id());
+
+        let p2p_config = Arc::new(test_p2p_config_with_protocol_config(ProtocolConfig {
+            sync_serving_bucket_size: SyncServingBucketSize::new(100),
+            sync_serving_refill_rate: SyncServingRefillRate::new(100),
+            sync_serving_block_cost: SyncServingBlockCost::new(100),
+            ..Default::default()
+        }));
+
+        let time_getter = BasicTestTimeGetter::new();
+
+        let mut node = TestNode::builder(protocol_version)
+            .with_chain_config(chain_config)
+            .with_p2p_config(Arc::clone(&p2p_config))
+            .with_chainstate(tf.into_chainstate())
+            .with_common_time_getter(&time_getter)
+            .build()
+            .await;
+
+        let peer = node.connect_peer(PeerId::new(), protocol_version).await;
+
+        // First request exhausts the initial serving budget and is sent immediately.
+        peer.send_block_sync_message(BlockSyncMessage::BlockListRequest(BlockListRequest::new(
+            vec![block1.get_id()],
+        )))
+        .await;
+        let (sent_to, message) = node.get_sent_block_sync_message().await;
+        assert_eq!(peer.get_id(), sent_to);
+        assert_eq!(
+            message,
+            BlockSyncMessage::BlockResponse(BlockResponse::new(block1.clone()))
+        );
+
+        // Second request is paced waiting for budget refill.
+        peer.send_block_sync_message(BlockSyncMessage::BlockListRequest(BlockListRequest::new(
+            vec![block2.get_id()],
+        )))
+        .await;
+        node.assert_no_sync_message().await;
+
+        // While block2 is still queued for pacing, another incoming sync message must still
+        // be processed immediately instead of deadlocking behind a sleep.
+        peer.send_block_sync_message(BlockSyncMessage::BlockListRequest(BlockListRequest::new(
+            Vec::new(),
+        )))
+        .await;
+        let (adjusted_peer, score) = node.receive_adjust_peer_score_event().await;
+        assert_eq!(peer.get_id(), adjusted_peer);
+        assert_eq!(
+            score,
+            P2pError::ProtocolError(ProtocolError::ZeroBlocksInRequest).ban_score()
+        );
+
+        // Advancing time allows the paced block response to be delivered cleanly.
+        time_getter.advance_time(std::time::Duration::from_secs(1));
+        let (sent_to, message) = node.get_sent_block_sync_message().await;
+        assert_eq!(peer.get_id(), sent_to);
+        assert_eq!(
+            message,
+            BlockSyncMessage::BlockResponse(BlockResponse::new(block2))
+        );
+
+        node.assert_no_error().await;
+        node.join_subsystem_manager().await;
+    })
+    .await;
+}

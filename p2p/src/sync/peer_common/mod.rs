@@ -94,7 +94,10 @@ pub async fn handle_message_processing_result(
         | P2pError::PeerError(_)
         | P2pError::NoiseHandshakeError(_)
         | P2pError::InvalidConfigurationValue(_)
-        | P2pError::ConnectionValidationFailed(_)) => panic!("Unexpected error {e:?}"),
+        | P2pError::ConnectionValidationFailed(_)) => {
+            utils::debug_panic_or_log!("Unexpected error {e:?}");
+            Ok(())
+        }
 
         // Fatal errors, simply propagate them to stop the sync manager.
         // Note: due to how error types are currently organized, a storage error can

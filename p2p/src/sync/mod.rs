@@ -359,10 +359,10 @@ where
     /// Stops the task of the given peer by closing the corresponding channel.
     fn unregister_peer(&mut self, peer_id: PeerId) {
         log::debug!("Unregister peer {peer_id} from sync manager");
-        let mut peer = self
-            .peers
-            .remove(&peer_id)
-            .unwrap_or_else(|| panic!("Unregistering unknown peer: {peer_id}"));
+        let Some(mut peer) = self.peers.remove(&peer_id) else {
+            utils::debug_panic_or_log!("Unregistering unknown peer: {peer_id}");
+            return;
+        };
         // Call `abort` because the peer tasks may be sleeping for a long time in the `sync_clock` function
         peer.tasks.abort_all();
     }

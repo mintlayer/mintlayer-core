@@ -423,3 +423,92 @@ async fn locator_must_be_from_peers_known_best_block(#[case] seed: Seed) {
     })
     .await;
 }
+
+// Check that a local new-tip notification arriving while a paced header list is still
+// queued in `header_lists_queue` is deferred cleanly and sent once the queue drains.
+#[tracing::instrument(skip(seed))]
+#[rstest::rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_tip_during_paced_header_response_is_not_dropped(#[case] seed: Seed) {
+    for_each_protocol_version(|protocol_version| async move {
+        let mut rng = test_utils::random::make_seedable_rng(seed);
+
+        let chain_config = Arc::new(create_unit_test_config());
+        let mut tf = TestFramework::builder(&mut rng)
+            .with_chain_config(chain_config.as_ref().clone())
+            .build();
+        let b1_idx = tf.make_block_builder().build_and_process(&mut rng).unwrap().unwrap();
+        let b1_locator = tf
+            .chainstate
+            .get_locator_from_height(b1_idx.block_height().prev_height().unwrap())
+            .unwrap();
+        // Prepare a follow-up block to trigger `ChainstateNewTip` later while another
+        // header response is queued in `header_lists_queue`.
+        let b2 = tf.make_block_builder().build(&mut rng);
+        let b2_id = b2.get_id();
+
+        let p2p_config = Arc::new(test_p2p_config_with_protocol_config(ProtocolConfig {
+            sync_serving_bucket_size: SyncServingBucketSize::new(1),
+            sync_serving_refill_rate: SyncServingRefillRate::new(1),
+            ..Default::default()
+        }));
+
+        let time_getter = BasicTestTimeGetter::new();
+
+        let mut node = TestNode::builder(protocol_version)
+            .with_chain_config(chain_config)
+            .with_p2p_config(Arc::clone(&p2p_config))
+            .with_chainstate(tf.into_chainstate())
+            .with_common_time_getter(&time_getter)
+            .build()
+            .await;
+
+        let peer = node.connect_peer(PeerId::new(), protocol_version).await;
+
+        // First request exhausts the initial serving budget of 1 header and is served.
+        peer.send_block_sync_message(BlockSyncMessage::HeaderListRequest(HeaderListRequest::new(
+            b1_locator.clone(),
+        )))
+        .await;
+        let (sent_to, message) = node.get_sent_block_sync_message().await;
+        assert_eq!(peer.get_id(), sent_to);
+        assert!(matches!(message, BlockSyncMessage::HeaderList(_)));
+
+        // Second request queues a 1-header response in `header_lists_queue` awaiting budget
+        // refill, while marking `have_sent_all_headers = true`.
+        peer.send_block_sync_message(BlockSyncMessage::HeaderListRequest(HeaderListRequest::new(
+            b1_locator,
+        )))
+        .await;
+        node.assert_no_sync_message().await;
+
+        // While the second response is still paced, process a new local tip block.
+        node.chainstate()
+            .call_mut(move |c| {
+                c.process_block(b2, chainstate::BlockSource::Local).unwrap();
+            })
+            .await
+            .unwrap();
+
+        // Advance time so the queued response drains; both the queued HeaderList and the
+        // deferred live new-tip HeaderList for `b2` must be delivered.
+        time_getter.advance_time(Duration::from_secs(1));
+
+        let (sent_to_1, msg_1) = node.get_sent_block_sync_message().await;
+        assert_eq!(peer.get_id(), sent_to_1);
+        let headers_1 = assert_matches_return_val!(msg_1, BlockSyncMessage::HeaderList(l), l);
+        assert_eq!(headers_1.headers().len(), 1);
+
+        let (sent_to_2, msg_2) = node.get_sent_block_sync_message().await;
+        assert_eq!(peer.get_id(), sent_to_2);
+        let headers_2 = assert_matches_return_val!(msg_2, BlockSyncMessage::HeaderList(l), l);
+        assert!(headers_2.headers().iter().any(|h| h.block_id() == b2_id));
+
+        node.assert_no_error().await;
+        node.assert_no_peer_manager_event().await;
+        node.join_subsystem_manager().await;
+    })
+    .await;
+}
