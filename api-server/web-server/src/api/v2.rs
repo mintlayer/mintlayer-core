@@ -1038,12 +1038,21 @@ pub async fn transaction<
             // If the transaction transfers or references (e.g. mints) tokens
             // whose issuance is pending as well, the decimals are taken from
             // the mempool listing, like in the listing endpoint; otherwise the
-            // storage is the only source. The listing (bounded by the query
-            // permits) is only fetched if some of the referenced tokens is not
-            // indexed yet, i.e. it may be an issuance pending in the mempool
-            // itself, so that the cost
-            // of the request does not scale with the size of the mempool for
-            // the transactions transferring the already known tokens.
+            // storage is the only source. The listing is only fetched if some
+            // of the referenced tokens is not indexed yet, i.e. it may be an
+            // issuance pending in the mempool itself, so that the cost of the
+            // request does not scale with the size of the mempool for the
+            // transactions transferring the already known tokens.
+            //
+            // The query permit is acquired before any storage connection is
+            // opened: the wait for a permit can last up to
+            // MEMPOOL_QUERY_WAIT_TIMEOUT, and the requests that wait must not
+            // hold pool connections, or a burst of pending-transaction queries
+            // would starve the whole pool. After the acquisition the permit is
+            // held only briefly: the indexed decimals are resolved from the
+            // storage and only the missing ones need the mempool listing. The
+            // number of the concurrently served mempool queries is bounded, and
+            // a request that waits for a permit for too long is rejected.
             //
             // Note that a transaction referencing a token that does not exist
             // at all keeps taking this path: the cost of a listing fetch per
@@ -1051,6 +1060,24 @@ pub async fn transaction<
             // listing endpoint itself, and the concurrency (and the wait for
             // it) is bounded by the query permits.
             let token_ids = tx_token_ids(&tx);
+            let _query_permit = if token_ids.is_empty() {
+                None
+            } else {
+                Some(
+                    tokio::time::timeout(
+                        MEMPOOL_QUERY_WAIT_TIMEOUT,
+                        MEMPOOL_QUERY_PERMITS.acquire(),
+                    )
+                    .await
+                    .map_err(|_timed_out| ApiServerWebServerError::TooManyMempoolRequests)?
+                    .map_err(|e| {
+                        logging::log::error!("internal error: {e}");
+                        ApiServerWebServerError::ServerError(
+                            ApiServerWebServerServerError::InternalServerError,
+                        )
+                    })?,
+                )
+            };
             let db_tx = state.db.transaction_ro().await.map_err(|e| {
                 logging::log::error!("internal error: {e}");
                 ApiServerWebServerError::ServerError(
@@ -1085,21 +1112,6 @@ pub async fn transaction<
                 if pending_token_ids.is_empty() {
                     BTreeMap::new()
                 } else {
-                    // Note: like in the listing endpoint, the number of the
-                    // concurrently served mempool queries is bounded, and a
-                    // request that waits for a permit for too long is rejected.
-                    let _query_permit = tokio::time::timeout(
-                        MEMPOOL_QUERY_WAIT_TIMEOUT,
-                        MEMPOOL_QUERY_PERMITS.acquire(),
-                    )
-                    .await
-                    .map_err(|_timed_out| ApiServerWebServerError::TooManyMempoolRequests)?
-                    .map_err(|e| {
-                        logging::log::error!("internal error: {e}");
-                        ApiServerWebServerError::ServerError(
-                            ApiServerWebServerServerError::InternalServerError,
-                        )
-                    })?;
                     let mempool_txs = state.rpc.mempool_transactions().await.map_err(|e| {
                         logging::log::error!("internal error: {e}");
                         ApiServerWebServerError::ServerError(
