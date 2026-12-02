@@ -35,9 +35,8 @@ pub const DEFAULT_LOG_FILE_MAX_FILES: u64 = 14;
 /// Logging settings with every value resolved.
 ///
 /// A value given on the command line wins over the `[logging]` config section, which wins over
-/// the defaults. The default of `log_to_file` is the one of node-daemon (`false`) unless
-/// [`LoggingOptions::resolve_with_default`] is told otherwise, as node-gui does. The stderr
-/// format has no default: when neither source sets it, the `ML_LOG_STYLE` env variable applies.
+/// the defaults. The stderr format has no default: when neither source sets it, the
+/// `ML_LOG_STYLE` env variable applies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoggingOptions {
     pub log_to_file: bool,
@@ -402,7 +401,7 @@ mod tests {
     fn default_log_to_file_applies_below_cli_and_file() {
         clear_logging_env_vars();
 
-        // node-gui logs to a file by default...
+        // The caller can opt into file logging by default...
         let options = LoggingOptions::resolve_with_default(
             &default_cli_options(),
             LoggingConfigFile::default(),

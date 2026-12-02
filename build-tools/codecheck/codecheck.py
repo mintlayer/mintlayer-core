@@ -383,7 +383,6 @@ def check_trailing_whitespaces():
         'script/src/test/test_vectors_4opc.csv.gz',
         'wasm-wrappers/doc/*',
         'build-tools/assets/*',
-        'build-tools/osx/DeveloperIDG2CA.cer'
     ]
 
     ok = True

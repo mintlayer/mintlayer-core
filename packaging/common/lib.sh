@@ -5,7 +5,7 @@
 # what the functions need (the builders self-provision help2man and gzip).
 
 # The CLI daemons and tools shipped by the mintlayer-node package, in every
-# package format. The GUI binary (node-gui) is handled separately by each
+# package format.
 # builder. Note: the Windows installers and the workflow binary_list defaults
 # duplicate this list outside the shell world (NSIS/PowerShell/YAML cannot
 # source bash) — keep them in sync when a binary is added.

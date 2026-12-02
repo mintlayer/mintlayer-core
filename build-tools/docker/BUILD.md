@@ -1,6 +1,6 @@
 # Building Docker Images for Mintlayer
 
-This document outlines the steps to build Docker images for the Mintlayer node daemon, wallet-cli, and node-gui.
+This document outlines the steps to build Docker images for the Mintlayer node daemon and wallet-cli.
 
 Before building make sure you clone the repository and change the current directory in the root of the repository.
 
@@ -34,6 +34,5 @@ The result should similar to the following:
 ```
 $ docker images |grep mintlayer
 mintlayer/wallet-cli           0.5.1     57dcc4898a30   2 minutes ago   125MB
-mintlayer/node-gui             0.5.1     a2ed3937e081   2 minutes ago   290MB
 mintlayer/node-daemon          0.5.1     ad830bf576e3   3 minutes ago   119MB
 ```
