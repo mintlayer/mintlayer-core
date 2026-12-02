@@ -374,6 +374,20 @@ impl HandshakeHandler {
         Ok(common_protocol_version)
     }
 
+    async fn report_handshake_misbehavior(
+        peer_event_sender: &mpsc::Sender<PeerEvent>,
+        err: &P2pError,
+    ) {
+        if err.ban_score() > 0 {
+            let send_result = peer_event_sender
+                .send(PeerEvent::MisbehavedOnHandshake { error: err.clone() })
+                .await;
+            if send_result.is_err() {
+                log::error!("Cannot send PeerEvent::MisbehavedOnHandshake");
+            }
+        }
+    }
+
     pub async fn run_handshake<S: PeerStream>(
         &self,
         peer_event_sender: &mpsc::Sender<PeerEvent>,
@@ -391,23 +405,20 @@ impl HandshakeHandler {
         match handshake_res {
             Ok(Ok(common_protocol_version)) => Ok(common_protocol_version),
             Ok(Err(err)) => {
-                let ban_score = err.ban_score();
-                log::debug!("Handshake failed: {err} (error ban score = {ban_score})");
-
-                if ban_score > 0 {
-                    let send_result = peer_event_sender
-                        .send(PeerEvent::MisbehavedOnHandshake { error: err.clone() })
-                        .await;
-                    if send_result.is_err() {
-                        log::error!("Cannot send PeerEvent::MisbehavedOnHandshake");
-                    }
-                }
-
+                log::debug!(
+                    "Handshake failed: {err} (error ban score = {})",
+                    err.ban_score()
+                );
+                Self::report_handshake_misbehavior(peer_event_sender, &err).await;
                 Err(err)
             }
             Err(_) => {
                 log::debug!("Handshake timed out");
-                Err(P2pError::ProtocolError(ProtocolError::Unresponsive))
+                let err = P2pError::ProtocolError(ProtocolError::Unresponsive);
+                if self.connection_info.is_inbound() {
+                    Self::report_handshake_misbehavior(peer_event_sender, &err).await;
+                }
+                Err(err)
             }
         }
     }

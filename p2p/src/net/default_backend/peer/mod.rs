@@ -283,16 +283,12 @@ where
         // received from the peer.
         let mut sync_message_received = false;
 
-        let (writer_cmd_sender, writer_cmd_receiver) = mpsc::channel(WRITER_MSG_QUEUE_CAPACITY);
-        let (writer_event_sender, mut writer_event_receiver) = unbounded_channel();
-        let writer_join_handle = spawn_writer(
+        let (writer_cmd_sender, mut writer_event_receiver, writer_join_handle) = spawn_writer(
             Arc::clone(&p2p_config),
             peer_id,
             common_protocol_version.0,
             egress_byte_budget,
             socket_writer,
-            writer_cmd_receiver,
-            writer_event_sender,
             observer.clone(),
         );
 
@@ -435,7 +431,7 @@ where
             }
         }
 
-        writer_join_handle.abort();
+        drop(writer_join_handle);
 
         if let Some(connection_end) = connection_end {
             // The peer has completed the handshake, so its closing the connection is an
@@ -653,18 +649,30 @@ enum WriterEvent {
     WriterClosed(crate::Result<()>),
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Aborts the spawned writer task when `Peer::run_impl` is dropped or aborted.
+struct AbortWriterOnDrop(JoinHandle<()>);
+
+impl Drop for AbortWriterOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 fn spawn_writer<S: PeerStream + 'static>(
     p2p_config: Arc<P2pConfig>,
     peer_id: PeerId,
     common_protocol_version: SupportedProtocolVersion,
     egress_byte_budget: Arc<EgressByteBudget>,
     socket_writer: MessageWriter<S, Message>,
-    cmd_receiver: mpsc::Receiver<WriterCommand>,
-    event_sender: mpsc::UnboundedSender<WriterEvent>,
     observer: Option<Arc<dyn BackendObserver + Send + Sync>>,
-) -> JoinHandle<()> {
-    tokio_spawn_in_current_tracing_span(
+) -> (
+    mpsc::Sender<WriterCommand>,
+    mpsc::UnboundedReceiver<WriterEvent>,
+    AbortWriterOnDrop,
+) {
+    let (cmd_sender, cmd_receiver) = mpsc::channel(WRITER_MSG_QUEUE_CAPACITY);
+    let (event_sender, event_receiver) = unbounded_channel();
+    let handle = tokio_spawn_in_current_tracing_span(
         async move {
             let writer_result = writer_loop(
                 &p2p_config,
@@ -683,7 +691,9 @@ fn spawn_writer<S: PeerStream + 'static>(
             }
         },
         &format!("PeerSocketWriter[id={peer_id}]"),
-    )
+    );
+
+    (cmd_sender, event_receiver, AbortWriterOnDrop(handle))
 }
 
 async fn writer_loop<S: PeerStream>(
