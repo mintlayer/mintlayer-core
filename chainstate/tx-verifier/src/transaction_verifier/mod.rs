@@ -193,7 +193,7 @@ where
         tokens_accounting: T,
         orders_accounting: O,
     ) -> Self {
-        // TODO: both "expect"s in this function may fire when exiting the node-gui app;
+        // TODO: both "expect"s in this function may fire when the node is shutting down;
         // get rid of them and return a proper Result.
         // See https://github.com/mintlayer/mintlayer-core/issues/1221
         let best_block = storage

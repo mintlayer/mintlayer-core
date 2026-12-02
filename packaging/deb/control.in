@@ -16,18 +16,3 @@ Description: Mintlayer node and associated tools
  system service (the mainnet instance is enabled by default; all other
  services are opt-in) and udev rules for Ledger and Trezor hardware
  wallets.
-
-Package: mintlayer-node-gui
-Version: @VERSION@
-Section: utils
-Priority: optional
-Architecture: @DEBARCH@
-Maintainer: Mintlayer <devs@mintlayer.org>
-Installed-Size: @INSTALLED_SIZE@
-Depends: @SHLIBS@
-Recommends: mintlayer-node, hicolor-icon-theme
-Description: Graphical interface for the Mintlayer node
- A graphical user interface for running and interacting with a Mintlayer
- node.
- .
- Recommends the mintlayer-node package for Ledger/Trezor udev rules.

@@ -46,19 +46,7 @@ jobs:
     # Note: the version (and the workflow input) are passed through environment
     # variables instead of direct ${{ }} interpolation into the run blocks, so
     # that a crafted tag/ref/input cannot inject shell into the steps.
-    - name: Sign and Notarize GUI
-      env:
-        MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE }}
-        MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-        MACOS_CERTIFICATE_NAME: ${{ secrets.MACOS_CERTIFICATE_NAME }}
-        APPLE_ID: ${{ secrets.APPLE_ID }}
-        APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
-        VERSION: ${{ steps.get_version.outputs.VERSION }}
-      run: |
-        ./build-tools/osx/sign_and_notarize.sh ${{ matrix.arch }} "$VERSION"
-
-    - name: Package Mintlayer Node (without GUI)
+    - name: Package Mintlayer Node
       env:
         VERSION: ${{ steps.get_version.outputs.VERSION }}
         BINARY_LIST: ${{ inputs.binary_list }}
@@ -70,13 +58,7 @@ jobs:
         done
         zip -r "Mintlayer_Node_macos_${VERSION}_${{ matrix.arch }}.zip" "Mintlayer_Node_macos_${VERSION}_${{ matrix.arch }}"
 
-    - name: Upload DMG Artifact (GUI)
-      uses: actions/upload-artifact@v4
-      with:
-        name: Mintlayer_Node_GUI_macos_${{ steps.get_version.outputs.VERSION }}_${{ matrix.arch }}
-        path: Mintlayer_Node_GUI_macos_${{ steps.get_version.outputs.VERSION }}_${{ matrix.arch }}.dmg
-
-    - name: Upload Node Artifact (without GUI)
+    - name: Upload Node Artifact
       uses: actions/upload-artifact@v4
       with:
         name: Mintlayer_Node_macos_${{ steps.get_version.outputs.VERSION }}_${{ matrix.arch }}

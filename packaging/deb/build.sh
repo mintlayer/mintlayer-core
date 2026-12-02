@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# Build the mintlayer-node / mintlayer-node-gui Debian packages.
+# Build the mintlayer-node Debian package.
 #
 # Intended to run inside a debian:12 container (any host arch: use
 # `docker run --platform linux/arm64` for arm64), but works on a native
 # Debian/Ubuntu host too. Self-provisions its build dependencies.
 #
 # Usage:
-#   build.sh --package node    --version X.Y.Z --debarch amd64 \
+#   build.sh --package node --version X.Y.Z --debarch amd64 \
 #            --binaries-dir DIR --out DIR
-#   build.sh --package gui     --version X.Y.Z --debarch amd64 \
-#            --gui-binary PATH --repo-root DIR --out DIR
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,7 +19,6 @@ PACKAGE=""
 VERSION=""
 DEBARCH=""
 BINARIES_DIR=""
-GUI_BINARY=""
 OUT_DIR=""
 REPO_ROOT=""
 
@@ -31,7 +28,6 @@ while [ $# -gt 0 ]; do
         --version) VERSION="$2"; shift 2 ;;
         --debarch) DEBARCH="$2"; shift 2 ;;
         --binaries-dir) BINARIES_DIR="$2"; shift 2 ;;
-        --gui-binary) GUI_BINARY="$2"; shift 2 ;;
         --repo-root) REPO_ROOT="$2"; shift 2 ;;
         --out) OUT_DIR="$2"; shift 2 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
@@ -44,7 +40,6 @@ done
 
 case "$PACKAGE" in
     node) PKG_NAME="mintlayer-node" ;;
-    gui)  PKG_NAME="mintlayer-node-gui" ;;
     *) echo "invalid --package: $PACKAGE" >&2; exit 2 ;;
 esac
 
@@ -54,13 +49,9 @@ esac
 NEED_INSTALL=(file help2man)
 command -v dpkg-deb >/dev/null || NEED_INSTALL+=(dpkg-dev)
 command -v lintian >/dev/null || NEED_INSTALL+=(lintian)
-command -v convert >/dev/null || NEED_INSTALL+=(imagemagick)
 # Runtime shared libraries referenced by the binaries: dpkg-shlibdeps needs to
 # resolve them inside this environment to compute the Depends field.
 NEED_INSTALL+=(libdbus-1-3 libusb-1.0-0 libudev1)
-if [ "$PACKAGE" = gui ]; then
-    NEED_INSTALL+=(libwayland-client0 libxkbcommon0)
-fi
 if [ ${#NEED_INSTALL[@]} -gt 0 ]; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
@@ -72,61 +63,43 @@ mkdir -p "$OUT_DIR"
 # ---------------------------------------------------------------------------
 # Assemble the package tree
 # ---------------------------------------------------------------------------
-PKGDIR="$OUT_DIR/build-${PACKAGE}"
+PKGDIR="$OUT_DIR/build-node"
 rm -rf "$PKGDIR"
 mkdir -p "$PKGDIR/DEBIAN" "$PKGDIR/usr/bin"
 
-if [ "$PACKAGE" = node ]; then
-    [ -n "$BINARIES_DIR" ] || { echo "--binaries-dir required for node" >&2; exit 2; }
-    # All daemons + CLI tools, renamed with the mintlayer- prefix
-    for bin in "${NODE_BINARIES[@]}"; do
-        cp "$BINARIES_DIR/$bin" "$PKGDIR/usr/bin/mintlayer-$bin"
-        chmod 0755 "$PKGDIR/usr/bin/mintlayer-$bin"
+[ -n "$BINARIES_DIR" ] || { echo "--binaries-dir required" >&2; exit 2; }
+# All daemons + CLI tools, renamed with the mintlayer- prefix
+for bin in "${NODE_BINARIES[@]}"; do
+    cp "$BINARIES_DIR/$bin" "$PKGDIR/usr/bin/mintlayer-$bin"
+    chmod 0755 "$PKGDIR/usr/bin/mintlayer-$bin"
+done
+
+# systemd integration
+mkdir -p "$PKGDIR/usr/lib/systemd/system"
+for unit in "$PKG_ROOT/common/systemd/"*.service; do
+    install -m 0644 "$unit" "$PKGDIR/usr/lib/systemd/system/"
+done
+install -D -m 0644 "$PKG_ROOT/common/sysusers/mintlayer.conf" \
+    "$PKGDIR/usr/lib/sysusers.d/mintlayer.conf"
+install -D -m 0644 "$PKG_ROOT/common/preset/90-mintlayer.preset" \
+    "$PKGDIR/usr/lib/systemd/system-preset/90-mintlayer.preset"
+
+# udev rules for hardware wallets
+install -D -m 0644 "$PKG_ROOT/common/udev/51-mintlayer.rules" \
+    "$PKGDIR/usr/lib/udev/rules.d/51-mintlayer.rules"
+
+# per-chain environment files (conffiles: anything under /etc is flagged
+# automatically by dpkg-deb)
+for chain in mainnet testnet; do
+    for env in node.env wallet-rpc.env api-web-server.env \
+               api-blockchain-scanner.env dns-server.env; do
+        install -D -m 0644 "$PKG_ROOT/common/env/$env" \
+            "$PKGDIR/etc/mintlayer/$chain/$env"
     done
+done
 
-    # systemd integration
-    mkdir -p "$PKGDIR/usr/lib/systemd/system"
-    for unit in "$PKG_ROOT/common/systemd/"*.service; do
-        install -m 0644 "$unit" "$PKGDIR/usr/lib/systemd/system/"
-    done
-    install -D -m 0644 "$PKG_ROOT/common/sysusers/mintlayer.conf" \
-        "$PKGDIR/usr/lib/sysusers.d/mintlayer.conf"
-    install -D -m 0644 "$PKG_ROOT/common/preset/90-mintlayer.preset" \
-        "$PKGDIR/usr/lib/systemd/system-preset/90-mintlayer.preset"
-
-    # udev rules for hardware wallets
-    install -D -m 0644 "$PKG_ROOT/common/udev/51-mintlayer.rules" \
-        "$PKGDIR/usr/lib/udev/rules.d/51-mintlayer.rules"
-
-    # per-chain environment files (conffiles: anything under /etc is flagged
-    # automatically by dpkg-deb)
-    for chain in mainnet testnet; do
-        for env in node.env wallet-rpc.env api-web-server.env \
-                   api-blockchain-scanner.env dns-server.env; do
-            install -D -m 0644 "$PKG_ROOT/common/env/$env" \
-                "$PKGDIR/etc/mintlayer/$chain/$env"
-        done
-    done
-
-    BINARY_NAME_PATTERN='mintlayer-*'
-    ARTIFACT="Mintlayer_Node_linux_${VERSION}_${DEBARCH}.deb"
-else
-    [ -n "$GUI_BINARY" ] || { echo "--gui-binary required for gui" >&2; exit 2; }
-    cp "$GUI_BINARY" "$PKGDIR/usr/bin/mintlayer-node-gui"
-    chmod 0755 "$PKGDIR/usr/bin/mintlayer-node-gui"
-
-    # icons + desktop entry
-    if [ -d "$OUT_DIR/assets/icons/usr" ]; then
-        # Pre-generated hicolor icon set (shared with the rpm builder)
-        cp -r "$OUT_DIR/assets/icons/usr" "$PKGDIR/"
-    else
-        "$PKG_ROOT/make-icons.sh" "$REPO_ROOT/build-tools/assets/node-gui-icon_512.png" "$PKGDIR"
-    fi
-    install -D -m 0644 "$PKG_ROOT/common/applications/mintlayer-node-gui.desktop" \
-        "$PKGDIR/usr/share/applications/mintlayer-node-gui.desktop"
-
-    ARTIFACT="Mintlayer_Node_GUI_linux_${VERSION}_${DEBARCH}.deb"
-fi
+BINARY_NAME_PATTERN='mintlayer-*'
+ARTIFACT="Mintlayer_Node_linux_${VERSION}_${DEBARCH}.deb"
 
 # ---------------------------------------------------------------------------
 # Version handling
@@ -239,14 +212,10 @@ sed -i '/^Depends: *$/d' "$PKGDIR/DEBIAN/control"
 rm -f "$OUT_DIR/control.full"
 
 # Maintainer scripts + conffiles list
-if [ "$PACKAGE" = node ]; then
-    install -m 0755 "$PKG_ROOT/deb/postinst-node" "$PKGDIR/DEBIAN/postinst"
-    install -m 0755 "$PKG_ROOT/deb/prerm-node"    "$PKGDIR/DEBIAN/prerm"
-    install -m 0755 "$PKG_ROOT/deb/postrm-node"   "$PKGDIR/DEBIAN/postrm"
-    ( cd "$PKGDIR" && find etc -type f | sed 's|^|/|' | sort ) > "$PKGDIR/DEBIAN/conffiles"
-else
-    install -m 0755 "$PKG_ROOT/deb/postinst-gui"  "$PKGDIR/DEBIAN/postinst"
-fi
+install -m 0755 "$PKG_ROOT/deb/postinst-node" "$PKGDIR/DEBIAN/postinst"
+install -m 0755 "$PKG_ROOT/deb/prerm-node"    "$PKGDIR/DEBIAN/prerm"
+install -m 0755 "$PKG_ROOT/deb/postrm-node"   "$PKGDIR/DEBIAN/postrm"
+( cd "$PKGDIR" && find etc -type f | sed 's|^|/|' | sort ) > "$PKGDIR/DEBIAN/conffiles"
 
 # ---------------------------------------------------------------------------
 # Build

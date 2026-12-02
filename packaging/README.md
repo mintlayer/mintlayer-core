@@ -14,7 +14,7 @@ tagged release build will behave identically.
 | Package | Contents |
 |---|---|
 | `mintlayer-node` | node-daemon, wallet-rpc-daemon, api-web-server, api-blockchain-scanner-daemon, dns-server, wallet-cli, wallet-address-generator + systemd units, sysusers, preset, udev rules, man pages, `/etc/mintlayer` conffiles |
-| `mintlayer-node-gui` | node-gui + hicolor icons + desktop entry + man page |
+
 
 They are produced as `.deb` (Debian), `.rpm` (Fedora) and `.pkg.tar.zst`
 (Arch) packages with identical payloads.
@@ -37,8 +37,7 @@ They are produced as `.deb` (Debian), `.rpm` (Fedora) and `.pkg.tar.zst`
 - **System user** `mintlayer` via `sysusers.d` (+ fallback useradd in the deb
   postinst). The home directory `/var/lib/mintlayer` holds chain state.
 - **udev rules** (`51-mintlayer.rules`): Ledger and Trezor hidraw access via
-  `uaccess`, shipped with `mintlayer-node` (used by wallet-cli and, when the
-  recommended `mintlayer-node` package is installed, by the GUI).
+  `uaccess`, shipped with `mintlayer-node` (used by wallet-cli and friends).
 - **Dependencies**: computed from the binaries with `dpkg-shlibdeps` (deb) /
   RPM soname autorequires / `pacman -F` lookups (Arch); the deb additionally
   gets an `ldd` gate that fails the build if any library is unresolved.
@@ -54,8 +53,6 @@ They are produced as `.deb` (Debian), `.rpm` (Fedora) and `.pkg.tar.zst`
   scriptlet applies the preset policy (enabling `mintlayer-node@mainnet`)
   but does not start the unit; start it with
   `systemctl start mintlayer-node@mainnet.service`.
-- The GUI package declares `mintlayer-node` as an `optdepends` (Arch's
-  equivalent of deb/rpm Recommends); install it for the udev rules.
 - The packages are not published to the AUR; install a release artifact
   directly with `sudo pacman -U Mintlayer_Node_linux_<version>_<arch>.pkg.tar.zst`.
 
@@ -110,11 +107,9 @@ tagging.
   images; see the Arch-specific notes above)
 - smoke: fresh-container installs via `packaging/checks/smoke-*.sh`
 
-Artifact names are unchanged (`Mintlayer_Node_linux_<version>_<arch>.deb/rpm`,
-`Mintlayer_Node_GUI_linux_<version>_<arch>.deb/rpm`, plus the
-`.pkg.tar.zst` variants) so `release.yml` attaches them exactly as before.
-New: GUI + node rpms are produced for both arches (previously rpm was
-x86_64-only), and `workflow_dispatch` allows a no-tag dry run.
+Artifact names are `Mintlayer_Node_linux_<version>_<arch>.deb/rpm` plus the
+`.pkg.tar.zst` variant, so `release.yml` attaches them as before.
+`workflow_dispatch` allows a no-tag dry run.
 
 ## Layout
 
@@ -126,7 +121,6 @@ packaging/
     udev/            Ledger/Trezor hidraw rules
     preset/          default-enable policy (mainnet node only)
     env/             per-service environment templates (/etc/mintlayer/<chain>/)
-    applications/    .desktop entry for the GUI
   deb/               control template, maintscripts, changelog, build.sh
   rpm/               spec templates, build.sh
   arch/              PKGBUILD templates, install scriptlet, build.sh
