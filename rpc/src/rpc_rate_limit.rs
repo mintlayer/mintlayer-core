@@ -25,7 +25,17 @@
 //! usage spikes of the connected clients (the web server, the wallet and the api-server
 //! bridges), and the refill rate caps the sustained request rate any client can drive.
 //!
-//! Note the bucket is global rather than per client: the HTTP middleware layer of jsonrpsee
+//! The HTTP middleware above can only see whole HTTP requests, so two kinds of traffic
+//! would slip through it uncounted: the elements of a batch request (one HTTP request
+//! carrying many method calls) and every JSON-RPC message of a WebSocket connection
+//! upgraded in place (only the upgrade request itself passes the HTTP middleware). The
+//! [`RpcRateLimitLayer`] closes both gaps: it runs at the JSON-RPC service layer, which
+//! every transport shares, and charges one token per method execution - a call, a
+//! notification or a batch element - so the cost of a request grows with the work it
+//! actually commands. In addition, a batch is capped at [`MAX_BATCH_REQUESTS`] elements,
+//! so a single rate-limited HTTP request cannot carry an unbounded number of calls.
+//!
+//! Note the buckets are global rather than per client: the HTTP middleware layer of jsonrpsee
 //! has no access to the peer address, so there is nothing to key a per-client bucket on.
 //! The server is authenticated by default and expected to serve a small number of trusted
 //! local clients, so a global bound is sufficient; a deployment exposing the RPC to
@@ -39,7 +49,10 @@ use std::{
 };
 
 use http::{Request, Response};
+use jsonrpsee::core::server::MethodResponse;
 use jsonrpsee::server::HttpBody;
+use jsonrpsee::server::middleware::rpc::{Batch, Notification, Request as RpcRequest, RpcServiceT};
+use jsonrpsee::types::{ErrorObject, ErrorObjectOwned, Id, error::ErrorCode};
 use tower::Service;
 
 /// The number of requests the bucket can absorb at once, whatever their arrival rate (its
@@ -51,6 +64,11 @@ const RATE_LIMIT_BURST: u32 = 512;
 /// How many requests per second the bucket is refilled with; this caps the sustained
 /// request rate of the server and, with it, the sustained rate of authentication attempts.
 const RATE_LIMIT_REFILL_PER_SEC: u32 = 128;
+
+/// The maximum number of sub-requests jsonrpsee accepts in one batch request; larger
+/// batches are rejected with a typed RPC error before any method runs. Without this cap
+/// a single rate-limited HTTP request could carry an unbounded number of method calls.
+pub(crate) const MAX_BATCH_REQUESTS: u32 = 16;
 
 /// The response served while the bucket is empty. Note that no log line is written per
 /// rejection: a hostile client must not be able to flood the log with one line per
@@ -99,10 +117,11 @@ impl TokenBucket {
         }
     }
 
-    /// Take one token, refilling the bucket first by the time elapsed since the previous
-    /// take. Returns `false` while the bucket is empty, i.e. while the request rate has
-    /// exhausted the burst and outpaces the refill.
-    fn try_take(&self) -> bool {
+    /// Take `count` tokens, refilling the bucket first by the time elapsed since the previous
+    /// take. Returns `false` while the bucket cannot cover the whole count, i.e. while the
+    /// request rate has exhausted the burst and outpaces the refill.
+    fn try_take_n(&self, count: usize) -> bool {
+        let cost_milli = u64::try_from(count).unwrap_or(u64::MAX).saturating_mul(TOKEN_MILLI);
         let mut state = self.lock();
         // Note: `Instant::now()` is monotonic, so the elapsed time is never negative and
         // the token count can only grow up to the capacity.
@@ -113,12 +132,19 @@ impl TokenBucket {
         state.tokens_milli =
             state.tokens_milli.saturating_add(refill_milli).min(self.capacity_milli);
         state.last_refill = now;
-        if state.tokens_milli >= TOKEN_MILLI {
-            state.tokens_milli -= TOKEN_MILLI;
+        if state.tokens_milli >= cost_milli {
+            state.tokens_milli -= cost_milli;
             true
         } else {
             false
         }
+    }
+
+    /// Take one token, refilling the bucket first by the time elapsed since the previous
+    /// take. Returns `false` while the bucket is empty, i.e. while the request rate has
+    /// exhausted the burst and outpaces the refill.
+    fn try_take(&self) -> bool {
+        self.try_take_n(1)
     }
 
     /// The critical section cannot panic, so a poisoned lock is still usable.
@@ -192,9 +218,122 @@ where
     }
 }
 
+/// The JSON-RPC middleware counting every method execution - a call, a notification or a
+/// batch element - against its own token bucket. The HTTP layer cannot see this traffic:
+/// only the upgrade request of a WebSocket connection passes through it, while the messages
+/// of the upgraded connection, and the individual elements of a batch request, reach the
+/// JSON-RPC service directly. This middleware is the layer both transports share, so a
+/// batch element or a WebSocket message costs a token just like a regular HTTP call.
+#[derive(Clone, Debug)]
+pub(crate) struct RpcRateLimitLayer {
+    bucket: Arc<TokenBucket>,
+}
+
+impl Default for RpcRateLimitLayer {
+    fn default() -> Self {
+        // The same bounds as the HTTP bucket: a stream of single calls keeps the full
+        // request rate, while batch elements and WebSocket messages are charged exactly
+        // like the requests that carry them.
+        Self::new(RATE_LIMIT_BURST, RATE_LIMIT_REFILL_PER_SEC)
+    }
+}
+
+impl RpcRateLimitLayer {
+    fn new(capacity: u32, refill_per_sec: u32) -> Self {
+        Self {
+            bucket: Arc::new(TokenBucket::new(capacity, refill_per_sec)),
+        }
+    }
+}
+
+impl<S> tower::Layer<S> for RpcRateLimitLayer {
+    type Service = RateLimitedRpc<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        RateLimitedRpc {
+            bucket: Arc::clone(&self.bucket),
+            inner,
+        }
+    }
+}
+
+/// The error answered to a method execution the bucket cannot cover.
+fn rate_limit_rpc_error() -> ErrorObjectOwned {
+    ErrorObject::from(ErrorCode::ServerIsBusy)
+}
+
+/// The rate-limiting JSON-RPC service: every call, notification and batch element takes
+/// one token from the shared bucket, and an execution that finds the bucket too empty is
+/// rejected with a typed error without reaching the methods. A notification has no
+/// response, so a rejected one is silently dropped.
+#[derive(Clone, Debug)]
+pub(crate) struct RateLimitedRpc<S> {
+    bucket: Arc<TokenBucket>,
+    inner: S,
+}
+
+impl<S> RpcServiceT for RateLimitedRpc<S>
+where
+    S: RpcServiceT<
+            MethodResponse = MethodResponse,
+            BatchResponse = MethodResponse,
+            NotificationResponse = MethodResponse,
+        > + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    type MethodResponse = MethodResponse;
+    type NotificationResponse = MethodResponse;
+    type BatchResponse = MethodResponse;
+
+    fn call<'a>(
+        &self,
+        request: RpcRequest<'a>,
+    ) -> impl Future<Output = MethodResponse> + Send + 'a {
+        let bucket = Arc::clone(&self.bucket);
+        let inner = self.inner.clone();
+        async move {
+            if !bucket.try_take() {
+                return MethodResponse::error(request.id.clone(), rate_limit_rpc_error());
+            }
+            inner.call(request).await
+        }
+    }
+
+    fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
+        let bucket = Arc::clone(&self.bucket);
+        let inner = self.inner.clone();
+        async move {
+            // Every element of a batch is a method execution of its own, so the whole
+            // batch must be covered by the bucket at once; a batch the bucket cannot
+            // cover is rejected as a whole.
+            if !bucket.try_take_n(batch.len()) {
+                return MethodResponse::error(Id::Null, rate_limit_rpc_error());
+            }
+            inner.batch(batch).await
+        }
+    }
+
+    fn notification<'a>(
+        &self,
+        n: Notification<'a>,
+    ) -> impl Future<Output = MethodResponse> + Send + 'a {
+        let bucket = Arc::clone(&self.bucket);
+        let inner = self.inner.clone();
+        async move {
+            if !bucket.try_take() {
+                return MethodResponse::notification();
+            }
+            inner.notification(n).await
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tower::Layer as _;
 
@@ -269,5 +408,168 @@ mod tests {
                 Some("1")
             );
         }
+    }
+
+    #[test]
+    fn multi_token_takes_are_all_or_nothing() {
+        let bucket = TokenBucket::new(10, 0);
+        assert!(bucket.try_take_n(10));
+        // The bucket is empty and never refills: further takes are rejected.
+        assert!(!bucket.try_take_n(1));
+
+        let bucket = TokenBucket::new(5, 0);
+        // A take that the bucket cannot cover leaves the remaining tokens untouched.
+        assert!(!bucket.try_take_n(6));
+        assert!(bucket.try_take_n(5));
+        assert!(!bucket.try_take_n(1));
+    }
+
+    /// A JSON-RPC service that counts the executions that reach it and answers every
+    /// call with a distinct error code, so a test can tell a forwarded execution from
+    /// one rejected by the rate limiter.
+    #[derive(Clone)]
+    struct CountingService {
+        calls: Arc<AtomicUsize>,
+        batches: Arc<AtomicUsize>,
+        notifications: Arc<AtomicUsize>,
+    }
+
+    impl CountingService {
+        fn new() -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let batches = Arc::new(AtomicUsize::new(0));
+            let notifications = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    calls: Arc::clone(&calls),
+                    batches: Arc::clone(&batches),
+                    notifications: Arc::clone(&notifications),
+                },
+                calls,
+                batches,
+                notifications,
+            )
+        }
+    }
+
+    impl RpcServiceT for CountingService {
+        type MethodResponse = MethodResponse;
+        type NotificationResponse = MethodResponse;
+        type BatchResponse = MethodResponse;
+
+        fn call<'a>(
+            &self,
+            request: RpcRequest<'a>,
+        ) -> impl Future<Output = MethodResponse> + Send + 'a {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let id = request.id.clone();
+            async move { MethodResponse::error(id, ErrorCode::MethodNotFound) }
+        }
+
+        fn batch<'a>(&self, _batch: Batch<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
+            self.batches.fetch_add(1, Ordering::SeqCst);
+            async move { MethodResponse::error(Id::Null, ErrorCode::InternalError) }
+        }
+
+        fn notification<'a>(
+            &self,
+            _n: Notification<'a>,
+        ) -> impl Future<Output = MethodResponse> + Send + 'a {
+            self.notifications.fetch_add(1, Ordering::SeqCst);
+            async move { MethodResponse::notification() }
+        }
+    }
+
+    fn counting_layer(capacity: u32) -> RpcRateLimitLayer {
+        RpcRateLimitLayer::new(capacity, 0)
+    }
+
+    fn test_call(id: u64) -> RpcRequest<'static> {
+        RpcRequest::borrowed("test_method", None, Id::Number(id))
+    }
+
+    fn test_batch(len: usize) -> Batch<'static> {
+        Batch::from(
+            (0..len)
+                .map(|i| {
+                    Ok(jsonrpsee::server::middleware::rpc::BatchEntry::Call(
+                        test_call(i as u64),
+                    ))
+                })
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn calls_are_counted_and_rejected_with_a_typed_error() {
+        let (inner, calls, _, _) = CountingService::new();
+        let service = counting_layer(1).layer(inner);
+
+        let response = service.call(test_call(0)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The method answered, so the response carries the method's own error code.
+        assert_eq!(
+            response.as_error_code(),
+            Some(ErrorCode::MethodNotFound.code())
+        );
+
+        // The bucket is empty: the call is rejected before reaching the method.
+        let response = service.call(test_call(1)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            response.as_error_code(),
+            Some(ErrorCode::ServerIsBusy.code())
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_elements_are_counted_and_oversized_batches_are_rejected_as_a_whole() {
+        let (inner, _, batches, _) = CountingService::new();
+        let service = counting_layer(3).layer(inner);
+
+        // A batch costs one token per element.
+        let response = service.batch(test_batch(2)).await;
+        assert_eq!(batches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            response.as_error_code(),
+            Some(ErrorCode::InternalError.code())
+        );
+
+        // One token left: a two-element batch cannot be covered and is rejected
+        // without any of its elements running.
+        let response = service.batch(test_batch(2)).await;
+        assert_eq!(batches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            response.as_error_code(),
+            Some(ErrorCode::ServerIsBusy.code())
+        );
+
+        // The remaining token still serves a one-element batch.
+        let response = service.batch(test_batch(1)).await;
+        assert_eq!(batches.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            response.as_error_code(),
+            Some(ErrorCode::InternalError.code())
+        );
+    }
+
+    #[tokio::test]
+    async fn notifications_are_counted_and_dropped_when_rejected() {
+        let (inner, _, _, notifications) = CountingService::new();
+        let service = counting_layer(1).layer(inner);
+
+        let notification = jsonrpsee::server::middleware::rpc::Notification::new(
+            std::borrow::Cow::Borrowed("test_notification"),
+            None,
+        );
+        let _ = service.notification(notification).await;
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+
+        let notification = jsonrpsee::server::middleware::rpc::Notification::new(
+            std::borrow::Cow::Borrowed("test_notification"),
+            None,
+        );
+        let _ = service.notification(notification).await;
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
     }
 }
