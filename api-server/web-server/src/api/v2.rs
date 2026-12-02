@@ -2502,6 +2502,12 @@ async fn get_tokens_decimals(
 ) -> Result<BTreeMap<TokenId, u8>, ApiServerWebServerError> {
     let mut token_decimals = BTreeMap::new();
     for token_id in token_ids {
+        // Consensus-valid history can reference a token id without an issuance
+        // record (e.g. zero-amount transfers or orders); such a reference
+        // carries no decimals information, so default to 0 (display-only)
+        // instead of failing the whole listing, consistent with the scanner
+        // indexer. The default may misgroup the digits of a token that is
+        // issued only later, until a re-index.
         let decimals = db_tx
             .get_token_num_decimals(token_id)
             .await
@@ -2511,9 +2517,7 @@ async fn get_tokens_decimals(
                     ApiServerWebServerServerError::InternalServerError,
                 )
             })?
-            .ok_or(ApiServerWebServerError::NotFound(
-                ApiServerWebServerNotFoundError::TokenNotFound,
-            ))?;
+            .unwrap_or(0);
         token_decimals.insert(token_id, decimals);
     }
     Ok(token_decimals)
@@ -3305,5 +3309,66 @@ mod tests {
         )
         .expect("the aggregation must not fail");
         assert_eq!(levels.get(&Rational::new(1, 1)), Some(&30));
+    }
+
+    /// Consensus-valid history can reference a token without an issuance record
+    /// (e.g. an order referencing a token issued later), so a missing token
+    /// must not fail the whole listing: it gets the display-only default of 0
+    /// decimals, consistent with the scanner indexer, while the issued token
+    /// keeps its stored decimals.
+    #[tokio::test]
+    async fn unissued_token_reference_gets_zero_decimals() {
+        use api_server_common::storage::impls::in_memory::transactional::TransactionalApiServerInMemoryStorage;
+        use api_server_common::storage::storage_api::{
+            ApiServerStorageWrite as _, ApiServerTransactionRw as _, FungibleTokenData,
+            Transactional as _,
+        };
+        use common::chain::{
+            AccountNonce, Destination,
+            tokens::{IsTokenFreezable, IsTokenFrozen, TokenTotalSupply},
+        };
+        use common::primitives::BlockHeight;
+        use randomness::RngExt as _;
+        use test_utils::random::{Seed, make_seedable_rng};
+
+        let chain_config = create_regtest();
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+
+        let issued_token_id = TokenId::new(H256::random_using(&mut rng));
+        {
+            let mut db_tx = storage.transaction_rw().await.unwrap();
+            db_tx
+                .set_fungible_token_issuance(
+                    issued_token_id,
+                    BlockHeight::new(1),
+                    FungibleTokenData {
+                        token_ticker: b"XYZ".to_vec(),
+                        number_of_decimals: 5,
+                        metadata_uri: Vec::new(),
+                        circulating_supply: Amount::ZERO,
+                        total_supply: TokenTotalSupply::Unlimited,
+                        is_locked: false,
+                        frozen: IsTokenFrozen::No(IsTokenFreezable::No),
+                        authority: Destination::AnyoneCanSpend,
+                        next_nonce: AccountNonce::new(0),
+                    },
+                )
+                .await
+                .unwrap();
+            db_tx.commit().await.unwrap();
+        }
+
+        let unissued_token_id = TokenId::new(H256::random_using(&mut rng));
+
+        let db_tx = storage.transaction_ro().await.unwrap();
+        let decimals =
+            get_tokens_decimals(&db_tx, [issued_token_id, unissued_token_id].into_iter())
+                .await
+                .unwrap();
+        assert_eq!(
+            decimals,
+            BTreeMap::from([(issued_token_id, 5), (unissued_token_id, 0)]),
+        );
     }
 }
