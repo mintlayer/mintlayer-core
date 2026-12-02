@@ -238,12 +238,13 @@ where
                 Ok(())
             }
             PeerManagerMessage::PingRequest(PingRequest { nonce }) => {
-                self.conn
+                let _ = self
+                    .conn
                     .send_peer_manager_message(
                         peer_id,
                         PeerManagerMessage::PingResponse(PingResponse { nonce }),
                     )
-                    .expect("send_message must succeed");
+                    .log_lvl_pfx(log::Level::Debug, "sending ping response failed");
 
                 Ok(())
             }
@@ -303,7 +304,14 @@ where
                 node_address_as_seen_by_peer: _,
             } => {
                 // Allow reading input messages from the connected peer
-                self.conn.accept(peer_info.peer_id).expect("accept must succeed");
+                if let Err(err) = self.conn.accept(peer_info.peer_id) {
+                    log::debug!(
+                        "Failed to accept outbound peer {} at {}: {err}",
+                        peer_info.peer_id,
+                        peer_address
+                    );
+                    return;
+                }
 
                 self.send_crawler_event(CrawlerEvent::Connected {
                     peer_info,
@@ -316,7 +324,7 @@ where
                 peer_info: _,
                 node_address_as_seen_by_peer: _,
             } => {
-                unreachable!("unexpected inbound connection");
+                log::warn!("Ignoring unexpected inbound connection in DNS crawler");
             }
             ConnectivityEvent::ConnectionError {
                 peer_address,
@@ -385,19 +393,24 @@ where
     ) {
         match cmd {
             CrawlerCommand::Connect { address } => {
-                conn.connect(address, None).expect("connect must succeed");
+                let _ = conn
+                    .connect(address, None)
+                    .log_lvl_pfx(log::Level::Debug, "crawler connect failed");
             }
             CrawlerCommand::RequestAddresses { peer_id } => {
                 log::debug!("Requesting addresses from peer {peer_id}");
 
-                conn.send_peer_manager_message(
-                    peer_id,
-                    PeerManagerMessage::AddrListRequest(AddrListRequest {}),
-                )
-                .expect("send_message must succeed");
+                let _ = conn
+                    .send_peer_manager_message(
+                        peer_id,
+                        PeerManagerMessage::AddrListRequest(AddrListRequest {}),
+                    )
+                    .log_lvl_pfx(log::Level::Debug, "requesting addresses failed");
             }
             CrawlerCommand::Disconnect { peer_id } => {
-                conn.disconnect(peer_id, None).expect("disconnect must succeed");
+                let _ = conn
+                    .disconnect(peer_id, None)
+                    .log_lvl_pfx(log::Level::Debug, "crawler disconnect failed");
             }
             CrawlerCommand::UpdateAddress {
                 address,
