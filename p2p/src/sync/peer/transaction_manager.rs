@@ -15,7 +15,7 @@
 
 use std::{
     collections::{BTreeSet, VecDeque},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -78,6 +78,28 @@ const UNSOLICITED_TX_RESPONSES_BUCKET_SIZE: u32 = 10;
 /// `tx_serving_refill_rate`, so the interval only bounds the extra latency added on top
 /// of the theoretical wait.
 const TX_SERVING_BUDGET_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Interval between consecutive batches when `transactions_to_announce` exceeds
+/// `MAX_TX_ANNOUNCEMENTS_PER_BATCH`.
+const TX_ANNOUNCEMENT_BATCH_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Maximum number of `NewTransaction` announcements sent to the backend command channel
+/// per batch so a large mempool backlog cannot overflow `BACKEND_CMD_CHAN_BUF_SIZE`.
+pub const MAX_TX_ANNOUNCEMENTS_PER_BATCH: usize = 16;
+
+/// Hard cap on queued transaction announcements held per peer.
+const MAX_PENDING_TX_ANNOUNCEMENTS: usize = 10_000;
+
+/// Hard bounds on queued transaction responses awaiting serving budget per peer.
+const MAX_PENDING_TX_RESPONSES: usize = 128;
+const MAX_PENDING_TX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+struct PendingTxResponse {
+    tx_id: Id<Transaction>,
+    response: TransactionResponse,
+    will_send_tx: bool,
+    served_weight: u32,
+}
 
 /// The number of recently served transaction ids tracked per peer for duplicate request
 /// detection; see `RecentlyServedTransactions`.
@@ -211,6 +233,56 @@ mod recently_served_transactions_tests {
     }
 }
 
+struct TxAnnouncementSchedule {
+    next_announcement_at: Instant,
+    next_batch_at: Option<tokio::time::Instant>,
+}
+
+impl TxAnnouncementSchedule {
+    fn new(next_announcement_at: Instant) -> Self {
+        Self {
+            next_announcement_at,
+            next_batch_at: None,
+        }
+    }
+
+    fn batch_sleep_deadline(&self) -> Option<tokio::time::Instant> {
+        self.next_batch_at
+    }
+
+    fn clear_batch_wait(&mut self) {
+        self.next_batch_at = None;
+    }
+
+    fn expire_batch_wait_if_ready(&mut self, instant_now: tokio::time::Instant) {
+        if let Some(deadline) = self.next_batch_at
+            && instant_now >= deadline
+        {
+            self.next_batch_at = None;
+        }
+    }
+
+    fn should_announce(&self, now: Instant) -> bool {
+        self.next_batch_at.is_none() && now >= self.next_announcement_at
+    }
+
+    fn on_batch_sent(
+        &mut self,
+        now: Instant,
+        instant_now: tokio::time::Instant,
+        has_remaining: bool,
+        next_delay: impl FnOnce() -> Duration,
+    ) {
+        if has_remaining {
+            self.next_batch_at = Some(instant_now + TX_ANNOUNCEMENT_BATCH_INTERVAL);
+            self.next_announcement_at = now;
+        } else {
+            self.next_batch_at = None;
+            self.next_announcement_at = now + next_delay();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PeerTransactionSyncManagerLocalEvent {
     /// SyncManager got a tx from the mempool that should be relayed to other peers
@@ -283,6 +355,12 @@ pub struct PeerTransactionSyncManager<T: NetworkingService> {
     /// The ids of the transactions recently served to this peer, used to punish repeated
     /// requests for the same transaction; see `RecentlyServedTransactions`.
     recently_served_transactions: RecentlyServedTransactions,
+
+    /// Bounded queue of transaction responses awaiting tx serving budget.
+    pending_tx_responses: VecDeque<PendingTxResponse>,
+
+    /// Total encoded byte weight of entries in `pending_tx_responses`.
+    pending_tx_response_bytes: usize,
 
     /// Txs aren't announced immediately but rather put into a collection. The announcements
     /// happen in batches at random time intervals, this makes tracing transactions' origin harder.
@@ -364,6 +442,8 @@ where
             recently_served_transactions: RecentlyServedTransactions::new(
                 RECENTLY_SERVED_TX_IDS_LIMIT,
             ),
+            pending_tx_responses: VecDeque::new(),
+            pending_tx_response_bytes: 0,
             time_getter,
             transactions_to_announce: BTreeSet::new(),
             remote_address,
@@ -381,7 +461,9 @@ where
         match self.main_loop().await {
             // The unexpected "channel closed" error will be handled by the sync manager.
             Ok(()) | Err(P2pError::ChannelClosed) => {}
-            Err(e) => panic!("{} peer task failed: {e:?}", self.id()),
+            Err(e) => {
+                log::error!("{} peer task failed: {e:?}", self.id());
+            }
         }
     }
 
@@ -395,14 +477,36 @@ where
         );
         maintenance_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-        let mut next_time_to_announce_txs =
-            self.monotonic_time_getter.get_time() + self.make_random_tx_announcement_delay();
+        let mut announcement_schedule = TxAnnouncementSchedule::new(
+            self.monotonic_time_getter.get_time() + self.make_random_tx_announcement_delay(),
+        );
 
         loop {
+            let now = self.time_getter.get_time();
+            let next_serve_weight = self.pending_tx_responses.front().map(|r| r.served_weight);
+            let has_pending_egress = next_serve_weight.is_some();
+            let serve_ready = next_serve_weight
+                .is_some_and(|weight| self.tx_serve_rate_limiter.can_accept_weighted(now, weight));
+            let batch_sleep_deadline = announcement_schedule.batch_sleep_deadline();
+
             tokio::select! {
                 message = self.sync_msg_receiver.recv() => {
                     let message = message.ok_or(P2pError::ChannelClosed)?;
                     self.handle_message(message).await?;
+                }
+
+                _ = futures::future::ready(()), if serve_ready => {
+                    let res = self.serve_next_pending_tx_response();
+                    handle_message_processing_result(&self.peer_mgr_event_sender, self.id(), res).await?;
+                }
+
+                _ = tokio::time::sleep(TX_SERVING_BUDGET_POLL_INTERVAL),
+                    if has_pending_egress && !serve_ready => {}
+
+                _ = tokio::time::sleep_until(batch_sleep_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                    if batch_sleep_deadline.is_some() =>
+                {
+                    announcement_schedule.clear_batch_wait();
                 }
 
                 event = self.local_event_receiver.recv() => {
@@ -415,12 +519,19 @@ where
 
             self.requested_transactions.purge_if_needed();
 
+            announcement_schedule.expire_batch_wait_if_ready(tokio::time::Instant::now());
             let now = self.monotonic_time_getter.get_time();
 
-            if now >= next_time_to_announce_txs {
+            if announcement_schedule.should_announce(now) {
                 self.announce_transactions().await?;
 
-                next_time_to_announce_txs = now + self.make_random_tx_announcement_delay();
+                let has_remaining = !self.transactions_to_announce.is_empty();
+                announcement_schedule.on_batch_sent(
+                    now,
+                    tokio::time::Instant::now(),
+                    has_remaining,
+                    || self.make_random_tx_announcement_delay(),
+                );
             }
 
             if let Some(o) = self.observer.as_mut() {
@@ -469,6 +580,9 @@ where
     ) {
         if self.common_services.has_service(Service::Transactions) {
             for tx_id in tx_ids.into_iter() {
+                if self.transactions_to_announce.len() >= MAX_PENDING_TX_ANNOUNCEMENTS {
+                    break;
+                }
                 if !self.known_transactions.contains(&tx_id) {
                     self.transactions_to_announce.insert(tx_id);
                 }
@@ -478,9 +592,12 @@ where
 
     async fn announce_transactions(&mut self) -> Result<()> {
         let tx_ids = std::mem::take(&mut self.transactions_to_announce);
-        log::debug!("Announcing {} transactions", tx_ids.len());
+        if tx_ids.is_empty() {
+            return Ok(());
+        }
+        log::debug!("Announcing from {} queued transactions", tx_ids.len());
 
-        let sorted_tx_ids = self
+        let (remaining_valid_tx_ids, sorted_tx_ids) = self
             .mempool_handle
             .call(move |m| {
                 let mut tx_ids = tx_ids;
@@ -489,23 +606,21 @@ where
                 tx_ids.retain(|tx_id| m.transaction(tx_id).is_some());
 
                 // Sort the txs so that they don't become orphans immediately on the peer's side.
-                // Note:
-                // 1) At the moment the mempool tx sorting only reflects utxo-based relationships.
-                //    So, some txs may become orphans on the peer's side, but it shouldn't be a big
-                //    deal, since we announce all txs at once and the peer will normally request them
-                //    immediately.
-                // 2) Ideally, we should limit the number of txs that are sent at a time, to put pressure
-                //    against low-fee transactions during low-fee transaction floods (and this is where
-                //    `get_best_tx_ids_by_score_and_ancestry`'s sorting by tx score will come in handy,
-                //    which is redundant at the moment). But it's better to first improve mempool's
-                //    tx sorting, to avoid creating "long-term" orphans on the peer's side.
-                //    (note that in Bitcoin the max number of txs to announce at a time is
-                //    INVENTORY_BROADCAST_TARGET, which is 70 at the moment, plus some small extra
-                //    number based on the current number of unannounced txs, with the hard cap of
-                //    INVENTORY_BROADCAST_MAX, which is 1000).
-                m.get_best_tx_ids_by_score_and_ancestry(&tx_ids, tx_ids.len())
+                // Cap each batch so a large backlog does not overflow the shared backend command
+                // channel (`BACKEND_CMD_CHAN_BUF_SIZE`).
+                m.get_best_tx_ids_by_score_and_ancestry(&tx_ids, MAX_TX_ANNOUNCEMENTS_PER_BATCH)
+                    .map(|sorted_batch| (tx_ids, sorted_batch))
             })
             .await??;
+
+        let sent_set: BTreeSet<_> = sorted_tx_ids.iter().copied().collect();
+        for tx_id in remaining_valid_tx_ids {
+            if !sent_set.contains(&tx_id)
+                && self.transactions_to_announce.len() < MAX_PENDING_TX_ANNOUNCEMENTS
+            {
+                self.transactions_to_announce.insert(tx_id);
+            }
+        }
 
         for tx_id in sorted_tx_ids {
             self.add_known_transaction(tx_id);
@@ -539,28 +654,49 @@ where
         handle_message_processing_result(&self.peer_mgr_event_sender, self.id(), res).await
     }
 
-    /// Waits until the tx serving rate limiter accepts the given weight, pacing the
-    /// response to `tx_serving_refill_rate`.
-    ///
-    /// Waiting instead of refusing an over-budget request keeps peers that honestly relay
-    /// transactions faster than the refill rate unpenalized, while the sustained serving
-    /// rate stays bounded by the refill rate all the same. The wait is bounded by
-    /// `weight / tx_serving_refill_rate` (at most `tx_serving_bucket_size /
-    /// tx_serving_refill_rate` for a valid response), which stays well below the times
-    /// an honest peer is willing to wait for a requested transaction.
-    ///
-    /// Returns an error if the weight exceeds the whole bucket and thus can never be
-    /// accepted (a misconfiguration of the `TxServing*` protocol config values; see
-    /// `ProtocolError::SyncServingRateLimitExceeded`).
-    async fn acquire_tx_serving_budget(&mut self, weight: u32) -> Result<()> {
+    /// Checks whether a transaction response with `weight` can ever fit inside the configured
+    /// bucket (`tx_serving_bucket_size`); exceeding the bucket returns
+    /// `ProtocolError::SyncServingRateLimitExceeded` immediately.
+    fn check_tx_serving_budget_bucket(&self, weight: u32) -> Result<()> {
         if weight > *self.p2p_config.protocol_config.tx_serving_bucket_size {
             return Err(P2pError::ProtocolError(
                 ProtocolError::SyncServingRateLimitExceeded(weight),
             ));
         }
+        Ok(())
+    }
 
-        while !self.tx_serve_rate_limiter.accept_weighted(self.time_getter.get_time(), weight) {
-            tokio::time::sleep(TX_SERVING_BUDGET_POLL_INTERVAL).await;
+    fn serve_next_pending_tx_response(&mut self) -> Result<()> {
+        let now = self.time_getter.get_time();
+        let Some(front) = self.pending_tx_responses.front() else {
+            return Ok(());
+        };
+        if !self.tx_serve_rate_limiter.accept_weighted(now, front.served_weight) {
+            return Ok(());
+        }
+
+        let pending = self
+            .pending_tx_responses
+            .pop_front()
+            .expect("pending tx responses checked non-empty");
+        self.pending_tx_response_bytes =
+            self.pending_tx_response_bytes.saturating_sub(pending.served_weight as usize);
+
+        self.send_message(TransactionSyncMessage::TransactionResponse(
+            pending.response,
+        ))?;
+
+        // Only ids of actually served transactions are tracked (see
+        // `RecentlyServedTransactions`): a `NotFound` response doesn't amplify, so
+        // re-requesting a transaction the peer doesn't have in its mempool must not be
+        // punished. The id of a found transaction is tracked only after the response has
+        // been queued for sending, so a peer that never receives it (a send failure
+        // kills this task) isn't punished for re-requesting it.
+        if pending.will_send_tx {
+            self.recently_served_transactions.insert(pending.tx_id);
+            let _ = self
+                .local_notification_sender
+                .send(PeerTransactionSyncManagerLocalNotification::TransactionSent(pending.tx_id));
         }
 
         Ok(())
@@ -580,7 +716,9 @@ where
         // that a request loop, which is cheap for the requester (37 bytes) but makes us
         // repeatedly fetch and encode a transaction, cannot drain the serving budget
         // with legitimate-shaped requests.
-        if self.recently_served_transactions.contains(&tx_id) {
+        if self.recently_served_transactions.contains(&tx_id)
+            || self.pending_tx_responses.iter().any(|pending| pending.tx_id == tx_id)
+        {
             return Err(P2pError::ProtocolError(
                 ProtocolError::DuplicatedTransactionRequest(tx_id),
             ));
@@ -609,29 +747,30 @@ where
         };
 
         // Meter the served data to bound the amplification a request-spamming peer can
-        // cause; see `tx_serve_rate_limiter` for details. This paces the response to
-        // `tx_serving_refill_rate` instead of refusing it, so a fast honest requester is
-        // throttled rather than punished.
+        // cause; see `tx_serve_rate_limiter` for details. Exceeding the bucket returns an
+        // error immediately, while in-bucket responses are queued and paced in `main_loop`
+        // without blocking incoming messages.
         let served_weight = u32::try_from(response.encoded_size()).unwrap_or(u32::MAX);
-        self.acquire_tx_serving_budget(served_weight).await?;
+        self.check_tx_serving_budget_bucket(served_weight)?;
 
-        self.send_message(TransactionSyncMessage::TransactionResponse(response))?;
-
-        // Only ids of actually served transactions are tracked (see
-        // `RecentlyServedTransactions`): a `NotFound` response doesn't amplify, so
-        // re-requesting a transaction the peer doesn't have in its mempool must not be
-        // punished. The id of a found transaction is tracked only after the response has
-        // been queued for sending, so a peer that never receives it (a send failure
-        // kills this task) isn't punished for re-requesting it.
-        if will_send_tx {
-            self.recently_served_transactions.insert(tx_id);
+        if self.pending_tx_responses.len() >= MAX_PENDING_TX_RESPONSES
+            || (self.pending_tx_response_bytes > 0
+                && self.pending_tx_response_bytes.saturating_add(served_weight as usize)
+                    > MAX_PENDING_TX_RESPONSE_BYTES)
+        {
+            return Err(P2pError::ProtocolError(ProtocolError::UnexpectedMessage(
+                "Too many pending transaction responses".to_owned(),
+            )));
         }
 
-        if will_send_tx {
-            let _ = self
-                .local_notification_sender
-                .send(PeerTransactionSyncManagerLocalNotification::TransactionSent(tx_id));
-        }
+        self.pending_tx_response_bytes =
+            self.pending_tx_response_bytes.saturating_add(served_weight as usize);
+        self.pending_tx_responses.push_back(PendingTxResponse {
+            tx_id,
+            response,
+            will_send_tx,
+            served_weight,
+        });
 
         Ok(())
     }
@@ -771,5 +910,44 @@ where
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tx_announcement_schedule_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn intermediate_wakeups_do_not_bypass_batch_interval() {
+        let t0 = Instant::now();
+        let mut schedule = TxAnnouncementSchedule::new(t0);
+        assert!(schedule.should_announce(t0));
+
+        // First batch leaves remaining transactions queued.
+        schedule.on_batch_sent(t0, tokio::time::Instant::now(), true, || {
+            Duration::from_secs(999)
+        });
+        assert!(schedule.batch_sleep_deadline().is_some());
+
+        // Simulated concurrent events waking the loop before TX_ANNOUNCEMENT_BATCH_INTERVAL
+        // must neither fire another batch immediately nor push back the deadline.
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_millis(10)).await;
+            schedule.expire_batch_wait_if_ready(tokio::time::Instant::now());
+            assert!(!schedule.should_announce(t0 + Duration::from_secs(10)));
+        }
+
+        // Reaching TX_ANNOUNCEMENT_BATCH_INTERVAL unlocks the next batch cleanly.
+        tokio::time::advance(Duration::from_millis(10)).await;
+        schedule.expire_batch_wait_if_ready(tokio::time::Instant::now());
+        assert!(schedule.should_announce(t0));
+
+        // Final batch drains remaining transactions and schedules the normal random delay.
+        schedule.on_batch_sent(t0, tokio::time::Instant::now(), false, || {
+            Duration::from_secs(5)
+        });
+        assert!(schedule.batch_sleep_deadline().is_none());
+        assert!(!schedule.should_announce(t0));
+        assert!(schedule.should_announce(t0 + Duration::from_secs(5)));
     }
 }

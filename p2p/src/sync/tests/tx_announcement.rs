@@ -22,8 +22,8 @@ use chainstate_test_framework::{
 };
 use common::{
     chain::{
-        Block, GenBlock, OutPointSourceId, SignedTransaction, Transaction, TxInput, TxOutput,
-        UtxoOutPoint,
+        Block, Destination, GenBlock, OutPointSourceId, SignedTransaction, Transaction, TxInput,
+        TxOutput, UtxoOutPoint,
         block::{BlockReward, ConsensusData, timestamp::BlockTimestamp},
         config::create_unit_test_config,
         output_value::OutputValue,
@@ -41,7 +41,7 @@ use mempool::{
 use randomness::{CryptoRng, IndexedRandom as _, RngExt as _, SliceRandom};
 use serialization::Encode;
 use test_utils::{
-    BasicTestTimeGetter,
+    BasicTestTimeGetter, assert_matches_return_val,
     random::{Seed, make_seedable_rng},
 };
 use utils::exp_rand::EXPONENTIAL_RAND_UPPER_LIMIT;
@@ -1430,6 +1430,117 @@ async fn unconfirmed_local_transactions_reannouncement(
             assert_eq!(sent_to, peer2_id);
             assert_eq!(msg, TransactionSyncMessage::NewTransaction(*expected_tx_id));
         }
+        node.assert_no_sent_transaction_sync_message().await;
+
+        node.join_subsystem_manager().await;
+    })
+    .await;
+}
+
+#[tracing::instrument(skip(seed))]
+#[rstest::rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_tx_backlog_is_announced_in_bounded_batches(#[case] seed: Seed) {
+    for_each_protocol_version(|protocol_version| async move {
+        let mut rng = make_seedable_rng(seed);
+        let chain_config = Arc::new(create_unit_test_config());
+        let mut tf = TestFramework::builder(&mut rng)
+            .with_chain_config(chain_config.as_ref().clone())
+            .build();
+        let tx_count = crate::sync::peer::transaction_manager::MAX_TX_ANNOUNCEMENTS_PER_BATCH + 15;
+        let funding_tx = {
+            let mut b = TransactionBuilder::new().add_input(
+                TxInput::from_utxo(
+                    OutPointSourceId::BlockReward(tf.genesis().get_id().into()),
+                    0,
+                ),
+                empty_witness(&mut rng),
+            );
+            for _ in 0..tx_count {
+                b = b.add_output(TxOutput::Transfer(
+                    OutputValue::Coin(Amount::from_atoms(1000)),
+                    Destination::AnyoneCanSpend,
+                ));
+            }
+            b.build()
+        };
+        let funding_tx_id = funding_tx.transaction().get_id();
+        tf.make_block_builder()
+            .with_transactions(vec![funding_tx])
+            .build_and_process(&mut rng)
+            .unwrap();
+
+        let p2p_config = Arc::new(test_p2p_config());
+        let time_getter = BasicTestTimeGetter::new();
+        let mut node = TestNode::builder(protocol_version)
+            .with_chain_config(chain_config)
+            .with_p2p_config(Arc::clone(&p2p_config))
+            .with_mempool_config(MempoolConfig {
+                min_tx_relay_fee_rate: FeeRate::from_amount_per_kb(Amount::ZERO).into(),
+                ..Default::default()
+            })
+            .with_chainstate(tf.into_chainstate())
+            .with_common_time_getter(&time_getter)
+            .build()
+            .await;
+
+        let peer = node.connect_peer(PeerId::new(), protocol_version).await;
+        peer.send_headers(Vec::new()).await;
+
+        let mut expected_ids = BTreeSet::new();
+        for idx in 0..tx_count {
+            let tx = TransactionBuilder::new()
+                .add_input(
+                    TxInput::from_utxo(OutPointSourceId::Transaction(funding_tx_id), idx as u32),
+                    empty_witness(&mut rng),
+                )
+                .add_output(TxOutput::Transfer(
+                    OutputValue::Coin(Amount::from_atoms(900)),
+                    Destination::AnyoneCanSpend,
+                ))
+                .build();
+            expected_ids.insert(tx.transaction().get_id());
+            let status = node.add_local_tx_to_mempool(tx).await;
+            assert_eq!(status, mempool::TransactionDuplicateStatus::New);
+        }
+
+        // Let the tx sync manager queue all local tx events before advancing the clock.
+        for _ in 0..tx_count {
+            node.wait_for_notification(
+                SyncManagerNotification::TxSyncManagerMainLoopIterationCompleted {
+                    peer_id: peer.get_id(),
+                },
+            )
+            .await;
+        }
+
+        time_getter.advance_time(TX_RELAY_DELAY_INTERVAL_OUTBOUND * EXPONENTIAL_RAND_UPPER_LIMIT);
+
+        let mut announced_ids = BTreeSet::new();
+        let mut injected_wakeup = false;
+        while announced_ids.len() < expected_ids.len() {
+            let (sent_to, msg) = node.get_sent_transaction_sync_message().await;
+            assert_eq!(sent_to, peer.get_id());
+            let tx_id =
+                assert_matches_return_val!(msg, TransactionSyncMessage::NewTransaction(id), id);
+            announced_ids.insert(tx_id);
+
+            // Inject an incoming peer message between the first and second batch to ensure
+            // concurrent main_loop wakeups do not break remaining batch delivery.
+            if !injected_wakeup
+                && announced_ids.len()
+                    == crate::sync::peer::transaction_manager::MAX_TX_ANNOUNCEMENTS_PER_BATCH
+            {
+                injected_wakeup = true;
+                peer.send_transaction_sync_message(TransactionSyncMessage::TransactionResponse(
+                    TransactionResponse::NotFound(Id::new(common::primitives::H256([0xee; 32]))),
+                ))
+                .await;
+            }
+        }
+        assert_eq!(announced_ids, expected_ids);
         node.assert_no_sent_transaction_sync_message().await;
 
         node.join_subsystem_manager().await;

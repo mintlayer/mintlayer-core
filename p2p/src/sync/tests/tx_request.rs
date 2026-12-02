@@ -745,3 +745,100 @@ async fn reannounced_tx_can_be_requested_again_without_punishment(#[case] seed: 
     })
     .await;
 }
+
+// Check that pacing a transaction response behind the tx serving rate limiter does not
+// stall inbound transaction sync message processing on the same peer task.
+#[tracing::instrument(skip(seed))]
+#[rstest::rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tx_serving_pacing_does_not_block_incoming_sync_messages(#[case] seed: Seed) {
+    for_each_protocol_version(|protocol_version| async move {
+        let mut rng = test_utils::random::make_seedable_rng(seed);
+
+        let chain_config = Arc::new(create_unit_test_config());
+        let (tf, tx1, tx2) = setup_with_funding_block(&mut rng, &chain_config);
+
+        let budget = tx_response_serving_weight(&tx1).max(tx_response_serving_weight(&tx2));
+        let p2p_config = Arc::new(test_p2p_config_with_protocol_config(ProtocolConfig {
+            tx_serving_bucket_size: TxServingBucketSize::new(budget),
+            tx_serving_refill_rate: TxServingRefillRate::new(budget),
+            ..Default::default()
+        }));
+
+        let time_getter = BasicTestTimeGetter::new();
+
+        let mut node = TestNode::builder(protocol_version)
+            .with_chain_config(chain_config)
+            .with_p2p_config(Arc::clone(&p2p_config))
+            .with_mempool_config(MempoolConfig {
+                min_tx_relay_fee_rate: FeeRate::from_amount_per_kb(Amount::ZERO).into(),
+                ..Default::default()
+            })
+            .with_chainstate(tf.into_chainstate())
+            .with_common_time_getter(&time_getter)
+            .build()
+            .await;
+
+        let peer = node.connect_peer(PeerId::new(), protocol_version).await;
+        relay_tx_to_node(&mut node, &peer, tx1.clone()).await;
+        relay_tx_to_node(&mut node, &peer, tx2.clone()).await;
+        node.receive_peer_manager_events(BTreeSet::from([
+            PeerManagerEventDesc::NewValidTransactionReceived {
+                peer_id: peer.get_id(),
+                txid: tx1.transaction().get_id(),
+            },
+            PeerManagerEventDesc::NewValidTransactionReceived {
+                peer_id: peer.get_id(),
+                txid: tx2.transaction().get_id(),
+            },
+        ]))
+        .await;
+
+        // First request exhausts the initial serving budget and is sent immediately.
+        peer.send_transaction_sync_message(TransactionSyncMessage::TransactionRequest(
+            tx1.transaction().get_id(),
+        ))
+        .await;
+        let (sent_to, message) = node.get_sent_transaction_sync_message().await;
+        assert_eq!(peer.get_id(), sent_to);
+        assert_eq!(
+            message,
+            TransactionSyncMessage::TransactionResponse(TransactionResponse::Found(tx1))
+        );
+
+        // Second request waits for budget refill.
+        peer.send_transaction_sync_message(TransactionSyncMessage::TransactionRequest(
+            tx2.transaction().get_id(),
+        ))
+        .await;
+        node.assert_no_sent_transaction_sync_message().await;
+
+        // While tx2 is paced waiting on the rate limiter, follow-up incoming sync messages
+        // must still be processed immediately without blocking.
+        let unknown_tx = Id::new(H256::random_using(&mut rng));
+        peer.send_transaction_sync_message(TransactionSyncMessage::TransactionRequest(unknown_tx))
+            .await;
+        let (adjusted_peer, score) = node.receive_adjust_peer_score_event().await;
+        assert_eq!(peer.get_id(), adjusted_peer);
+        assert_eq!(
+            score,
+            P2pError::ProtocolError(ProtocolError::UnknownTransactionRequested(unknown_tx))
+                .ban_score()
+        );
+
+        // Advancing time delivers the paced response cleanly.
+        time_getter.advance_time(Duration::from_secs(1));
+        let (sent_to, message) = node.get_sent_transaction_sync_message().await;
+        assert_eq!(peer.get_id(), sent_to);
+        assert_eq!(
+            message,
+            TransactionSyncMessage::TransactionResponse(TransactionResponse::Found(tx2))
+        );
+
+        node.assert_no_error().await;
+        node.join_subsystem_manager().await;
+    })
+    .await;
+}

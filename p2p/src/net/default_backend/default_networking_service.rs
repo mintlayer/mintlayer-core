@@ -50,7 +50,7 @@ const PREFERRED_PROTOCOL_VERSION: SupportedProtocolVersion = SupportedProtocolVe
 /// channel only absorbs short bursts of commands; the value is far above any realistic such
 /// burst, so hitting the limit effectively means the backend is malfunctioning and the
 /// senders report an error.
-const BACKEND_CMD_CHAN_BUF_SIZE: usize = 1024;
+const BACKEND_CMD_CHAN_BUF_SIZE: usize = 4096;
 
 // Some tests do need this value though in order to check the correct version selection.
 // So we make it available for them via a function with a test-specific name and under cfg(test).
