@@ -1908,14 +1908,14 @@ async fn token_decimals<T: ApiServerStorageRead>(
     new_tokens: &BTreeMap<TokenId, u8>,
     db_tx: &T,
 ) -> Result<(TokenId, u8), ApiServerStorageError> {
+    // Consensus-valid history can reference a token id without an issuance
+    // record (e.g. zero-amount transfers or orders); such a reference carries
+    // no decimals information, so default to 0 (display-only) instead of
+    // wedging the indexer.
     let decimals = if let Some(decimals) = new_tokens.get(&token_id) {
         *decimals
     } else {
-        db_tx.get_token_num_decimals(token_id).await?.ok_or_else(|| {
-            ApiServerStorageError::LowLevelStorageError(format!(
-                "token {token_id} has no decimals row in the storage; rejecting the batch"
-            ))
-        })?
+        db_tx.get_token_num_decimals(token_id).await?.unwrap_or(0)
     };
     Ok((token_id, decimals))
 }
@@ -4251,6 +4251,64 @@ mod replay_regression_tests {
         let corrupted_balance =
             pool_staker_balance_at(&storage, pool_id, BlockHeight::new(2)).await;
         assert_eq!(clean_balance, corrupted_balance);
+    }
+
+    /// Consensus-valid history can reference a token id without an issuance
+    /// record (e.g. zero-amount transfers or orders); such a reference must be
+    /// indexed with 0 decimals instead of wedging the batch.
+    #[tokio::test]
+    async fn unissued_token_reference_indexes_with_zero_decimals() {
+        let chain_config = Arc::new(common::chain::config::create_unit_test_config());
+        let mut storage = fresh_storage(&chain_config).await;
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+        let token_id = TokenId::new(H256::random_using(&mut rng));
+
+        {
+            let mut db_tx = storage.transaction_rw().await.unwrap();
+
+            // The storage has no issuance record for the token, so 0 decimals
+            // are used...
+            assert_eq!(
+                token_decimals(token_id, &BTreeMap::new(), &db_tx).await.unwrap(),
+                (token_id, 0),
+            );
+            // ...while the new_tokens override still takes precedence.
+            assert_eq!(
+                token_decimals(token_id, &BTreeMap::from([(token_id, 7)]), &db_tx)
+                    .await
+                    .unwrap(),
+                (token_id, 7),
+            );
+
+            // A block reward referencing the unissued token indexes without
+            // rejecting the batch, and the stored UTXO carries the 0 decimals.
+            let block_id = Id::<GenBlock>::random_using(&mut rng);
+            let mut acc = BalanceAccumulator::default();
+            update_tables_from_block_reward(
+                Arc::clone(&chain_config),
+                &mut db_tx,
+                BlockHeight::new(1),
+                &[TxOutput::Transfer(
+                    OutputValue::TokenV1(token_id, Amount::from_atoms(100)),
+                    Destination::AnyoneCanSpend,
+                )],
+                block_id,
+                None,
+                &mut acc,
+            )
+            .await
+            .unwrap();
+
+            let utxo = db_tx
+                .get_utxo(UtxoOutPoint::new(
+                    OutPointSourceId::BlockReward(block_id),
+                    0,
+                ))
+                .await
+                .unwrap()
+                .expect("the transferred output must be indexed as a utxo");
+            assert_eq!(utxo.utxo_with_extra_info().token_decimals, Some(0));
+        }
     }
 }
 
