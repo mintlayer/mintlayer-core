@@ -131,7 +131,7 @@ fn compare_encrypt_and_decrypt_root_key(#[case] seed: Seed) {
 fn corrupted_root_key_and_seed_phrase_report_wallet_corrupted_data(#[case] seed: Seed) {
     utils::concurrency::model(move || {
         let mut rng = make_seedable_rng(seed);
-        let mut store = Store::new(DefaultBackend::new_in_memory()).unwrap();
+        let store = Store::new(DefaultBackend::new_in_memory()).unwrap();
 
         // Write blobs the store can't interpret: the root keys and the seed phrase are
         // encrypted with a key unknown to the store

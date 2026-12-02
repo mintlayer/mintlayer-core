@@ -143,16 +143,16 @@ pub async fn disconnect_peer_on_task_failure(
         log::warn!("[peer id = {peer_id}] failed to send the disconnect request: {e}");
         return;
     }
-    let disconnect_result = response_receiver
-        .await
-        .map(|res| {
+    let disconnect_result = response_receiver.await.map_or_else(
+        |_| Err(P2pError::ChannelClosed),
+        |res| {
             // The peer could have already been disconnected by the other peer task
             res.or_else(|e| match e {
                 P2pError::PeerError(PeerError::PeerDoesntExist) => Ok(()),
                 e => Err(e),
             })
-        })
-        .unwrap_or_else(|_| Err(P2pError::ChannelClosed));
+        },
+    );
     if let Err(e) = disconnect_result {
         log::warn!("[peer id = {peer_id}] failed to disconnect the peer: {e}");
     }
