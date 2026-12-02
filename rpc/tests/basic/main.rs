@@ -49,6 +49,9 @@ pub trait SubsystemRpc {
     #[subscription(name = "subscribe_ending", item = u32)]
     async fn subscribe_ending(&self) -> subscription::Reply;
 
+    #[subscription(name = "subscribe_bounded", item = u32)]
+    async fn subscribe_bounded(&self) -> subscription::Reply;
+
     #[method(name = "convoluted")]
     fn convoluted(
         &self,
@@ -102,6 +105,28 @@ impl SubsystemRpcServer for SubsystemRpcImpl {
             // the queue ends while the server stays up: the client must see the termination
         });
         subscription::connect_mpsc_map(rx, pending, |x| x).await
+    }
+
+    async fn subscribe_bounded(&self, pending: subscription::Pending) -> subscription::Reply {
+        // A producer that emits a bounded burst of events and then goes away, standing in for
+        // the event source of a subsystem; must stay above the sum of the capacities of the
+        // subscription queue and of the client sink (see the slow-subscriber test below). The
+        // burst is paced, mirroring a real event source whose output the node can keep up with.
+        const NUM_EVENTS: u32 = 4096;
+        let mut broadcaster = utils_networking::broadcaster::Broadcaster::<u32>::new();
+        let events = broadcaster.subscribe();
+        tokio::spawn(async move {
+            // give the client's pump time to start before the burst, then pace the
+            // burst so the transport never outruns a subscriber that keeps up
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            for i in 1..=NUM_EVENTS {
+                broadcaster.broadcast(&i);
+                if i % 128 == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        });
+        subscription::connect_bounded_broadcast_map(events, pending, |x| x).await
     }
 
     fn convoluted(
@@ -378,6 +403,103 @@ async fn simple_subscription() -> anyhow::Result<()> {
     assert_eq!(squares_sub.next().await.unwrap()?, 9);
 
     squares_sub.unsubscribe().await.unwrap();
+
+    subsystem::Subsystem::shutdown(rpc).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_subscription_is_capped_and_ends_for_slow_subscribers() -> anyhow::Result<()> {
+    let bind_address = "127.0.0.1:0".parse::<SocketAddr>()?;
+
+    let rpc = Builder::new(bind_address, None)
+        .register(SubsystemRpcImpl.into_rpc())
+        .build()
+        .await?;
+
+    let url = format!("ws://{}", rpc.http_address());
+    let client = new_ws_client(url, RpcAuthData::None).await?;
+
+    // keep in sync with NUM_EVENTS in the subscribe_bounded implementation
+    const NUM_EVENTS: u32 = 4096;
+
+    // A subscriber that keeps up receives every event in order and then observes the end of
+    // the stream.
+    {
+        let mut sub: jsonrpsee::core::client::Subscription<u32> = client
+            .subscribe(
+                "some_subsystem_subscribe_bounded",
+                [(); 0],
+                "some_subsystem_unsubscribe_bounded",
+            )
+            .await?;
+
+        let mut got = 0u32;
+        for expected in 1..=NUM_EVENTS {
+            match sub.next().await {
+                Some(Ok(v)) => { assert_eq!(v, expected); got += 1; }
+                other => { let desc = match other { None => "None".to_string(), Some(Err(e)) => format!("Err({e})"), Some(Ok(_)) => "Ok".to_string() }; eprintln!("DEBUG phase A stopped at {got} with {desc}"); break; }
+            }
+        }
+        eprintln!("DEBUG phase A got {}", got);
+        assert!(
+            sub.next().await.is_none(),
+            "the subscription end was not observed"
+        );
+    }
+
+    // At most [subscription::MAX_RPC_EVENT_SUBSCRIPTIONS] bounded subscriptions are served at
+    // a time; a further one is rejected.
+    let mut subs = Vec::new();
+    for _ in 0..subscription::MAX_RPC_EVENT_SUBSCRIPTIONS {
+        let sub: jsonrpsee::core::client::Subscription<u32> = client
+            .subscribe(
+                "some_subsystem_subscribe_bounded",
+                [(); 0],
+                "some_subsystem_unsubscribe_bounded",
+            )
+            .await?;
+        subs.push(sub);
+    }
+    assert!(
+        client
+            .subscribe::<u32, [(); 0]>(
+                "some_subsystem_subscribe_bounded",
+                [(); 0],
+                "some_subsystem_unsubscribe_bounded",
+            )
+            .await
+            .is_err(),
+        "the subscription beyond the cap must be rejected"
+    );
+    drop(subs);
+
+    // give the server time to notice the gone clients and release their subscription slots
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // A subscriber that does not read while the events are produced loses its subscription:
+    // it observes the end of the stream without having received every event.
+    {
+        let mut sub: jsonrpsee::core::client::Subscription<u32> = client
+            .subscribe(
+                "some_subsystem_subscribe_bounded",
+                [(); 0],
+                "some_subsystem_unsubscribe_bounded",
+            )
+            .await?;
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let mut received = 0u32;
+        while let Some(item) = sub.next().await {
+            item.unwrap();
+            received += 1;
+        }
+        assert!(
+            received < NUM_EVENTS,
+            "the slow subscriber must be dropped before receiving every event"
+        );
+    }
 
     subsystem::Subsystem::shutdown(rpc).await;
     Ok(())

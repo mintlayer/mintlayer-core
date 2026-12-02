@@ -229,6 +229,14 @@ trait ChainstateRpc {
     /// Subscribe to chainstate events, such as new tip.
     ///
     /// After a successful subscription, the node will message the subscriber with a message on every event.
+    ///
+    /// Delivery policy: the node keeps up with the events, not with the subscribers. At most
+    /// 8 subscriptions are served at a time (a further one is rejected; try again later), and
+    /// at most 1024 events are buffered per subscriber. A subscriber that falls behind by a
+    /// full buffer loses its subscription, which the client sees as the
+    /// "subscription closed by the node: the subscriber fell behind or the stream ended"
+    /// error; a client that cannot keep up re-subscribes and re-derives what it missed
+    /// through the regular chainstate queries.
     #[subscription(name = "subscribe_to_events", item = RpcEvent)]
     async fn subscribe_to_events(&self) -> rpc::subscription::Reply;
 
@@ -619,7 +627,12 @@ impl ChainstateRpcServer for super::ChainstateHandle {
 
     async fn subscribe_to_events(&self, pending: subscription::Pending) -> subscription::Reply {
         let event_rx = self.call_mut(move |this| this.subscribe_to_rpc_events()).await?;
-        rpc::subscription::connect_broadcast_map(event_rx, pending, RpcEvent::from_event).await
+        // Note: the subscription is bounded (a subscriber cap and a per-subscriber event
+        // buffer with a slow-subscriber drop policy), so a credential holder reading slower
+        // than the events are produced cannot make the node buffer them without bound; see
+        // the trait documentation for the delivery policy.
+        rpc::subscription::connect_bounded_broadcast_map(event_rx, pending, RpcEvent::from_event)
+            .await
     }
 
     async fn dex_subscribe_to_trades(
