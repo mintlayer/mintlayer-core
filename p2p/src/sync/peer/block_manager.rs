@@ -266,6 +266,9 @@ where
         match self.main_loop().await {
             // The unexpected "channel closed" error will be handled by the sync manager.
             Ok(()) | Err(P2pError::ChannelClosed) => {}
+            // An unexpected error must never abort the whole node: the peer task just
+            // ends and the peer is disconnected, so the counterparty can be re-queried
+            // from another peer later.
             Err(e) => {
                 log::error!("{} peer task failed: {e:?}", self.id());
             }
