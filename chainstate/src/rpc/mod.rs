@@ -49,6 +49,12 @@ pub use types::{
     signed_transaction::RpcSignedTransaction,
 };
 
+/// The maximum number of blocks a `chainstate_get_mainchain_blocks` request can
+/// return. Every block is read and hex-encoded while the chainstate read lock is
+/// held, so an uncapped request materializes the whole chain in one response,
+/// which can exhaust memory or stall other readers for minutes.
+const GET_MAINCHAIN_BLOCKS_MAX_COUNT: usize = 10_000;
+
 #[rpc::describe]
 #[rpc::rpc(server, client, namespace = "chainstate")]
 trait ChainstateRpc {
@@ -75,7 +81,8 @@ trait ChainstateRpc {
 
     /// Returns hex-encoded serialized blocks from the mainchain starting from a given block height.
     ///
-    /// The number of returned blocks can be capped using the `max_count` parameter.
+    /// The number of returned blocks can be capped using the `max_count` parameter;
+    /// values above the server-side cap are clamped to the cap.
     #[method(name = "get_mainchain_blocks")]
     async fn get_mainchain_blocks(
         &self,
@@ -364,6 +371,7 @@ impl ChainstateRpcServer for super::ChainstateHandle {
         from: BlockHeight,
         max_count: usize,
     ) -> RpcResult<Vec<HexEncoded<Block>>> {
+        let max_count = max_count.min(GET_MAINCHAIN_BLOCKS_MAX_COUNT);
         let blocks: Vec<Block> = rpc::handle_result(
             self.call(move |this| this.get_mainchain_blocks(from, max_count)).await,
         )?;
@@ -724,6 +732,29 @@ mod test {
 
             let res: RpcCallResult<Value> = rpc.call("chainstate_block_id_at_height", [1u32]).await;
             assert!(matches!(res, Ok(Value::Null)));
+        })
+        .await
+    }
+
+    // An oversized request resolves to exactly what the cap-sized request
+    // returns, instead of materializing an unbounded number of blocks.
+    #[tokio::test]
+    async fn get_mainchain_blocks_max_count_is_clamped() {
+        with_chainstate(|handle| async {
+            let rpc = handle.into_rpc();
+
+            let oversized: RpcCallResult<Value> =
+                rpc.call("chainstate_get_mainchain_blocks", [1u64, u64::MAX]).await;
+            let capped: RpcCallResult<Value> = rpc
+                .call(
+                    "chainstate_get_mainchain_blocks",
+                    [1u64, GET_MAINCHAIN_BLOCKS_MAX_COUNT as u64],
+                )
+                .await;
+
+            let oversized = oversized.expect("an oversized request must be clamped, not rejected");
+            assert_eq!(oversized, capped.expect("the capped request must succeed"));
+            assert!(matches!(oversized, Value::Array(_)));
         })
         .await
     }
