@@ -558,7 +558,9 @@ impl<B: storage::Backend> WalletStorageEncryptionRead for StoreTxRo<'_, B> {
                                 crate::Error::WalletInvalidPassword
                             }
                             MaybeEncryptedError::DecodingError(err) => {
-                                panic!("corrupted DB error in decoding of root keys: {}", err)
+                                crate::Error::WalletCorruptedData(format!(
+                                    "root keys: decoding error {err}"
+                                ))
                             }
                         })?;
 
@@ -573,31 +575,44 @@ macro_rules! impl_read_unlocked_ops {
         /// Wallet data storage transaction
         impl<'st, B: storage::Backend> WalletStorageReadUnlocked for $TxType<'st, B> {
             fn get_root_key(&self) -> crate::Result<Option<RootKeys>> {
-                Ok(
-                    self.read::<db::DBRootKeys, _, _>(&RootKeyConstant {})?.map(|v| {
-                        v.try_take(self.encryption_key).expect("key was checked when unlocked")
-                    }),
-                )
+                match self.read::<db::DBRootKeys, _, _>(&RootKeyConstant {})? {
+                    Some(v) => {
+                        let root_keys = v.try_take(self.encryption_key).map_err(|err| {
+                            crate::Error::WalletCorruptedData(format!("root keys: {err}"))
+                        })?;
+                        Ok(Some(root_keys))
+                    }
+                    None => Ok(None),
+                }
             }
             fn get_seed_phrase(&self) -> crate::Result<Option<SerializableSeedPhrase>> {
-                Ok(
-                    self.read::<db::DBSeedPhrase, _, _>(&SeedPhraseConstant {})?.map(|v| {
-                        v.try_take(self.encryption_key).expect("key was checked when unlocked")
-                    }),
-                )
+                match self.read::<db::DBSeedPhrase, _, _>(&SeedPhraseConstant {})? {
+                    Some(v) => {
+                        let seed_phrase = v.try_take(self.encryption_key).map_err(|err| {
+                            crate::Error::WalletCorruptedData(format!("seed phrase: {err}"))
+                        })?;
+                        Ok(Some(seed_phrase))
+                    }
+                    None => Ok(None),
+                }
             }
 
             fn get_account_standalone_private_key(
                 &self,
                 account_pubkey: &AccountPublicKey,
             ) -> crate::Result<Option<PrivateKey>> {
-                Ok(
-                    self.read::<db::DBStandalonePrivateKeys, _, _>(account_pubkey)?.map(|v| {
-                        v.private_key
-                            .try_take(self.encryption_key)
-                            .expect("key was checked when unlocked")
-                    }),
-                )
+                match self.read::<db::DBStandalonePrivateKeys, _, _>(account_pubkey)? {
+                    Some(v) => {
+                        let private_key =
+                            v.private_key.try_take(self.encryption_key).map_err(|err| {
+                                crate::Error::WalletCorruptedData(format!(
+                                    "standalone private key: {err}"
+                                ))
+                            })?;
+                        Ok(Some(private_key))
+                    }
+                    None => Ok(None),
+                }
             }
         }
     };
@@ -836,16 +851,13 @@ impl<B: storage::Backend> WalletStorageEncryptionWrite for StoreTxRwUnlocked<'_,
         &mut self,
         new_encryption_key: &Option<SymmetricKey>,
     ) -> crate::Result<()> {
-        let changed_root_keys: Vec<_> = self
-            .storage
-            .get::<db::DBRootKeys, _>()
-            .prefix_iter_decoded(&())?
-            .map(|(k, v)| {
-                let decrypted =
-                    v.try_take(self.encryption_key).expect("key was checked when unlocked");
-                (k, MaybeEncrypted::new(&decrypted, new_encryption_key))
-            })
-            .collect();
+        let mut changed_root_keys = Vec::new();
+        for (k, v) in self.storage.get::<db::DBRootKeys, _>().prefix_iter_decoded(&())? {
+            let decrypted = v
+                .try_take(self.encryption_key)
+                .map_err(|err| crate::Error::WalletCorruptedData(format!("root keys: {err}")))?;
+            changed_root_keys.push((k, MaybeEncrypted::new(&decrypted, new_encryption_key)));
+        }
 
         changed_root_keys
             .into_iter()
@@ -856,16 +868,13 @@ impl<B: storage::Backend> WalletStorageEncryptionWrite for StoreTxRwUnlocked<'_,
         &mut self,
         new_encryption_key: &Option<SymmetricKey>,
     ) -> crate::Result<()> {
-        let encrypted_seed_phrase: Vec<_> = self
-            .storage
-            .get::<db::DBSeedPhrase, _>()
-            .prefix_iter_decoded(&())?
-            .map(|(k, v)| {
-                let decrypted =
-                    v.try_take(self.encryption_key).expect("key was checked when unlocked");
-                (k, MaybeEncrypted::new(&decrypted, new_encryption_key))
-            })
-            .collect();
+        let mut encrypted_seed_phrase = Vec::new();
+        for (k, v) in self.storage.get::<db::DBSeedPhrase, _>().prefix_iter_decoded(&())? {
+            let decrypted = v
+                .try_take(self.encryption_key)
+                .map_err(|err| crate::Error::WalletCorruptedData(format!("seed phrase: {err}")))?;
+            encrypted_seed_phrase.push((k, MaybeEncrypted::new(&decrypted, new_encryption_key)));
+        }
 
         encrypted_seed_phrase
             .into_iter()
@@ -876,24 +885,21 @@ impl<B: storage::Backend> WalletStorageEncryptionWrite for StoreTxRwUnlocked<'_,
         &mut self,
         new_encryption_key: &Option<SymmetricKey>,
     ) -> crate::Result<()> {
-        let encrypted_standalone_private_keys: Vec<_> = self
-            .storage
-            .get::<db::DBStandalonePrivateKeys, _>()
-            .prefix_iter_decoded(&())?
-            .map(|(k, v)| {
-                let decrypted = v
-                    .private_key
-                    .try_take(self.encryption_key)
-                    .expect("key was checked when unlocked");
-                (
-                    k,
-                    StandalonePrivateKey {
-                        label: v.label,
-                        private_key: MaybeEncrypted::new(&decrypted, new_encryption_key),
-                    },
-                )
-            })
-            .collect();
+        let mut encrypted_standalone_private_keys = Vec::new();
+        for (k, v) in
+            self.storage.get::<db::DBStandalonePrivateKeys, _>().prefix_iter_decoded(&())?
+        {
+            let decrypted = v.private_key.try_take(self.encryption_key).map_err(|err| {
+                crate::Error::WalletCorruptedData(format!("standalone private key: {err}"))
+            })?;
+            encrypted_standalone_private_keys.push((
+                k,
+                StandalonePrivateKey {
+                    label: v.label,
+                    private_key: MaybeEncrypted::new(&decrypted, new_encryption_key),
+                },
+            ));
+        }
 
         encrypted_standalone_private_keys
             .into_iter()
