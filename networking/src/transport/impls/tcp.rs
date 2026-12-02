@@ -17,8 +17,8 @@ use std::net::SocketAddr;
 
 use async_trait::async_trait;
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use logging::log;
 use tokio::net::{TcpListener, TcpStream};
-use utils::tap_log::TapLog;
 
 use crate::{
     Result,
@@ -47,9 +47,13 @@ impl TransportSocket for TcpTransportSocket {
         Box::pin(async move {
             let stream = TcpStream::connect(address).await?;
 
-            let remote_address = stream
-                .remote_address()
-                .log_warn_pfx("remote_address failed when connecting to {address}")?;
+            let remote_address = match stream.remote_address() {
+                Ok(addr) => addr,
+                Err(err) => {
+                    log::debug!("remote_address failed when connecting to {address}: {err}");
+                    return Err(err);
+                }
+            };
             debug_assert_eq!(remote_address, address);
 
             Ok(stream)
@@ -117,9 +121,15 @@ impl TransportListener for TcpTransportListener {
             self.listeners.iter().map(|listener| listener.accept()).collect();
         let (stream, address) = tasks.select_next_some().await?;
 
-        let remote_address = stream
-            .remote_address()
-            .log_warn_pfx("remote_address failed when accepting connection from {address}")?;
+        let remote_address = match stream.remote_address() {
+            Ok(addr) => addr,
+            Err(err) => {
+                log::debug!(
+                    "remote_address failed when accepting connection from {address}: {err}"
+                );
+                return Err(err);
+            }
+        };
         debug_assert_eq!(remote_address, address);
 
         Ok((stream, address))
