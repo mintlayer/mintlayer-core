@@ -84,7 +84,6 @@ fn locator_distances() {
 }
 
 #[test]
-#[should_panic(expected = "Best block ID not initialized")]
 fn empty_chainstate_no_genesis() {
     utils::concurrency::model(|| {
         let chain_config = ChainConfigBuilder::new(ChainType::Mainnet)
@@ -105,8 +104,11 @@ fn empty_chainstate_no_genesis() {
             time_getter,
             None,
         );
-        // This panics
-        let _ = chainstate.query().unwrap().get_best_block_id();
+        // The best block ID is not initialized before the genesis is processed
+        assert_eq!(
+            chainstate.query().unwrap().get_best_block_id(),
+            Err(PropertyQueryError::BestBlockIdNotFound)
+        );
     })
 }
 

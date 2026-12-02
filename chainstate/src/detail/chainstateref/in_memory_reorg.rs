@@ -152,7 +152,9 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
                     GenBlockIndex::Block(block_index) => block_index,
                 };
 
-                let block = self.get_block_from_index(&cur_index)?.expect("Inconsistent DB");
+                let block = self.get_block_from_index(&cur_index)?.ok_or(
+                    InMemoryReorgError::BlockNotFound((*cur_index.block_id()).into()),
+                )?;
 
                 // Disconnect transactions
                 let cached_inputs = self
@@ -167,9 +169,7 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
 
                 flush_to_storage(&mut tx_verifier, cached_inputs)?;
 
-                next_gen_index_to_disconnect = self
-                    .get_previous_block_index(&cur_index)
-                    .expect("Previous block index retrieval failed");
+                next_gen_index_to_disconnect = self.get_previous_block_index(&cur_index)?;
 
                 let pos_db = PoSAccountingDB::new(&tx_verifier);
                 epoch_seal::update_epoch_data(
