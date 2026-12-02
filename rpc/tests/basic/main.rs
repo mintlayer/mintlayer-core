@@ -437,11 +437,17 @@ async fn bounded_subscription_is_capped_and_ends_for_slow_subscribers() -> anyho
         let mut got = 0u32;
         for expected in 1..=NUM_EVENTS {
             match sub.next().await {
-                Some(Ok(v)) => { assert_eq!(v, expected); got += 1; }
-                other => { let desc = match other { None => "None".to_string(), Some(Err(e)) => format!("Err({e})"), Some(Ok(_)) => "Ok".to_string() }; eprintln!("DEBUG phase A stopped at {got} with {desc}"); break; }
+                Some(Ok(v)) => {
+                    assert_eq!(v, expected);
+                    got += 1;
+                }
+                _ => break,
             }
         }
-        eprintln!("DEBUG phase A got {}", got);
+        assert_eq!(
+            got, NUM_EVENTS,
+            "the subscription ended before all events were received"
+        );
         assert!(
             sub.next().await.is_none(),
             "the subscription end was not observed"
