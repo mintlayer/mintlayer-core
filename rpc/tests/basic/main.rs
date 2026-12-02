@@ -141,13 +141,15 @@ impl SubsystemRpcServer for SubsystemRpcImpl {
 
 #[tokio::test]
 async fn method_list() -> anyhow::Result<()> {
-    const METHOD_LIST: [&str; 8] = [
+    const METHOD_LIST: [&str; 10] = [
         "method_list",
         "some_subsystem_add",
         "some_subsystem_convoluted",
         "some_subsystem_name",
+        "some_subsystem_subscribe_bounded",
         "some_subsystem_subscribe_ending",
         "some_subsystem_subscribe_squares",
+        "some_subsystem_unsubscribe_bounded",
         "some_subsystem_unsubscribe_ending",
         "some_subsystem_unsubscribe_squares",
     ];
