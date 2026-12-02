@@ -31,8 +31,8 @@ pub enum UtxosBlockUndoError {
     UndoAlreadyExistsForReward,
     #[error("Trying to take TxUndo for a tx `{0}` with a dependency")]
     TxUndoWithDependency(Id<Transaction>),
-    #[error("Data cannot change on multiple levels of the undo cache hierarchy")]
-    CacheInvariantViolation,
+    #[error("Data cannot change on multiple levels of the undo cache hierarchy: {0}")]
+    CacheInvariantViolation(String),
 }
 
 #[derive(Default, Debug, Clone, Eq, PartialEq, Encode, Decode)]

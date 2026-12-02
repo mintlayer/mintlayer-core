@@ -27,8 +27,8 @@ pub enum BlockUndoError {
     MissingTxUndo(Id<Transaction>),
     #[error("Attempted to insert a reward in undo that already exists")]
     UndoAlreadyExistsForReward,
-    #[error("Data cannot change on multiple levels of the undo cache hierarchy")]
-    CacheInvariantViolation,
+    #[error("Data cannot change on multiple levels of the undo cache hierarchy: {0}")]
+    CacheInvariantViolation(String),
 }
 
 #[derive(Default, Debug, Clone, Eq, PartialEq, Encode, Decode)]

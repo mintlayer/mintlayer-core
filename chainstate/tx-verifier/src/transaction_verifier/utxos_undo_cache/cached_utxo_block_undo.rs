@@ -229,7 +229,7 @@ impl CachedUtxosBlockUndo {
         // combine utxos
         other.tx_undos.into_iter().try_for_each(|(id, op)| {
             let result = combine(self.tx_undos.get(&id).cloned(), Some(op))
-                .map_err(|_| UtxosBlockUndoError::CacheInvariantViolation)?;
+                .map_err(|err| UtxosBlockUndoError::CacheInvariantViolation(err.to_string()))?;
             if let Some(result) = result {
                 self.tx_undos.insert(id, result);
             }
@@ -239,7 +239,7 @@ impl CachedUtxosBlockUndo {
         // combine dependencies
         other.child_parent_dependencies.into_iter().try_for_each(|(k, op)| {
             let result = combine(self.child_parent_dependencies.get(&k).cloned(), Some(op))
-                .map_err(|_| UtxosBlockUndoError::CacheInvariantViolation)?;
+                .map_err(|err| UtxosBlockUndoError::CacheInvariantViolation(err.to_string()))?;
             if let Some(result) = result {
                 self.child_parent_dependencies.insert(k, result);
             }
@@ -247,7 +247,7 @@ impl CachedUtxosBlockUndo {
         })?;
         other.parent_child_dependencies.into_iter().try_for_each(|(k, op)| {
             let result = combine(self.parent_child_dependencies.get(&k).cloned(), Some(op))
-                .map_err(|_| UtxosBlockUndoError::CacheInvariantViolation)?;
+                .map_err(|err| UtxosBlockUndoError::CacheInvariantViolation(err.to_string()))?;
             if let Some(result) = result {
                 self.parent_child_dependencies.insert(k, result);
             }

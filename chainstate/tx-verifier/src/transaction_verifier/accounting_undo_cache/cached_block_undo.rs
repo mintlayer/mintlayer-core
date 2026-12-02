@@ -149,7 +149,7 @@ impl<T: Debug + Eq + Clone> CachedBlockUndo<T> {
 
         other.tx_undos.into_iter().try_for_each(|(id, op)| {
             let result = combine(self.tx_undos.get(&id).cloned(), Some(op))
-                .map_err(|_| BlockUndoError::CacheInvariantViolation)?;
+                .map_err(|err| BlockUndoError::CacheInvariantViolation(err.to_string()))?;
             if let Some(result) = result {
                 self.tx_undos.insert(id, result);
             }

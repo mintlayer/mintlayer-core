@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use accounting::BlockUndoError;
 use chainstate_types::pos_randomness::PoSRandomnessError;
 use common::chain::IdCreationError;
 use consensus::{
@@ -25,6 +26,7 @@ use tx_verifier::{
         IOPolicyError, RewardDistributionError, error::SignatureDestinationGetterError,
     },
 };
+use utxo::UtxosBlockUndoError;
 
 use super::{
     BlockSizeError, CheckBlockError, CheckBlockTransactionsError, OrphanCheckError,
@@ -117,11 +119,11 @@ impl BanScore for ConnectTransactionError {
             ConnectTransactionError::InvariantErrorHeaderCouldNotBeLoadedFromHeight(_, _) => 100,
             ConnectTransactionError::BlockIndexCouldNotBeLoaded(_) => 100,
             ConnectTransactionError::TransactionVerifierError(err) => err.ban_score(),
-            ConnectTransactionError::UtxoBlockUndoError(_) => 100,
+            ConnectTransactionError::UtxoBlockUndoError(err) => err.ban_score(),
             ConnectTransactionError::BurnAmountSumError(_) => 100,
             ConnectTransactionError::AttemptToSpendBurnedAmount => 100,
             ConnectTransactionError::PoSAccountingError(err) => err.ban_score(),
-            ConnectTransactionError::AccountingBlockUndoError(_) => 100,
+            ConnectTransactionError::AccountingBlockUndoError(err) => err.ban_score(),
             ConnectTransactionError::SpendStakeError(_) => 100,
             ConnectTransactionError::StakerBalanceNotFound(_) => 0,
             ConnectTransactionError::UndoFetchFailure => 0,
@@ -279,11 +281,37 @@ impl BanScore for TransactionVerifierStorageError {
             TransactionVerifierStorageError::DuplicateBlockUndo(_) => 100,
             TransactionVerifierStorageError::TokensError(err) => err.ban_score(),
             TransactionVerifierStorageError::UtxoError(err) => err.ban_score(),
-            TransactionVerifierStorageError::UtxoBlockUndoError(_) => 100,
+            TransactionVerifierStorageError::UtxoBlockUndoError(err) => err.ban_score(),
             TransactionVerifierStorageError::PoSAccountingError(err) => err.ban_score(),
-            TransactionVerifierStorageError::AccountingBlockUndoError(_) => 100,
+            TransactionVerifierStorageError::AccountingBlockUndoError(err) => err.ban_score(),
             TransactionVerifierStorageError::TokensAccountingError(err) => err.ban_score(),
             TransactionVerifierStorageError::OrdersAccountingError(err) => err.ban_score(),
+        }
+    }
+}
+
+impl BanScore for UtxosBlockUndoError {
+    fn ban_score(&self) -> u32 {
+        match self {
+            // A violation of an invariant of the node's own undo cache is a local bug and
+            // must not discourage the counterparty
+            UtxosBlockUndoError::CacheInvariantViolation(_) => 0,
+            UtxosBlockUndoError::UndoAlreadyExists(_)
+            | UtxosBlockUndoError::UndoAlreadyExistsForReward
+            | UtxosBlockUndoError::TxUndoWithDependency(_) => 100,
+        }
+    }
+}
+
+impl BanScore for BlockUndoError {
+    fn ban_score(&self) -> u32 {
+        match self {
+            // A violation of an invariant of the node's own undo cache is a local bug and
+            // must not discourage the counterparty
+            BlockUndoError::CacheInvariantViolation(_) => 0,
+            BlockUndoError::UndoAlreadyExists(_)
+            | BlockUndoError::MissingTxUndo(_)
+            | BlockUndoError::UndoAlreadyExistsForReward => 100,
         }
     }
 }
