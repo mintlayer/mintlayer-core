@@ -103,6 +103,11 @@ impl TransactionalApiServerPostgresStorage {
         if let Some(password) = password {
             config.password(password);
         }
+        // Bound every statement a pooled session can run: the pool is small by design, and
+        // unauthenticated explorer endpoints feed it directly, so one pathological query must
+        // not pin a connection indefinitely. The timeout is per statement; the scanner's
+        // multi-statement batches are unaffected as long as each statement stays bounded.
+        config.options("--statement_timeout=60000");
 
         let manager = PostgresConnectionManager::new(config.clone(), NoTls);
         let pool = Pool::builder().max_size(max_connections).build(manager).await.map_err(|e| {

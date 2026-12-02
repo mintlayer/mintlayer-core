@@ -1841,6 +1841,11 @@ pub async fn pool_block_stats<T: ApiServerStorage>(
     Query(params): Query<TimeFilter>,
     State(state): State<ApiServerWebServerState<Arc<T>, Arc<impl TxSubmitClient>>>,
 ) -> Result<impl IntoResponse, ApiServerWebServerError> {
+    // The time range is fully caller-chosen; unbounded, the COUNT in
+    // `get_pool_block_stats` would scan the pool's entire per-block history (one row per PoS
+    // block). Clamp the derived height span so a single request stays bounded.
+    const POOL_BLOCK_STATS_MAX_RANGE: u64 = 100_000;
+
     let pool_id = Address::from_string(&state.chain_config, &pool_id)
         .map_err(|_| {
             ApiServerWebServerError::ClientError(ApiServerWebServerClientError::InvalidPoolId)
@@ -1862,6 +1867,14 @@ pub async fn pool_block_stats<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
+
+    // The time range is fully caller-chosen; unbounded, the COUNT in
+    // `get_pool_block_stats` would scan the pool's entire per-block history (one row per PoS
+    // block). Clamp the derived height span so a single request stays bounded.
+    let (from_height, to_height) = block_range;
+    let clamped_to =
+        u64::from(to_height).min(u64::from(from_height).saturating_add(POOL_BLOCK_STATS_MAX_RANGE));
+    let block_range = (from_height, BlockHeight::new(clamped_to));
 
     let pool_block_stats = tx
         .get_pool_block_stats(pool_id, block_range)

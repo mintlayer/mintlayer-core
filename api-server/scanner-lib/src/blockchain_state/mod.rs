@@ -974,7 +974,15 @@ impl BalanceAccumulator {
         db_tx: &mut T,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        for ((address, coin_or_token_id), delta) in std::mem::take(&mut self.address_deltas) {
+        // NFT ownership rows are keyed by (token_id, height) and last-write-wins, so within one
+        // block the winner would otherwise be whichever address the BTreeMap iteration reaches
+        // last. Apply spend-side (negative) deltas before receive-side (non-negative) deltas so
+        // a transfer ends on the receiver's balance write; a burn (decrease only) still ends on
+        // the zeroed row. Stable sort keeps the (address, token) order inside each pass.
+        let mut address_deltas: Vec<_> =
+            std::mem::take(&mut self.address_deltas).into_iter().collect();
+        address_deltas.sort_by_key(|(_, delta)| *delta >= 0);
+        for ((address, coin_or_token_id), delta) in address_deltas {
             let current = match self.address_current.get(&(address.clone(), coin_or_token_id)) {
                 Some(value) => *value,
                 None => {
