@@ -588,6 +588,108 @@ async fn get_all_txs_in_insertion_order(#[case] seed: Seed) {
     assert_eq!(actual_txs, expected_txs);
 }
 
+// Check that `get_in_insertion_order` respects the page size and the cursor: pages
+// concatenate to the full insertion order, a page size larger than the pool returns
+// everything at once, and a cursor transaction that is not in the pool yields an
+// empty page.
+#[rstest]
+#[case(Seed::from_entropy())]
+#[trace]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_txs_in_insertion_order_is_paged(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let tx_count = rng.random_range(50..100);
+    let genesis_txo_amount = Amount::from_atoms(1_000_000_000);
+
+    let genesis_txos = (0..tx_count)
+        .map(|_| {
+            TxOutput::Transfer(
+                OutputValue::Coin(genesis_txo_amount),
+                Destination::AnyoneCanSpend,
+            )
+        })
+        .collect();
+
+    let time_getter =
+        BasicTestTimeGetter::with_secs_since_epoch(rng.random_range(100_000_000..100_000_000_000))
+            .get_time_getter();
+    let genesis = Genesis::new(
+        "test".into(),
+        BlockTimestamp::from_time(time_getter.get_time()),
+        genesis_txos,
+    );
+
+    let chain_config =
+        chain::config::create_unit_test_config_builder().genesis_custom(genesis).build();
+    let genesis_id = chain_config.genesis_block_id();
+
+    let tf = TestFramework::builder(&mut rng)
+        .with_chain_config(chain_config)
+        .with_time_getter(time_getter.clone())
+        .build();
+    let mempool_config = MempoolConfig {
+        min_tx_relay_fee_rate: FeeRate::from_amount_per_kb(Amount::ZERO).into(),
+        ..Default::default()
+    };
+    let mut mempool = setup_with_chainstate_generic(tf.chainstate(), mempool_config, time_getter);
+
+    let mut expected_txs = Vec::new();
+
+    for i in 0..tx_count {
+        let genesis_outpoint = UtxoOutPoint::new(genesis_id.into(), i);
+        let fee = Amount::from_atoms(rng.random_range(10..10_000_000));
+        let tx = TransactionBuilder::new()
+            .add_input(genesis_outpoint.into(), empty_witness(&mut rng))
+            .add_output(TxOutput::Transfer(
+                OutputValue::Coin((genesis_txo_amount - fee).unwrap()),
+                Destination::AnyoneCanSpend,
+            ))
+            .build();
+
+        expected_txs.push(tx.clone());
+
+        mempool.add_transaction_test(tx).unwrap().assert_in_mempool();
+    }
+
+    let page_size = rng.random_range(10..30);
+
+    let mut paged_txs = Vec::new();
+    let mut after = None;
+    loop {
+        let page = mempool.get_in_insertion_order(after.as_ref(), page_size);
+        assert!(page.len() <= page_size);
+        let end_reached = page.len() < page_size;
+        let last_tx_id = page.last().map(|tx| tx.transaction().get_id());
+        paged_txs.extend(page);
+        if end_reached {
+            break;
+        }
+        after = Some(last_tx_id.expect("a full page is never empty"));
+    }
+    assert_eq!(paged_txs, expected_txs);
+
+    // A page size larger than the pool returns everything in one page.
+    let all_txs = mempool.get_in_insertion_order(None, (tx_count * 2).try_into().unwrap());
+    assert_eq!(all_txs, expected_txs);
+
+    // A cursor transaction that is not in the pool yields an empty page, so a paging
+    // client stops instead of restarting from the beginning.
+    let missing_tx_id = TransactionBuilder::new()
+        .add_input(
+            UtxoOutPoint::new(genesis_id.into(), tx_count).into(),
+            empty_witness(&mut rng),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(genesis_txo_amount),
+            Destination::AnyoneCanSpend,
+        ))
+        .build()
+        .transaction()
+        .get_id();
+    assert!(mempool.get_in_insertion_order(Some(&missing_tx_id), page_size).is_empty());
+}
+
 // The Trusted trust policy (documented as a mempool policy-check bypass) is not
 // implemented; a transaction submitted with it must be rejected with a typed error at the
 // mempool boundary instead of silently going through the standard checks.

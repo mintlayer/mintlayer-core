@@ -48,6 +48,16 @@ pub trait MempoolInterface: Send + Sync {
     /// Get all transactions from mempool, in the insertion order.
     fn get_all_in_insertion_order(&self) -> Vec<SignedTransaction>;
 
+    /// Get up to `max_count` transactions from mempool, in the insertion order,
+    /// starting strictly after `after` (from the beginning when `after` is `None`).
+    /// A cursor transaction that is no longer in the mempool yields an empty page,
+    /// which lets a paging client stop instead of restarting from the beginning.
+    fn get_transactions_in_insertion_order(
+        &self,
+        after: Option<&Id<Transaction>>,
+        max_count: usize,
+    ) -> Vec<SignedTransaction>;
+
     /// Get a specific transaction from the main mempool (non-orphan)
     fn transaction(&self, id: &Id<Transaction>) -> Option<SignedTransaction>;
 

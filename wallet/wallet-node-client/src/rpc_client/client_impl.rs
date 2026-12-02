@@ -30,12 +30,13 @@ use common::{
         RpcOrderInfo, SignedTransaction, Transaction, TxOutput, UtxoOutPoint,
         tokens::{RPCTokenInfo, TokenId},
     },
+    primitives::Idable,
     primitives::{Amount, BlockHeight, Id, time::Time},
 };
 use consensus::GenerateBlockInputData;
 use crypto::ephemeral_e2e::EndToEndPublicKey;
 use mempool::{
-    FeeRate, MempoolConfig, rpc::MempoolRpcClient, rpc_event::RpcEvent,
+    FeeRate, MempoolConfig, rpc, rpc::MempoolRpcClient, rpc_event::RpcEvent,
     tx_accumulator::PackingStrategy, tx_options::TxOptionsOverrides,
 };
 use p2p::{
@@ -429,10 +430,30 @@ impl NodeInterface for NodeRpcClient {
     }
 
     async fn mempool_get_transactions(&self) -> Result<Vec<SignedTransaction>, Self::Error> {
-        MempoolRpcClient::get_all_transactions_in_insertion_order(&*self.rpc_client)
+        // The node bounds the response of `mempool.transactions`, so the (re)scan pages
+        // through the pool with the largest page the node accepts instead of expecting
+        // one unbounded response. A page shorter than the requested count - or an empty
+        // page for a cursor transaction that has left the pool - ends the scan.
+        let mut txs = Vec::new();
+        let mut after = None;
+        loop {
+            let page = MempoolRpcClient::get_all_transactions_in_insertion_order(
+                &*self.rpc_client,
+                Some(rpc::MAX_COUNT),
+                after.clone(),
+            )
             .await
-            .map_err(NodeRpcError::ResponseError)
-            .map(|txs| txs.into_iter().map(|tx| tx.take()).collect())
+            .map_err(NodeRpcError::ResponseError)?;
+
+            let end_reached = page.len() < rpc::MAX_COUNT;
+            let last_tx_id = page.last().map(|tx| tx.as_ref().transaction().get_id());
+            txs.extend(page.into_iter().map(|tx| tx.take()));
+
+            if end_reached {
+                return Ok(txs);
+            }
+            after = Some(last_tx_id.expect("a full page is never empty"));
+        }
     }
 
     async fn mempool_subscribe_to_events(&self) -> Result<MempoolEvents, Self::Error> {

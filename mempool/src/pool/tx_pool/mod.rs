@@ -173,7 +173,31 @@ impl<M> TxPool<M> {
     }
 
     pub fn get_all_in_insertion_order(&self) -> Vec<SignedTransaction> {
-        self.store.txs_iter_in_insertion_order().cloned().collect()
+        self.store.txs_iter_in_insertion_order(None).cloned().collect()
+    }
+
+    /// Return up to `max_count` transactions in the insertion order, starting strictly
+    /// after `after` (from the beginning when `after` is `None`). The transactions are
+    /// cloned page by page, so a single page of a large pool never clones the whole
+    /// pool. A cursor transaction that is no longer in the pool yields an empty page,
+    /// which lets a paging client stop instead of restarting from the beginning.
+    pub fn get_in_insertion_order(
+        &self,
+        after: Option<&Id<Transaction>>,
+        max_count: usize,
+    ) -> Vec<SignedTransaction> {
+        let after_seq_no = match after {
+            Some(tx_id) => match self.store.seq_no_of_tx(tx_id) {
+                Some(seq_no) => Some(seq_no),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
+        self.store
+            .txs_iter_in_insertion_order(after_seq_no)
+            .take(max_count)
+            .cloned()
+            .collect()
     }
 
     pub fn get_all_by_descendant_score(&self) -> Vec<SignedTransaction> {

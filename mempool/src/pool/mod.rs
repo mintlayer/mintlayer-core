@@ -263,6 +263,20 @@ impl<M> Mempool<M> {
         }
     }
 
+    /// Return up to `max_count` transactions in the insertion order, starting strictly
+    /// after `after` (from the beginning when `after` is `None`); see the
+    /// tx-pool method for the page and the cursor semantics.
+    pub fn get_in_insertion_order(
+        &self,
+        after: Option<&Id<Transaction>>,
+        max_count: usize,
+    ) -> Vec<SignedTransaction> {
+        match &self.0 {
+            MempoolState::InIbd(_) => Vec::new(),
+            MempoolState::AfterIbd(state) => state.tx_pool.get_in_insertion_order(after, max_count),
+        }
+    }
+
     pub fn get_all_by_descendant_score(&self) -> Vec<SignedTransaction> {
         match &self.0 {
             MempoolState::InIbd(_) => Vec::new(),

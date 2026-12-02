@@ -29,6 +29,15 @@ use crate::{FeeRate, MempoolMaxSize, RpcMempoolConfig, TxStatus, rpc_event::RpcE
 
 use rpc::RpcResult;
 
+/// The number of transactions returned by `mempool.transactions` when `max_count` is
+/// omitted.
+pub const DEFAULT_MAX_COUNT: usize = 1000;
+
+/// The hard cap on a single `mempool.transactions` response, so one call can never make
+/// the mempool event loop clone (and the RPC task encode) an arbitrary part of the pool:
+/// a client that needs more than this pages through the pool with the `after` cursor.
+pub const MAX_COUNT: usize = 5000;
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rpc::description::HasValueHint)]
 pub struct GetTxResponse {
     pub id: Id<Transaction>,
@@ -56,12 +65,26 @@ trait MempoolRpc {
     #[method(name = "get_transaction")]
     async fn get_transaction(&self, tx_id: Id<Transaction>) -> RpcResult<Option<GetTxResponse>>;
 
-    /// Get all mempool transactions, in the insertion order.
+    /// Get mempool transactions in the insertion order, up to `max_count` of them,
+    /// starting strictly after the transaction `after` (or from the beginning when
+    /// `after` is `None`).
+    ///
+    /// The response is bounded so that a single call cannot make the mempool clone and
+    /// encode an arbitrary part of the pool on its event loop: when `max_count` is
+    /// `None`, up to `mempool::rpc::DEFAULT_MAX_COUNT` transactions are returned, and a
+    /// `max_count` above `mempool::rpc::MAX_COUNT` is treated as that cap.
+    ///
+    /// A client that needs the whole pool pages through it: each page starts at the last
+    /// transaction of the previous page, and a page that comes back shorter than the
+    /// requested count - in particular an empty page for a cursor transaction that has
+    /// since left the pool - means the end has been reached.
     ///
     /// Note that this call may be expensive.
     #[method(name = "transactions")]
     async fn get_all_transactions_in_insertion_order(
         &self,
+        max_count: Option<usize>,
+        after: Option<Id<Transaction>>,
     ) -> RpcResult<Vec<HexEncoded<SignedTransaction>>>;
 
     /// Submit a transaction to the mempool.
@@ -136,13 +159,19 @@ impl MempoolRpcServer for super::MempoolHandle {
 
     async fn get_all_transactions_in_insertion_order(
         &self,
+        max_count: Option<usize>,
+        after: Option<Id<Transaction>>,
     ) -> rpc::RpcResult<Vec<HexEncoded<SignedTransaction>>> {
-        rpc::handle_result(
-            self.call(move |this| -> Vec<HexEncoded<SignedTransaction>> {
-                this.get_all_in_insertion_order().into_iter().map(HexEncoded::new).collect()
+        let max_count = max_count.unwrap_or(DEFAULT_MAX_COUNT).min(MAX_COUNT);
+        let txs: Vec<SignedTransaction> = rpc::handle_result(
+            self.call(move |this| -> Vec<SignedTransaction> {
+                this.get_transactions_in_insertion_order(after.as_ref(), max_count)
             })
             .await,
-        )
+        )?;
+        // Note: the hex encoding runs on the RPC task; the mempool event loop only
+        // clones the requested page of transactions.
+        Ok(txs.into_iter().map(HexEncoded::new).collect())
     }
 
     async fn get_transaction(
