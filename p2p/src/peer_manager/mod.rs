@@ -133,6 +133,9 @@ const PING_REQUESTS_BAN_SCORE: u32 = 20;
 /// To how many peers resend received address
 const PEER_ADDRESS_RESEND_COUNT: usize = 2;
 
+/// Maximum per-tick catch-up iterations when resending local addresses.
+const MAX_RESEND_OWN_ADDRESS_PER_TICK: usize = 128;
+
 // Use the same parameters as Bitcoin Core (last 5000 addresses)
 const PEER_ADDRESSES_ROLLING_BLOOM_FILTER_SIZE: usize = 5000;
 const PEER_ADDRESSES_ROLLING_BLOOM_FPP: f64 = 0.001;
@@ -2664,7 +2667,6 @@ where
                 }
 
                 // Cap per-tick address resend catch-up after large forward clock steps.
-                const MAX_RESEND_OWN_ADDRESS_PER_TICK: usize = 128;
                 let mut resends = 0;
                 while next_time_resend_own_address <= now {
                     self.resend_own_address_randomly();
