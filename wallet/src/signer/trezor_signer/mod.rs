@@ -15,7 +15,8 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -116,6 +117,11 @@ use super::{Signer, SignerError, SignerProvider, SignerResult, utils::is_htlc_ut
 
 const REQUIRED_FIRMWARE_MAJOR_VERSION: u32 = 1;
 
+/// The longest wait for a device operation before it is abandoned with an error.
+/// Deliberately generous: an operation that requires user interaction with the
+/// device is slow even when everything works.
+const DEVICE_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FoundDevice {
     pub device_name: String,
@@ -177,6 +183,10 @@ pub enum TrezorError {
         "The file being loaded corresponds to the connected hardware wallet, but public keys are different. Maybe a wrong passphrase was entered?"
     )]
     HardwareWalletDifferentPassphrase,
+    #[error("Timed out waiting for the Trezor device")]
+    DeviceOperationTimeout,
+    #[error("Another operation on the Trezor device is still in progress")]
+    DeviceBusy,
     #[error("Missing hardware wallet data in database")]
     MissingHardwareWalletData,
     #[error("Firmware prerelease id parse error: {0}")]
@@ -239,7 +249,7 @@ impl TrezorSigner {
         db_tx: &mut impl WalletStorageReadLocked,
         key_chain: &impl AccountKeyChains,
     ) -> SignerResult<()> {
-        let mut client = self.client.lock().expect("poisoned lock");
+        let mut client = try_lock_client(&self.client)?;
 
         match client.init_device(Some(self.session_id.clone())) {
             Ok(_) => Ok(()),
@@ -269,21 +279,47 @@ impl TrezorSigner {
 
     /// Attempts to perform an operation on the Trezor client.
     ///
+    /// The device client is synchronous, so the operation runs on the blocking
+    /// thread pool bounded by `DEVICE_OPERATION_TIMEOUT`: a stuck or disconnected
+    /// device reports a typed error instead of blocking the wallet task forever.
+    ///
     /// If the operation fails due to an USB error (which may indicate a lost connection to the device),
     /// the function will attempt to reconnect to the Trezor device once before returning an error.
-    fn perform_trezor_operation<F, R>(
+    async fn perform_trezor_operation<F, R>(
         &mut self,
         operation: F,
         db_tx: &mut impl WalletStorageReadLocked,
         key_chain: &impl AccountKeyChains,
     ) -> SignerResult<R>
     where
-        F: Fn(&mut Trezor) -> Result<R, trezor_client::Error>,
+        F: Fn(&mut Trezor) -> Result<R, trezor_client::Error> + Send + 'static,
+        R: Send + 'static,
     {
         self.check_session(db_tx, key_chain)?;
 
-        let mut client = self.client.lock().expect("poisoned lock");
-        operation(&mut client).map_err(|e| TrezorError::DeviceError(e.to_string()).into())
+        let client = Arc::clone(&self.client);
+        let operation = tokio::time::timeout(
+            DEVICE_OPERATION_TIMEOUT,
+            utils::tokio_spawn_blocking(
+                move || -> Result<R, SignerError> {
+                    let mut client = try_lock_client(&client)?;
+                    operation(&mut client)
+                        .map_err(|e| TrezorError::DeviceError(e.to_string()).into())
+                },
+                "Trezor device operation",
+            ),
+        )
+        .await;
+
+        match operation {
+            // The inner result is the operation outcome: a device error or a busy lock.
+            Ok(Ok(result)) => result,
+            Ok(Err(join_error)) => Err(TrezorError::DeviceError(join_error.to_string()).into()),
+            // Note: the abandoned operation keeps running and holds the client lock
+            // until the device releases it; further attempts report the device as busy
+            // rather than blocking the wallet task on it.
+            Err(_elapsed) => Err(TrezorError::DeviceOperationTimeout.into()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -466,6 +502,17 @@ impl TrezorSigner {
     }
 }
 
+/// Lock the device client without waiting: a previous operation that timed out may
+/// still hold the lock on the blocking thread pool, and the caller must get a typed
+/// error instead of blocking the wallet task on a stuck device.
+fn try_lock_client(client: &Arc<Mutex<Trezor>>) -> SignerResult<MutexGuard<'_, Trezor>> {
+    match client.try_lock() {
+        Ok(client) => Ok(client),
+        Err(TryLockError::WouldBlock) => Err(TrezorError::DeviceBusy.into()),
+        Err(TryLockError::Poisoned(_)) => panic!("poisoned lock"),
+    }
+}
+
 fn find_trezor_device_from_db(
     db_tx: &impl WalletStorageReadLocked,
     selected_device_id: Option<String>,
@@ -528,19 +575,21 @@ impl Signer for TrezorSigner {
             }
         };
 
-        let new_signatures = self.perform_trezor_operation(
-            move |client| {
-                client.mintlayer_sign_tx(
-                    chain_type,
-                    inputs.clone(),
-                    outputs.clone(),
-                    utxos.clone(),
-                    input_commitment_version,
-                )
-            },
-            &mut db_tx,
-            key_chain,
-        )?;
+        let new_signatures = self
+            .perform_trezor_operation(
+                move |client| {
+                    client.mintlayer_sign_tx(
+                        chain_type,
+                        inputs.clone(),
+                        outputs.clone(),
+                        utxos.clone(),
+                        input_commitment_version,
+                    )
+                },
+                &mut db_tx,
+                key_chain,
+            )
+            .await?;
 
         let input_commitments =
             ptx.make_sighash_input_commitments_at_height(&self.chain_config, block_height)?;
@@ -769,19 +818,22 @@ impl Signer for TrezorSigner {
                 };
 
                 let chain_type = to_trezor_chain_type(&self.chain_config);
+                let message = message.to_vec();
 
-                let sig = self.perform_trezor_operation(
-                    move |client| {
-                        client.mintlayer_sign_message(
-                            chain_type,
-                            address_n.clone(),
-                            addr_type,
-                            message.to_vec(),
-                        )
-                    },
-                    &mut db_tx,
-                    key_chain,
-                )?;
+                let sig = self
+                    .perform_trezor_operation(
+                        move |client| {
+                            client.mintlayer_sign_message(
+                                chain_type,
+                                address_n.clone(),
+                                addr_type,
+                                message.clone(),
+                            )
+                        },
+                        &mut db_tx,
+                        key_chain,
+                    )
+                    .await?;
 
                 arbitrary_message_signature_from_raw_sig(&sig, destination.into(), xpub)
             }
@@ -1873,3 +1925,61 @@ mod tests;
 #[cfg(feature = "enable-trezor-device-tests")]
 #[cfg(test)]
 pub mod test_utils;
+
+#[cfg(test)]
+mod lock_tests {
+    use trezor_client::transport::error::Error as TransportError;
+    use trezor_client::transport::{ProtoMessage, Transport};
+
+    use super::*;
+
+    /// A transport that never talks to a device; enough to construct a client for
+    /// the locking tests without any hardware.
+    #[derive(Debug)]
+    struct NoTransport;
+
+    impl Transport for NoTransport {
+        fn session_begin(&mut self) -> Result<(), TransportError> {
+            Err(TransportError::DeviceReadTimeout)
+        }
+
+        fn session_end(&mut self) -> Result<(), TransportError> {
+            Err(TransportError::DeviceReadTimeout)
+        }
+
+        fn write_message(&mut self, _message: ProtoMessage) -> Result<(), TransportError> {
+            Err(TransportError::DeviceReadTimeout)
+        }
+
+        fn read_message(&mut self) -> Result<ProtoMessage, TransportError> {
+            Err(TransportError::DeviceReadTimeout)
+        }
+    }
+
+    fn test_client() -> Arc<Mutex<Trezor>> {
+        Arc::new(Mutex::new(trezor_client::client::trezor_with_transport(
+            trezor_client::Model::TrezorEmulator,
+            Box::new(NoTransport),
+        )))
+    }
+
+    #[test]
+    fn an_idle_client_is_locked_immediately() {
+        let client = test_client();
+        assert!(try_lock_client(&client).is_ok());
+    }
+
+    #[test]
+    fn a_busy_client_is_reported_as_busy_instead_of_blocking() {
+        let client = test_client();
+
+        // A timed-out device operation may keep holding the lock on the blocking
+        // thread pool; a further attempt must fail with a typed error rather than
+        // block the wallet task.
+        let _locked = client.lock().unwrap();
+        assert!(matches!(
+            try_lock_client(&client),
+            Err(SignerError::TrezorError(TrezorError::DeviceBusy))
+        ));
+    }
+}

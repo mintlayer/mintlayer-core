@@ -43,6 +43,7 @@ tokio = { workspace = true, default-features = false, features = [
   "macros",
   "rt",
   "sync",
+  "time",
 ] }
 trezor-client = { workspace = true, optional = true }
 ledger-lib = { workspace = true, optional = true }
