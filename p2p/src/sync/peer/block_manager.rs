@@ -56,7 +56,7 @@ use crate::{
         peer_activity::PeerActivity,
         peer_common::{
             choose_peers_best_block_by_block_ids, choose_peers_best_block_by_block_indices,
-            handle_message_processing_result,
+            disconnect_peer_on_task_failure, handle_message_processing_result,
         },
         sync_status::PeerBlockSyncStatus,
     },
@@ -266,11 +266,12 @@ where
         match self.main_loop().await {
             // The unexpected "channel closed" error will be handled by the sync manager.
             Ok(()) | Err(P2pError::ChannelClosed) => {}
-            // An unexpected error must never abort the whole node: the peer task just
-            // ends and the peer is disconnected, so the counterparty can be re-queried
-            // from another peer later.
+            // An unexpected error must never abort the whole node: the peer task just ends
+            // and the peer manager is explicitly asked to disconnect the peer, so the
+            // counterparty can be re-queried from another peer later.
             Err(e) => {
                 log::error!("{} peer task failed: {e:?}", self.id());
+                disconnect_peer_on_task_failure(&self.peer_mgr_event_sender, self.id(), &e).await;
             }
         }
     }

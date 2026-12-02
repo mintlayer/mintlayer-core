@@ -47,7 +47,9 @@ use crate::{
     sync::{
         BoxedObserver,
         chainstate_handle::ChainstateHandle,
-        peer_common::{KnownTransactions, handle_message_processing_result},
+        peer_common::{
+            KnownTransactions, disconnect_peer_on_task_failure, handle_message_processing_result,
+        },
     },
     types::peer_id::PeerId,
     types::socket_address::SocketAddress,
@@ -461,11 +463,12 @@ where
         match self.main_loop().await {
             // The unexpected "channel closed" error will be handled by the sync manager.
             Ok(()) | Err(P2pError::ChannelClosed) => {}
-            // An unexpected error must never abort the whole node: the peer task just
-            // ends and the peer is disconnected, so the counterparty can be re-queried
-            // from another peer later.
+            // An unexpected error must never abort the whole node: the peer task just ends
+            // and the peer manager is explicitly asked to disconnect the peer, so the
+            // counterparty can be re-queried from another peer later.
             Err(e) => {
                 log::error!("{} peer task failed: {e:?}", self.id());
+                disconnect_peer_on_task_failure(&self.peer_mgr_event_sender, self.id(), &e).await;
             }
         }
     }
