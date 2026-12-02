@@ -416,10 +416,18 @@ impl UtxoLock {
             OutputTimeLock::UntilTime(time) => UtxoLock::UntilTime(time),
             OutputTimeLock::UntilHeight(height) => UtxoLock::UntilHeight(height),
             OutputTimeLock::ForSeconds(time) => {
-                UtxoLock::UntilTime(block_timestamp.add_int_seconds(time).expect("no overflow"))
+                // Consensus-valid inputs may carry unbounded lock durations; saturate to
+                // the maximum instead of aborting (locked effectively forever).
+                UtxoLock::UntilTime(
+                    block_timestamp.add_int_seconds(time).unwrap_or(BlockTimestamp::max()),
+                )
             }
             OutputTimeLock::ForBlockCount(height) => {
-                UtxoLock::UntilHeight(block_height.checked_add(height).expect("no overflow"))
+                // Consensus-valid inputs may carry unbounded lock durations; saturate to
+                // the maximum instead of aborting (locked effectively forever).
+                UtxoLock::UntilHeight(
+                    block_height.checked_add(height).unwrap_or(BlockHeight::max()),
+                )
             }
         }
     }
@@ -1423,5 +1431,31 @@ mod tests {
             .decrease_delegation_balance(Amount::from_atoms(1))
             .expect_err("underflow must be an error");
         assert!(matches!(err, PosError::DelegationBalanceSubtractionError));
+    }
+
+    /// Consensus-valid inputs may carry unbounded lock durations, so an
+    /// overflowing lock must saturate to the type maximum (locked effectively
+    /// forever) instead of panicking.
+    #[test]
+    fn utxo_lock_from_output_lock_saturates_on_overflow() {
+        let block_timestamp = BlockTimestamp::from_int_seconds(1);
+        let block_height = BlockHeight::new(1);
+
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::ForSeconds(u64::MAX),
+                block_timestamp,
+                block_height,
+            ),
+            UtxoLock::UntilTime(BlockTimestamp::max()),
+        );
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::ForBlockCount(u64::MAX),
+                block_timestamp,
+                block_height,
+            ),
+            UtxoLock::UntilHeight(BlockHeight::max()),
+        );
     }
 }
