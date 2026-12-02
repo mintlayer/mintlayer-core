@@ -467,7 +467,7 @@ impl NodeInterface for NodeRpcClient {
             let page = MempoolRpcClient::get_all_transactions_in_insertion_order(
                 &*self.rpc_client,
                 Some(rpc::MAX_COUNT),
-                after.clone(),
+                after,
             )
             .await;
 

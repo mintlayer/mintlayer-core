@@ -814,9 +814,9 @@ async fn sync_across_a_gap_wider_than_the_fetch_cap_converges(#[case] seed: Seed
     let tip_height = merged_group_height + 10;
     {
         let mut tf = node.tf.lock().unwrap();
-        let mut parent = chain_config.genesis_block_id();
         let t0 = std::time::Instant::now();
-        parent = tf.create_chain_with_empty_blocks(&parent, tip_height, &mut rng).unwrap();
+        tf.create_chain_with_empty_blocks(&chain_config.genesis_block_id(), tip_height, &mut rng)
+            .unwrap();
         log::info!("{tip_height} empty blocks took {:?}", t0.elapsed());
     }
 
