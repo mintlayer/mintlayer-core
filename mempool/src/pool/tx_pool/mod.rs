@@ -552,8 +552,10 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
             let new = !inputs_spent_by_conflicts.contains(input);
             unconfirmed && new
         });
+        // BIP125 rule 2: a replacement must not spend any new unconfirmed output; spending one
+        // is the pinning-enabling pattern this rule exists to prevent.
         ensure!(
-            spends_new_unconfirmed,
+            !spends_new_unconfirmed,
             MempoolConflictError::SpendsNewUnconfirmed,
         );
         Ok(())

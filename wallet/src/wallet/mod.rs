@@ -202,6 +202,8 @@ pub enum WalletError {
     UnknownPoolId(PoolId),
     #[error("Cannot find UTXO {0:?}")]
     CannotFindUtxo(UtxoOutPoint),
+    #[error("The partially signed transaction's input UTXO does not match the node's UTXO: {0:?}")]
+    PartiallySignedTransactionUtxoMismatch(UtxoOutPoint),
     #[error("Selected UTXO {0:?} is already consumed")]
     ConsumedUtxo(UtxoOutPoint),
     #[error("Selected UTXO {0:?} is still locked")]

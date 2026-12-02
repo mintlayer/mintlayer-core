@@ -83,6 +83,8 @@ trezor = [
   "wallet-types/trezor"
 ]
 enable-trezor-device-tests = ["trezor"]
+# The emulator must never answer a production device search; enable only for local development.
+trezor-emulator = ["trezor"]
 
 ledger = [
   "dep:ledger-lib",

@@ -1827,7 +1827,10 @@ fn find_trezor_device(
         .into_iter()
         .filter(|device| {
             // Note: we don't support `Model::TrezorLegacy` AKA Trezor Model One.
-            device.model == Model::Trezor || device.model == Model::TrezorEmulator
+            device.model == Model::Trezor
+                // The emulator is only accepted when explicitly enabled: it must never answer
+                // a production device search.
+                || (cfg!(feature = "trezor-emulator") && device.model == Model::TrezorEmulator)
         })
         .filter_map(|d| {
             d.connect().ok().and_then(|mut c| {
@@ -2115,6 +2118,9 @@ mod lock_tests {
     }
 
     #[tokio::test]
+    // Holding the lock across the await is the point of this test: it simulates a timed-out
+    // device operation that kept the client locked while the bounded operation runs.
+    #[allow(clippy::await_holding_lock)]
     async fn a_busy_client_is_reported_as_busy_by_the_bounded_operation() {
         let client = test_client();
 
@@ -2123,7 +2129,8 @@ mod lock_tests {
         let _locked = client.lock().unwrap();
         let client_for_operation = Arc::clone(&client);
         let result = run_device_operation(move || -> Result<(), SignerError> {
-            try_lock_client(&client_for_operation)?;
+            // The guard, if acquired, is dropped when the closure ends; acquiring is the assertion.
+            let _acquired_guard = try_lock_client(&client_for_operation)?;
             Ok(())
         })
         .await;
@@ -2162,6 +2169,9 @@ mod lock_tests {
     }
 
     #[tokio::test]
+    // Holding the lock across the await is the point of this test: it simulates a timed-out
+    // device operation that kept the client locked while the bounded fetch runs.
+    #[allow(clippy::await_holding_lock)]
     async fn a_busy_provider_client_is_reported_as_busy_by_the_bounded_provider_fetch() {
         // A timed-out device operation may keep holding the client lock; the bounded
         // provider fetch must report the busy lock as a typed error rather than block

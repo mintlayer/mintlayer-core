@@ -1500,7 +1500,34 @@ where
         ControllerError<T>,
     > {
         let ptx = match tx {
-            TransactionToSign::Partial(ptx) => ptx,
+            TransactionToSign::Partial(ptx) => {
+                // The caller supplies the UTXO payloads a hardware wallet displays and that
+                // commit into the sighash. Cross-check every one against the node so a crafted
+                // PTX cannot put attacker-authored values onto the device: theft is already
+                // blocked on-chain by the sighash commitments, but a mismatch means the signed
+                // transaction is invalid regardless, so fail closed before signing.
+                for (input, input_utxo) in ptx.tx().inputs().iter().zip(ptx.input_utxos()) {
+                    // Account-command inputs carry no UTXO payload to cross-check.
+                    let Some(outpoint) = input.utxo_outpoint().cloned() else {
+                        continue;
+                    };
+                    let node_utxo = self
+                        .rpc_client
+                        .get_utxo(outpoint.clone())
+                        .await
+                        .map_err(ControllerError::NodeCallError)?
+                        .ok_or(ControllerError::WalletError(WalletError::CannotFindUtxo(
+                            outpoint.clone(),
+                        )))?;
+                    ensure!(
+                        input_utxo.as_ref() == Some(&node_utxo),
+                        ControllerError::WalletError(
+                            WalletError::PartiallySignedTransactionUtxoMismatch(outpoint)
+                        )
+                    );
+                }
+                ptx
+            }
             TransactionToSign::Tx(tx) => {
                 tx_to_partially_signed_tx(&self.rpc_client, self.wallet, tx, None).await?
             }
