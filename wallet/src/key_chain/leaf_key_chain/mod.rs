@@ -201,7 +201,11 @@ impl LeafKeySoftChain {
 
         let index = ChildNumber::from_normal(new_issued_index);
 
-        let address = self.addresses.get(&index).expect("The address should be derived").clone();
+        let address = self
+            .addresses
+            .get(&index)
+            .ok_or(KeyChainError::MissingDatabaseProperty("derived address"))?
+            .clone();
 
         if self.last_used() == self.last_issued() {
             logging::log::debug!(
@@ -230,7 +234,11 @@ impl LeafKeySoftChain {
 
         let index = ChildNumber::from_normal(new_issued_index);
 
-        let address = self.addresses.get(&index).expect("The address should be derived").clone();
+        let address = self
+            .addresses
+            .get(&index)
+            .ok_or(KeyChainError::MissingDatabaseProperty("derived address"))?
+            .clone();
 
         logging::log::debug!(
             "new address: {}, index: {}, purpose {:?}",
@@ -282,7 +290,8 @@ impl LeafKeySoftChain {
         let lookahead_exceeded = match self.last_used() {
             None => new_index_to_issue.into_u32() >= lookahead_size,
             Some(last_used_index) => {
-                new_index_to_issue.into_u32() > last_used_index.into_u32() + lookahead_size
+                new_index_to_issue.into_u32()
+                    > last_used_index.into_u32().saturating_add(lookahead_size)
             }
         };
 
@@ -364,12 +373,14 @@ impl LeafKeySoftChain {
         // Find how many keys to derive
         let starting_index = match self.get_last_derived_index() {
             None => 0,
-            Some(last_derived_index) => last_derived_index.get_index().into_u32() + 1,
+            Some(last_derived_index) => last_derived_index.get_index().into_u32().saturating_add(1),
         };
 
         let up_to_index = match self.last_used() {
             None => lookahead_size,
-            Some(last_used) => last_used.into_u32() + lookahead_size + 1,
+            Some(last_used) => {
+                last_used.into_u32().saturating_add(lookahead_size).saturating_add(1)
+            }
         };
 
         // Derive the needed keys (the loop can be )
@@ -504,4 +515,28 @@ impl LeafKeySoftChain {
     }
 }
 
-// TODO: tests
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::chain::config::create_unit_test_config;
+    use crypto::key::extended::{ExtendedKeyKind, ExtendedPrivateKey};
+
+    #[test]
+    fn check_issued_lookahead_does_not_overflow_at_u32_max() {
+        let chain_config = Arc::new(create_unit_test_config());
+        let root_key =
+            ExtendedPrivateKey::new_master(&[1u8; 32], ExtendedKeyKind::Secp256k1Schnorr).unwrap();
+        let account_pubkey = root_key.to_public_key();
+        let account_id = AccountId::new_from_xpub(&account_pubkey);
+        let mut leaf_chain = LeafKeySoftChain::new_empty(
+            chain_config,
+            account_id,
+            KeyPurpose::ReceiveFunds,
+            account_pubkey,
+        );
+        leaf_chain.usage_state.increment_up_to_last_issued(U31::from_u32(10).unwrap());
+
+        let new_idx = U31::from_u32(20).unwrap();
+        leaf_chain.check_issued_lookahead(new_idx, u32::MAX).unwrap();
+    }
+}

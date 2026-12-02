@@ -140,8 +140,7 @@ impl<M> TxPool<M> {
     }
 
     pub fn best_block_id(&self) -> Id<GenBlock> {
-        utxo::UtxosStorageRead::get_best_block_for_utxos(&self.tx_verifier)
-            .expect("best block to exist")
+        self.tx_verifier.best_block()
     }
 
     pub fn mempool_config(&self) -> &MempoolConfig {
@@ -167,10 +166,10 @@ impl<M> TxPool<M> {
         .into_transactions())
     }
 
-    pub fn is_ibd(&self) -> bool {
-        self.blocking_chainstate_handle()
-            .call(|chainstate| chainstate.is_initial_block_download())
-            .expect("IBD state query failed")
+    pub fn is_ibd(&self) -> Result<bool, Error> {
+        Ok(self
+            .blocking_chainstate_handle()
+            .call(|chainstate| chainstate.is_initial_block_download())?)
     }
 
     pub fn get_all_in_insertion_order(&self) -> Vec<SignedTransaction> {
@@ -790,7 +789,7 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
         mut transaction: TxEntry,
         finalizer: impl for<'b> FnOnce(TxAdditionOutcome, &'b Self) -> R,
     ) -> Result<R, Error> {
-        if self.is_ibd() {
+        if self.is_ibd()? {
             // The caller code should have checked for IBD already.
             debug_panic_or_log!("TxPool::add_transaction called during IBD");
             return Err(TxValidationError::AddedDuringIBD.into());
@@ -839,7 +838,7 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
         &mut self,
         transaction: TxEntry,
     ) -> Result<TxAdditionAttemptOutcome, Error> {
-        debug_assert!(!self.is_ibd());
+        debug_assert_ne!(self.is_ibd(), Ok(true));
 
         let (fee, delta) = match self.validate_transaction(&transaction)? {
             TxValidationOutcome::Valid { fee, delta } => (fee, delta),
@@ -879,9 +878,11 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
 
         let (start_tip, current_best) = chainstate_handle.call(|chainstate| {
             let tip = chainstate.get_best_block_id()?;
-            let tip_index = chainstate
-                .get_gen_block_index_for_persisted_block(&tip)?
-                .expect("tip block index to exist");
+            let tip_index = chainstate.get_gen_block_index_for_persisted_block(&tip)?.ok_or(
+                chainstate::ChainstateError::FailedToReadProperty(
+                    chainstate::PropertyQueryError::BestBlockIndexNotFound,
+                ),
+            )?;
             Ok::<_, chainstate::ChainstateError>((tip, tip_index))
         })??;
 
@@ -896,7 +897,7 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
             self.clock.get_time().saturating_duration_add(config::FUTURE_TIMELOCK_TOLERANCE);
         let effective_height = (current_best.block_height()
             + config::FUTURE_TIMELOCK_TOLERANCE_BLOCKS)
-            .expect("Block height overflow");
+            .unwrap_or_else(BlockHeight::max);
 
         let connect_result = tx_verifier.connect_transaction(
             &TransactionSourceForConnect::for_mempool_with_height(&current_best, effective_height),

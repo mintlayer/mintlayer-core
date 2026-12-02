@@ -145,15 +145,22 @@ impl WalletData {
 
     async fn shutdown(mut self) {
         match &mut self.controller {
-            GuiHotColdController::Hot(w, _) => {
-                w.close_wallet().await.expect("should close the wallet");
-                w.shutdown().expect("should close the wallet");
-            }
-            GuiHotColdController::Cold(w, _) => {
-                w.close_wallet().await.expect("should close the wallet");
-                w.shutdown().expect("should close the wallet");
-            }
+            GuiHotColdController::Hot(w, _) => shutdown_wallet_rpc("hot", w).await,
+            GuiHotColdController::Cold(w, _) => shutdown_wallet_rpc("cold", w).await,
         }
+    }
+}
+
+async fn shutdown_wallet_rpc<N>(kind: &str, w: &mut WalletRpc<N>)
+where
+    N: NodeInterface + Clone + Send + Sync + 'static,
+    wallet_rpc_lib::RpcError<N>: std::fmt::Display,
+{
+    if let Err(err) = w.close_wallet().await {
+        log::error!("Failed to close {kind} wallet on shutdown: {err}");
+    }
+    if let Err(err) = w.shutdown() {
+        log::error!("Failed to shut down {kind} wallet RPC on shutdown: {err}");
     }
 }
 
@@ -507,28 +514,8 @@ impl Backend {
             false,
         )
         .await;
-        let best_block = wallet_rpc
-            .best_block()
-            .await
-            .map_err(|e| BackendError::WalletError(e.to_string()))?;
-        let best_block = (best_block.id, best_block.height);
-        let account_indexes = wallet_rpc.wallet_info().await.expect("").account_names.len();
-        let accounts_info: FuturesOrdered<_> = (0..account_indexes)
-            .map(|account_index| {
-                let account_index = U31::from_u32(account_index as u32).expect("valid num");
-                Self::get_account_info(&wallet_rpc, account_index)
-            })
-            .collect();
-        let accounts_info = accounts_info.try_collect().await?;
-        let accounts_data = (0..account_indexes)
-            .map(|account_index| {
-                let account_index = U31::from_u32(account_index as u32).expect("valid num");
-                (
-                    AccountId::new(account_index),
-                    Self::get_account_data(account_index),
-                )
-            })
-            .collect();
+        let (best_block, accounts_info, accounts_data) =
+            Self::init_wallet_accounts_state(&wallet_rpc).await?;
         Ok((
             wallet_rpc,
             command_handler,
@@ -536,6 +523,55 @@ impl Backend {
             accounts_info,
             accounts_data,
         ))
+    }
+
+    async fn init_wallet_accounts_state<T>(
+        wallet_rpc: &WalletRpc<T>,
+    ) -> Result<
+        (
+            (Id<GenBlock>, BlockHeight),
+            BTreeMap<AccountId, AccountInfo>,
+            BTreeMap<AccountId, AccountData>,
+        ),
+        BackendError,
+    >
+    where
+        T: NodeInterface + Clone + Send + Sync + Debug + 'static,
+    {
+        let best_block = wallet_rpc
+            .best_block()
+            .await
+            .map_err(|e| BackendError::WalletError(e.to_string()))?;
+        let best_block = (best_block.id, best_block.height);
+        let account_indexes = wallet_rpc
+            .wallet_info()
+            .await
+            .map_err(|e| BackendError::WalletError(e.to_string()))?
+            .account_names
+            .len();
+        let account_indexes = (0..account_indexes)
+            .map(|account_index| {
+                u32::try_from(account_index)
+                    .ok()
+                    .and_then(U31::from_u32)
+                    .ok_or_else(|| BackendError::WalletError("Account index overflow".to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let accounts_info: FuturesOrdered<_> = account_indexes
+            .iter()
+            .map(|&account_index| Self::get_account_info(wallet_rpc, account_index))
+            .collect();
+        let accounts_info = accounts_info.try_collect().await?;
+        let accounts_data = account_indexes
+            .into_iter()
+            .map(|account_index| {
+                (
+                    AccountId::new(account_index),
+                    Self::get_account_data(account_index),
+                )
+            })
+            .collect();
+        Ok((best_block, accounts_info, accounts_data))
     }
 
     async fn add_open_wallet(
@@ -745,28 +781,8 @@ impl Backend {
                 return Err(BackendError::WalletError(err.to_string()));
             }
         };
-        let best_block = wallet_rpc
-            .best_block()
-            .await
-            .map_err(|e| BackendError::WalletError(e.to_string()))?;
-        let best_block = (best_block.id, best_block.height);
-        let account_indexes = wallet_rpc.wallet_info().await.expect("").account_names.len();
-        let accounts_info: FuturesOrdered<_> = (0..account_indexes)
-            .map(|account_index| {
-                let account_index = U31::from_u32(account_index as u32).expect("valid num");
-                Self::get_account_info(&wallet_rpc, account_index)
-            })
-            .collect();
-        let accounts_info = accounts_info.try_collect().await?;
-        let accounts_data = (0..account_indexes)
-            .map(|account_index| {
-                let account_index = U31::from_u32(account_index as u32).expect("valid num");
-                (
-                    AccountId::new(account_index),
-                    Self::get_account_data(account_index),
-                )
-            })
-            .collect();
+        let (best_block, accounts_info, accounts_data) =
+            Self::init_wallet_accounts_state(&wallet_rpc).await?;
         Ok((
             wallet_rpc,
             command_handler,
@@ -1321,7 +1337,9 @@ impl Backend {
 
     async fn shutdown(self) {
         self.controller.shutdown();
-        self.manager_join_handle.await.expect("Shutdown failed");
+        if let Err(err) = self.manager_join_handle.await {
+            log::error!("Manager join failed on shutdown: {err}");
+        }
     }
 
     async fn update_wallets(&mut self) {
@@ -1335,8 +1353,13 @@ impl Backend {
 
             wallet_data.updated = false;
 
-            let best_block = controller.best_block().await.expect("shouldn't fail normally");
-            let best_block = (best_block.id, best_block.height);
+            let best_block = match controller.best_block().await {
+                Ok(best_block) => (best_block.id, best_block.height),
+                Err(err) => {
+                    log::error!("Wallet best block query failed: {err}");
+                    continue;
+                }
+            };
 
             if wallet_data.best_block != best_block {
                 Self::send_event(
@@ -1567,7 +1590,11 @@ pub async fn run(
             biased;
 
             request_opt = request_rx.recv() => {
-                let request = request_opt.expect("UI channel closed unexpectedly");
+                let Some(request) = request_opt else {
+                    log::debug!("UI channel closed, shutting down backend");
+                    backend.shutdown().await;
+                    return;
+                };
                 if matches!(request, BackendRequest::Shutdown) {
                     backend.shutdown().await;
                     return;
@@ -1579,7 +1606,11 @@ pub async fn run(
             // Start this before starting the remaining background tasks
             // to reduce the chance of tasks being canceled (for efficiency)
             wallet_id = wallet_updated_rx.recv() => {
-                let wallet_id = wallet_id.expect("wallet_updated_rx must be always open");
+                let Some(wallet_id) = wallet_id else {
+                    log::debug!("Wallet update channel closed, shutting down backend");
+                    backend.shutdown().await;
+                    return;
+                };
                 backend.wallet_updated(wallet_id);
             }
 
@@ -1615,7 +1646,11 @@ pub async fn run_cold(
             biased;
 
             request_opt = request_rx.recv() => {
-                let request = request_opt.expect("UI channel closed unexpectedly");
+                let Some(request) = request_opt else {
+                    log::debug!("UI channel closed, shutting down backend");
+                    backend.shutdown().await;
+                    return;
+                };
                 if matches!(request, BackendRequest::Shutdown) {
                     backend.shutdown().await;
                     return;
@@ -1627,7 +1662,11 @@ pub async fn run_cold(
             // Start this before starting the remaining background tasks
             // to reduce the chance of tasks being canceled (for efficiency)
             wallet_id = wallet_updated_rx.recv() => {
-                let wallet_id = wallet_id.expect("wallet_updated_rx must be always open");
+                let Some(wallet_id) = wallet_id else {
+                    log::debug!("Wallet update channel closed, shutting down backend");
+                    backend.shutdown().await;
+                    return;
+                };
                 backend.wallet_updated(wallet_id);
             }
         }

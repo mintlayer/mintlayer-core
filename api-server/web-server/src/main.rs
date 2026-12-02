@@ -187,13 +187,8 @@ async fn main() -> Result<(), ApiServerWebServerInitError> {
         stream_events,
     };
 
-    web_server(
-        args.bind_address.unwrap_or_default().tcp_listener().await,
-        state,
-        args.enable_post_routes,
-    )
-    .await
-    .expect("API Server Web Server failed");
+    let listener = args.bind_address.unwrap_or_default().tcp_listener().await?;
+    web_server(listener, state, args.enable_post_routes).await?;
 
     Ok(())
 }

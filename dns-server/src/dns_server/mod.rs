@@ -186,11 +186,12 @@ impl AuthorityImpl {
     ) -> BTreeMap<Addr, String> {
         addrs_to_include
             .iter()
-            .map(|addr| {
-                let software_info = all_addrs.get(addr).expect("Address must be known");
-                let software_info_str =
-                    format!("{}-{}", software_info.user_agent, software_info.version);
-                (addr.clone(), software_info_str)
+            .filter_map(|addr| {
+                all_addrs.get(addr).map(|software_info| {
+                    let software_info_str =
+                        format!("{}-{}", software_info.user_agent, software_info.version);
+                    (addr.clone(), software_info_str)
+                })
             })
             .collect()
     }
@@ -198,7 +199,7 @@ impl AuthorityImpl {
     fn create_records(&self, rng: &mut impl Rng) -> Option<BTreeMap<RrKey, Arc<RecordSet>>> {
         let new_serial = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .expect("valid time expected")
+            .unwrap_or_default()
             .as_secs() as u32;
         let old_serial = self.serial.swap(new_serial);
         if old_serial == new_serial {

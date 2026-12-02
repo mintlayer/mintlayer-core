@@ -50,6 +50,22 @@ impl<'tx, T: ReadOps> ReadOps for TxRo<'tx, T> {
     ) -> crate::Result<impl Iterator<Item = (Data, Data)> + use<'a, 'tx, T>> {
         self.0.greater_equal_iter(map_id, key)
     }
+
+    fn try_prefix_iter<'a>(
+        &'a self,
+        map_id: DbMapId,
+        prefix: &[u8],
+    ) -> crate::Result<impl Iterator<Item = crate::Result<(Data, Data)>> + use<'a, 'tx, T>> {
+        self.0.try_prefix_iter(map_id, prefix)
+    }
+
+    fn try_greater_equal_iter<'a>(
+        &'a self,
+        map_id: DbMapId,
+        key: &[u8],
+    ) -> crate::Result<impl Iterator<Item = crate::Result<(Data, Data)>> + use<'a, 'tx, T>> {
+        self.0.try_greater_equal_iter(map_id, key)
+    }
 }
 
 impl<T: ReadOps> backend::TxRo for TxRo<'_, T> {}
@@ -98,6 +114,99 @@ impl<'tx, T: ReadOps> ReadOps for TxRw<'tx, T> {
         let delta_iter = self.deltas[map_id].range(key.to_vec()..);
 
         Ok(merge_iterators(db_iter, delta_iter))
+    }
+
+    fn try_prefix_iter<'a>(
+        &'a self,
+        map_id: DbMapId,
+        prefix: &[u8],
+    ) -> crate::Result<impl Iterator<Item = crate::Result<(Data, Data)>> + use<'a, 'tx, T>> {
+        let db_iter = self.db.try_prefix_iter(map_id, prefix)?;
+        let delta_iter = MapPrefixIter::new(&self.deltas[map_id], prefix);
+
+        Ok(merge_try_iterators(db_iter, delta_iter))
+    }
+
+    fn try_greater_equal_iter<'a>(
+        &'a self,
+        map_id: DbMapId,
+        key: &[u8],
+    ) -> crate::Result<impl Iterator<Item = crate::Result<(Data, Data)>> + use<'a, 'tx, T>> {
+        let db_iter = self.db.try_greater_equal_iter(map_id, key)?;
+        let delta_iter = self.deltas[map_id].range(key.to_vec()..);
+
+        Ok(merge_try_iterators(db_iter, delta_iter))
+    }
+}
+
+struct MergeTryIter<'a, I, D>
+where
+    I: Iterator<Item = crate::Result<(Data, Data)>> + 'a,
+    D: Iterator<Item = (&'a Data, &'a Option<Data>)> + 'a,
+{
+    db_iter: std::iter::Peekable<I>,
+    delta_iter: std::iter::Peekable<D>,
+    errored: bool,
+}
+
+impl<'a, I, D> Iterator for MergeTryIter<'a, I, D>
+where
+    I: Iterator<Item = crate::Result<(Data, Data)>> + 'a,
+    D: Iterator<Item = (&'a Data, &'a Option<Data>)> + 'a,
+{
+    type Item = crate::Result<(Data, Data)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        use std::cmp::Ordering;
+
+        if self.errored {
+            return None;
+        }
+
+        loop {
+            match self.db_iter.peek() {
+                Some(Err(_)) => {
+                    self.errored = true;
+                    return self.db_iter.next();
+                }
+                Some(Ok((db_key, _))) => match self.delta_iter.peek() {
+                    Some((delta_key, _)) => match db_key.cmp(delta_key) {
+                        Ordering::Less => return self.db_iter.next(),
+                        Ordering::Equal => {
+                            let _ = self.db_iter.next();
+                            let (k, v_opt) = self.delta_iter.next()?;
+                            if let Some(v) = v_opt {
+                                return Some(Ok((k.clone(), v.clone())));
+                            }
+                        }
+                        Ordering::Greater => {
+                            let (k, v_opt) = self.delta_iter.next()?;
+                            if let Some(v) = v_opt {
+                                return Some(Ok((k.clone(), v.clone())));
+                            }
+                        }
+                    },
+                    None => return self.db_iter.next(),
+                },
+                None => {
+                    let (k, v_opt) = self.delta_iter.next()?;
+                    if let Some(v) = v_opt {
+                        return Some(Ok((k.clone(), v.clone())));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn merge_try_iterators<'a>(
+    db_iter: impl Iterator<Item = crate::Result<(Data, Data)>> + 'a,
+    delta_iter: impl Iterator<Item = (&'a Data, &'a Option<Data>)> + 'a,
+) -> impl Iterator<Item = crate::Result<(Data, Data)>> + 'a {
+    MergeTryIter {
+        db_iter: db_iter.peekable(),
+        delta_iter: delta_iter.peekable(),
+        errored: false,
     }
 }
 

@@ -158,11 +158,18 @@ pub fn regtest_chain_config_builder(options: &ChainConfigOptions) -> Result<Buil
         )));
     }
     update_builder!(software_version, SemVer::try_from, map_err);
-    update_builder!(target_block_spacing, Duration::from_secs);
+    if let Some(spacing) = chain_target_block_spacing {
+        ensure!(
+            *spacing > 0,
+            "Target block spacing must be greater than 0 seconds"
+        );
+        builder = builder.target_block_spacing(Duration::from_secs(*spacing));
+    }
     update_builder!(coin_decimals);
     if let Some(val) = chain_emission_schedule {
-        builder =
-            builder.emission_schedule_tabular(EmissionScheduleTabular::from_str(val.as_str())?);
+        let table = EmissionScheduleTabular::from_str(val.as_str())?;
+        table.validate()?;
+        builder = builder.emission_schedule_tabular(table);
     }
     update_builder!(max_block_header_size);
     update_builder!(max_block_size_with_standard_txs);
@@ -174,6 +181,10 @@ pub fn regtest_chain_config_builder(options: &ChainConfigOptions) -> Result<Buil
     );
 
     if let Some(upgrade_height) = chain_pos_netupgrades {
+        ensure!(
+            *upgrade_height > 0,
+            "PoS netupgrades height must be greater than 0"
+        );
         builder = builder
             .consensus_upgrades(NetUpgrades::regtest_with_pos_generic(
                 BlockHeight::new(*upgrade_height),
@@ -192,6 +203,10 @@ pub fn regtest_chain_config_builder(options: &ChainConfigOptions) -> Result<Buil
     }
 
     if let Some(upgrade_height) = chain_pos_netupgrades_v0_to_v1 {
+        ensure!(
+            *upgrade_height > 1,
+            "PoS v0-to-v1 netupgrades height must be greater than 1"
+        );
         let target_block_time = super::DEFAULT_TARGET_BLOCK_SPACING.as_secs();
         let target_limit = (Uint256::MAX / Uint256::from_u64(target_block_time))
             .expect("Target block time cannot be zero as per NonZeroU64");
@@ -239,6 +254,10 @@ pub fn regtest_chain_config_builder(options: &ChainConfigOptions) -> Result<Buil
     if let Some(chain_chainstate_orders_v1_upgrade_height) =
         chain_chainstate_orders_v1_upgrade_height
     {
+        ensure!(
+            *chain_chainstate_orders_v1_upgrade_height > 0,
+            "Orders v1 upgrade height must be greater than 0"
+        );
         builder = builder.chainstate_upgrades(
             ChainstateUpgradesBuilder::new(
                 ChainstateUpgradeBuilder::new(default_regtest_chainstate_upgrade_at_genesis())
@@ -258,4 +277,36 @@ pub fn regtest_chain_config_builder(options: &ChainConfigOptions) -> Result<Buil
 
 pub fn regtest_chain_config(options: &ChainConfigOptions) -> Result<ChainConfig> {
     regtest_chain_config_builder(options).map(Builder::build)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_regtest_options_return_errors() {
+        let opts = ChainConfigOptions {
+            chain_target_block_spacing: Some(0),
+            ..Default::default()
+        };
+        assert!(regtest_chain_config(&opts).is_err());
+
+        let opts = ChainConfigOptions {
+            chain_pos_netupgrades: Some(0),
+            ..Default::default()
+        };
+        assert!(regtest_chain_config(&opts).is_err());
+
+        let opts = ChainConfigOptions {
+            chain_pos_netupgrades_v0_to_v1: Some(1),
+            ..Default::default()
+        };
+        assert!(regtest_chain_config(&opts).is_err());
+
+        let opts = ChainConfigOptions {
+            chain_chainstate_orders_v1_upgrade_height: Some(0),
+            ..Default::default()
+        };
+        assert!(regtest_chain_config(&opts).is_err());
+    }
 }

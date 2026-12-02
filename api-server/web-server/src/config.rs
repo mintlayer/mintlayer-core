@@ -304,8 +304,8 @@ pub struct ListenAddress {
 
 impl ListenAddress {
     #[allow(dead_code)]
-    pub async fn tcp_listener(&self) -> TcpListener {
-        TcpListener::bind(self.socket).await.expect("Valid listening address")
+    pub async fn tcp_listener(&self) -> std::io::Result<TcpListener> {
+        TcpListener::bind(self.socket).await
     }
 }
 
@@ -325,10 +325,12 @@ impl Deref for ListenAddress {
     }
 }
 
-impl From<String> for ListenAddress {
-    fn from(address: String) -> Self {
-        Self {
-            socket: address.parse().expect("Valid listening address"),
-        }
+impl std::str::FromStr for ListenAddress {
+    type Err = std::net::AddrParseError;
+
+    fn from_str(address: &str) -> Result<Self, Self::Err> {
+        Ok(Self {
+            socket: address.parse()?,
+        })
     }
 }

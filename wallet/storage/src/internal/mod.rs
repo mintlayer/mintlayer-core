@@ -127,7 +127,7 @@ impl<B: storage::Backend> Store<B> {
                 self.encryption_state = EncryptionState::Unlocked(Some(sym_key));
             }
             None => {
-                panic!("Wallet cannot be in a locked state if there is no password");
+                return Err(crate::Error::WalletDbInconsistentState);
             }
         }
 

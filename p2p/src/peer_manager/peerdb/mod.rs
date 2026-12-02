@@ -479,11 +479,11 @@ impl<S: PeerDbStorage> PeerDb<S> {
             discouraged
         });
 
-        if !expired_known.is_empty()
+        let has_expired = !expired_known.is_empty()
             || !expired_banned.is_empty()
-            || !expired_discouraged.is_empty()
-        {
-            update_db(&self.storage, |tx| {
+            || !expired_discouraged.is_empty();
+        if has_expired
+            && let Err(err) = update_db(&self.storage, |tx| {
                 for addr in &expired_known {
                     tx.del_known_address(addr)?;
                 }
@@ -495,7 +495,8 @@ impl<S: PeerDbStorage> PeerDb<S> {
                 }
                 crate::Result::Ok(())
             })
-            .expect("DB failure during PeerDb heartbeat cleanup");
+        {
+            log::error!("DB failure during PeerDb heartbeat cleanup: {err}");
         }
 
         self.recent_offenses.retain(|_addr, offense| {
@@ -575,8 +576,9 @@ impl<S: PeerDbStorage> PeerDb<S> {
         }
         self.address_tables.remove(address);
 
-        update_db(&self.storage, |tx| tx.del_known_address(address))
-            .expect("DB failure when removing known address {address}");
+        if let Err(err) = update_db(&self.storage, |tx| tx.del_known_address(address)) {
+            log::error!("DB failure when removing known address {address}: {err}");
+        }
     }
 
     fn move_addr_to_tried(&mut self, address: &SocketAddress) {
@@ -591,7 +593,7 @@ impl<S: PeerDbStorage> PeerDb<S> {
 
         debug_assert!(discarded_addr != Some(*address));
 
-        update_db(&self.storage, |tx| {
+        if let Err(err) = update_db(&self.storage, |tx| {
             tx.add_known_address(address, KnownAddressState::Tried)?;
 
             if let Some(addr_moved_to_new) = addr_moved_to_new {
@@ -599,8 +601,9 @@ impl<S: PeerDbStorage> PeerDb<S> {
             }
 
             crate::Result::Ok(())
-        })
-        .expect("DB failure when updating known addresses}");
+        }) {
+            log::error!("DB failure when updating known addresses for {address}: {err}");
+        }
 
         self.remove_from_addresses_if_some_non_reserved(discarded_addr);
     }
@@ -612,10 +615,11 @@ impl<S: PeerDbStorage> PeerDb<S> {
 
         match outcome {
             address_tables::MoveToNewOutcome::Succeeded { prev_addr } => {
-                update_db(&self.storage, |tx| {
+                if let Err(err) = update_db(&self.storage, |tx| {
                     tx.add_known_address(address, KnownAddressState::New)
-                })
-                .expect("DB failure when updating known address {address}");
+                }) {
+                    log::error!("DB failure when updating known address {address}: {err}");
+                }
 
                 self.remove_from_addresses_if_some_non_reserved(prev_addr);
                 true
@@ -654,8 +658,9 @@ impl<S: PeerDbStorage> PeerDb<S> {
         {
             self.addresses.remove(&address);
 
-            update_db(&self.storage, |tx| tx.del_known_address(&address))
-                .expect("DB failure when deleting known address {address}");
+            if let Err(err) = update_db(&self.storage, |tx| tx.del_known_address(&address)) {
+                log::error!("DB failure when deleting known address {address}: {err}");
+            }
         }
     }
 
@@ -718,19 +723,19 @@ impl<S: PeerDbStorage> PeerDb<S> {
     pub fn ban(&mut self, address: BannableAddress, duration: Duration) {
         let ban_till = self.time_getter.get_time().saturating_duration_add(duration);
 
-        update_db(&self.storage, |tx| {
+        if let Err(err) = update_db(&self.storage, |tx| {
             tx.add_banned_address(&address, ban_till)
-        })
-        .expect("adding banned address is expected to succeed");
+        }) {
+            log::error!("DB failure when adding banned address {address}: {err}");
+        }
 
         self.banned_addresses.insert(address, ban_till);
     }
 
-    pub fn unban(&mut self, address: &BannableAddress) {
-        update_db(&self.storage, |tx| tx.del_banned_address(address))
-            .expect("removing banned address is expected to succeed");
-
+    pub fn unban(&mut self, address: &BannableAddress) -> crate::Result<()> {
+        update_db(&self.storage, |tx| tx.del_banned_address(address))?;
         self.banned_addresses.remove(address);
+        Ok(())
     }
 
     /// Checks if the given address is discouraged
@@ -819,13 +824,14 @@ impl<S: PeerDbStorage> PeerDb<S> {
             }
         }
 
-        update_db(&self.storage, |tx| {
+        if let Err(err) = update_db(&self.storage, |tx| {
             for old in &evicted {
                 tx.del_discouraged_address(old)?;
             }
             tx.add_discouraged_address(&address, discourage_till)
-        })
-        .expect("adding discouraged address is expected to succeed");
+        }) {
+            log::error!("DB failure when updating discouraged addresses for {address}: {err}");
+        }
 
         for old in evicted {
             self.discouraged_addresses.remove(&old);
@@ -833,11 +839,10 @@ impl<S: PeerDbStorage> PeerDb<S> {
         self.discouraged_addresses.insert(address, discourage_till);
     }
 
-    pub fn undiscourage(&mut self, address: &BannableAddress) {
-        update_db(&self.storage, |tx| tx.del_discouraged_address(address))
-            .expect("removing discouraged address is expected to succeed");
-
+    pub fn undiscourage(&mut self, address: &BannableAddress) -> crate::Result<()> {
+        update_db(&self.storage, |tx| tx.del_discouraged_address(address))?;
         self.discouraged_addresses.remove(address);
+        Ok(())
     }
 
     /// Record an offense of a peer at `address` with the given ban score.
@@ -924,7 +929,7 @@ impl<S: PeerDbStorage> PeerDb<S> {
         if self.anchor_addresses == anchor_addresses {
             return;
         }
-        update_db(&self.storage, |tx| {
+        if let Err(err) = update_db(&self.storage, |tx| {
             for address in self.anchor_addresses.difference(&anchor_addresses) {
                 log::debug!("Remove anchor peer {address}");
                 tx.del_anchor_address(address)?;
@@ -934,8 +939,9 @@ impl<S: PeerDbStorage> PeerDb<S> {
                 tx.add_anchor_address(address)?;
             }
             crate::Result::Ok(())
-        })
-        .expect("anchor addresses update is expected to succeed");
+        }) {
+            log::error!("DB failure when updating anchor addresses: {err}");
+        }
         self.anchor_addresses = anchor_addresses;
     }
 

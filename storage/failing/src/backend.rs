@@ -208,6 +208,26 @@ impl<'tx, T: backend::ReadOps> backend::ReadOps for TxRw<'tx, T> {
     ) -> storage_core::Result<impl Iterator<Item = (Data, Data)> + use<'a, 'tx, T>> {
         self.inner.greater_equal_iter(map_id, key)
     }
+
+    fn try_prefix_iter<'a>(
+        &'a self,
+        map_id: DbMapId,
+        prefix: &[u8],
+    ) -> storage_core::Result<
+        impl Iterator<Item = storage_core::Result<(Data, Data)>> + use<'a, 'tx, T>,
+    > {
+        self.inner.try_prefix_iter(map_id, prefix)
+    }
+
+    fn try_greater_equal_iter<'a>(
+        &'a self,
+        map_id: DbMapId,
+        key: &[u8],
+    ) -> storage_core::Result<
+        impl Iterator<Item = storage_core::Result<(Data, Data)>> + use<'a, 'tx, T>,
+    > {
+        self.inner.try_greater_equal_iter(map_id, key)
+    }
 }
 
 impl<T: backend::WriteOps> backend::WriteOps for TxRw<'_, T> {

@@ -1340,7 +1340,12 @@ where
         Ok(())
     }
 
+    pub fn best_block(&self) -> Id<GenBlock> {
+        self.best_block
+    }
+
     pub fn set_best_block(&mut self, id: Id<GenBlock>) {
+        self.best_block = id;
         self.utxo_cache.set_best_block(id);
     }
 

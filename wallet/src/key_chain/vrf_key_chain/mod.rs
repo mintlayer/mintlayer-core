@@ -133,7 +133,8 @@ impl VrfKeySoftChain {
         let lookahead_exceeded = match self.last_used() {
             None => new_index_to_issue.into_u32() >= lookahead_size,
             Some(last_used_index) => {
-                new_index_to_issue.into_u32() > last_used_index.into_u32() + lookahead_size
+                new_index_to_issue.into_u32()
+                    > last_used_index.into_u32().saturating_add(lookahead_size)
             }
         };
 
@@ -346,12 +347,14 @@ impl VrfKeyChain for VrfKeySoftChain {
         // Find how many keys to derive
         let starting_index = match self.get_last_derived_index() {
             None => 0,
-            Some(last_derived_index) => last_derived_index.get_index().into_u32() + 1,
+            Some(last_derived_index) => last_derived_index.get_index().into_u32().saturating_add(1),
         };
 
         let up_to_index = match self.last_used() {
             None => lookahead_size,
-            Some(last_used) => last_used.into_u32() + lookahead_size + 1,
+            Some(last_used) => {
+                last_used.into_u32().saturating_add(lookahead_size).saturating_add(1)
+            }
         };
 
         // Derive the needed keys (the loop can be )

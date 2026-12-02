@@ -98,7 +98,7 @@ pub fn collect_txs<M>(
     let best_index = mempool
         .blocking_chainstate_handle()
         .call(|c| c.get_best_block_index())?
-        .expect("best index to exist");
+        .map_err(TxValidationError::from)?;
     let tx_source = TransactionSourceForConnect::for_mempool(&best_index);
 
     // Use transactions already in the Accumulator to check for uniqueness and to update the
@@ -248,7 +248,7 @@ pub fn collect_txs<M>(
     }
 
     let final_chainstate_tip =
-        utxo::UtxosView::best_block_hash(&chainstate).expect("cannot fetch tip");
+        utxo::UtxosView::best_block_hash(&chainstate).map_err(TxValidationError::from)?;
 
     if mempool_tip == final_chainstate_tip {
         Ok(Some(tx_accumulator))

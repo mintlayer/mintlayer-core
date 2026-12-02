@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use chainstate::{ChainstateError, tx_verifier::error::ConnectTransactionError};
 use common::{
-    chain::{Block, Transaction},
+    chain::{Block, GenBlock, Transaction},
     primitives::{H256, Id, amount::DisplayAmount},
 };
 
@@ -272,4 +272,7 @@ pub enum ReorgError {
 
     #[error("Block {0:?} not found while traversing history")]
     BlockNotFound(Id<Block>),
+
+    #[error("Reached genesis while traversing chain history backwards from {0:x} to {1:x}")]
+    GenesisReached(Id<GenBlock>, Id<GenBlock>),
 }

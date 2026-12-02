@@ -69,6 +69,13 @@ use crate::ApiServerWebServerState;
 
 use super::json_helpers::{nft_with_owner_to_json, to_json_string};
 
+fn next_inclusion_height(best_height: BlockHeight) -> Result<BlockHeight, ApiServerWebServerError> {
+    best_height.checked_add(1).ok_or_else(|| {
+        logging::log::error!("block height overflow advancing {best_height}");
+        ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
+    })
+}
+
 pub const API_VERSION: &str = "2.0.0";
 
 const TX_BODY_LIMIT: usize = 10240;
@@ -733,7 +740,7 @@ pub async fn mempool_transactions<
 
     // Note: the tip of the storage is read once and used for both the token id
     // derivation of the dependency ordering and of the pending issuances.
-    let inclusion_height = best_block(&state).await?.block_height().next_height();
+    let inclusion_height = next_inclusion_height(best_block(&state).await?.block_height())?;
 
     let mut txs = state.rpc.mempool_transactions().await.map_err(|e| {
         logging::log::error!("internal error: {e}");
@@ -1118,7 +1125,8 @@ pub async fn transaction<
                             ApiServerWebServerServerError::InternalServerError,
                         )
                     })?;
-                    let inclusion_height = best_block(&state).await?.block_height().next_height();
+                    let inclusion_height =
+                        next_inclusion_height(best_block(&state).await?.block_height())?;
                     pending_issuance_decimals(&mempool_txs, &state.chain_config, inclusion_height)
                 }
             };

@@ -58,15 +58,17 @@ impl EndToEndPrivateKey {
         }
     }
 
-    pub fn shared_secret(&self, other_public_key: &EndToEndPublicKey) -> SharedSecret {
-        assert!(
-            self.public_key() != *other_public_key,
-            "You can't share a secret with yourself. If you don't understand the implications, then please let someone else do this. You're not ready."
-        );
-
-        SharedSecret {
-            secret: self.key.diffie_hellman(&other_public_key.key).to_bytes(),
+    pub fn shared_secret(
+        &self,
+        other_public_key: &EndToEndPublicKey,
+    ) -> Result<SharedSecret, error::Error> {
+        if self.public_key() == *other_public_key {
+            return Err(error::Error::SelfSharedSecret);
         }
+
+        Ok(SharedSecret {
+            secret: self.key.diffie_hellman(&other_public_key.key).to_bytes(),
+        })
     }
 }
 
@@ -178,8 +180,8 @@ mod tests {
         let private_key2 = EndToEndPrivateKey::new_from_rng(&mut rng);
         let public_key2 = private_key2.public_key();
 
-        let shared_secret1 = private_key1.shared_secret(&public_key2);
-        let shared_secret2 = private_key2.shared_secret(&public_key1);
+        let shared_secret1 = private_key1.shared_secret(&public_key2).unwrap();
+        let shared_secret2 = private_key2.shared_secret(&public_key1).unwrap();
         assert_eq!(shared_secret1, shared_secret2);
 
         // One can decrypt their own cipher texts
@@ -256,8 +258,8 @@ mod tests {
         let private_key2 = EndToEndPrivateKey::new_from_rng(&mut rng);
         let public_key2 = private_key2.public_key();
 
-        let shared_secret1 = private_key1.shared_secret(&public_key2);
-        let shared_secret2 = private_key2.shared_secret(&public_key1);
+        let shared_secret1 = private_key1.shared_secret(&public_key2).unwrap();
+        let shared_secret2 = private_key2.shared_secret(&public_key1).unwrap();
         assert_eq!(shared_secret1, shared_secret2);
 
         // One cannot decrypt others' tampered cipher texts
@@ -328,8 +330,20 @@ mod tests {
         let private_key1 = EndToEndPrivateKey::new_from_rng(&mut rng);
         let private_key2 = EndToEndPrivateKey::new_from_rng(&mut rng);
 
-        let shared_secret = private_key1.shared_secret(&private_key2.public_key());
+        let shared_secret = private_key1.shared_secret(&private_key2.public_key()).unwrap();
 
         assert_eq!(format!("{shared_secret:?}"), "SharedSecret(<redacted>)");
+    }
+
+    #[test]
+    fn shared_secret_with_self_returns_error() {
+        let mut rng = make_true_rng();
+        let private_key = EndToEndPrivateKey::new_from_rng(&mut rng);
+        let public_key = private_key.public_key();
+
+        assert_eq!(
+            private_key.shared_secret(&public_key),
+            Err(error::Error::SelfSharedSecret)
+        );
     }
 }

@@ -31,6 +31,8 @@ pub enum ApiServerWebServerInitError {
     InvalidConfig(String),
     #[error("Postgres connection error: {0}")]
     PostgresConnectionError(ApiServerStorageError),
+    #[error("Web server I/O error: {0}")]
+    IoError(#[from] std::io::Error),
 }
 
 #[derive(Debug, Error, Serialize)]

@@ -218,14 +218,17 @@ impl Delegation {
         &self.next_nonce
     }
 
-    pub fn stake(self, rewards: Amount) -> Self {
-        Self {
+    pub fn stake(self, rewards: Amount) -> Result<Self, ApiServerStorageError> {
+        let balance = (self.balance + rewards).ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("delegation balance overflow".to_string())
+        })?;
+        Ok(Self {
             spend_destination: self.spend_destination,
             pool_id: self.pool_id,
-            balance: (self.balance + rewards).expect("no overflow"),
+            balance,
             next_nonce: self.next_nonce,
             creation_block_height: self.creation_block_height,
-        }
+        })
     }
 
     pub fn spend_share(self, amount: Amount, nonce: AccountNonce) -> Result<Self, PosError> {
@@ -253,11 +256,14 @@ impl PoolDataWithExtraInfo {
         }
     }
 
-    pub fn increase_delegation_balance(self, stake: Amount) -> Self {
-        Self {
+    pub fn increase_delegation_balance(self, stake: Amount) -> Result<Self, ApiServerStorageError> {
+        let delegations_balance = (self.delegations_balance + stake).ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("pool delegations balance overflow".to_string())
+        })?;
+        Ok(Self {
             pool_data: self.pool_data,
-            delegations_balance: (self.delegations_balance + stake).expect("no overflow"),
-        }
+            delegations_balance,
+        })
     }
 
     pub fn decrease_delegation_balance(self, stake: Amount) -> Result<Self, PosError> {
@@ -335,7 +341,7 @@ impl Order {
         chain_config: &ChainConfig,
         block_height: BlockHeight,
         fill_amount_in_ask_currency: Amount,
-    ) -> Self {
+    ) -> Result<Self, ApiServerStorageError> {
         let (ask_balance, give_balance) = match chain_config
             .chainstate_upgrades()
             .version_at_height(block_height)
@@ -350,24 +356,40 @@ impl Order {
             give_balance,
             fill_amount_in_ask_currency,
         )
-        .expect("must succeed");
+        .ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("order fill calculation overflow".to_string())
+        })?;
 
-        Self {
+        let give_balance = (self.give_balance - filled_amount).ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("order give balance underflow".to_string())
+        })?;
+        let ask_balance = (self.ask_balance - fill_amount_in_ask_currency).ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("order ask balance underflow".to_string())
+        })?;
+        let next_nonce = self.next_nonce.increment().ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("order nonce overflow".to_string())
+        })?;
+
+        Ok(Self {
             creation_block_height: self.creation_block_height,
             conclude_destination: self.conclude_destination,
             give_currency: self.give_currency,
             initially_given: self.initially_given,
-            give_balance: (self.give_balance - filled_amount).expect("no overflow"),
+            give_balance,
             ask_currency: self.ask_currency,
             initially_asked: self.initially_asked,
-            ask_balance: (self.ask_balance - fill_amount_in_ask_currency).expect("no overflow"),
+            ask_balance,
             is_frozen: self.is_frozen,
-            next_nonce: self.next_nonce.increment().expect("no overflow"),
-        }
+            next_nonce,
+        })
     }
 
-    pub fn conclude(self) -> Self {
-        Self {
+    pub fn conclude(self) -> Result<Self, ApiServerStorageError> {
+        let next_nonce = self.next_nonce.increment().ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("order nonce overflow".to_string())
+        })?;
+
+        Ok(Self {
             creation_block_height: self.creation_block_height,
             conclude_destination: self.conclude_destination,
             give_currency: self.give_currency,
@@ -377,8 +399,8 @@ impl Order {
             initially_asked: self.initially_asked,
             ask_balance: Amount::ZERO,
             is_frozen: self.is_frozen,
-            next_nonce: self.next_nonce.increment().expect("no overflow"),
-        }
+            next_nonce,
+        })
     }
 
     pub fn freeze(self) -> Result<Self, OrderAlreadyFrozenError> {
@@ -603,46 +625,76 @@ impl FungibleTokenData {
         }
     }
 
-    pub fn mint_tokens(mut self, amount: Amount, nonce: AccountNonce) -> Self {
-        self.circulating_supply = (self.circulating_supply + amount).expect("no overflow");
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+    fn next_token_nonce(nonce: AccountNonce) -> Result<AccountNonce, ApiServerStorageError> {
+        nonce
+            .increment()
+            .ok_or_else(|| ApiServerStorageError::InvalidBlock("token nonce overflow".to_string()))
     }
 
-    pub fn unmint_tokens(mut self, amount: Amount, nonce: AccountNonce) -> Self {
-        self.circulating_supply = (self.circulating_supply - amount).expect("no underflow");
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+    pub fn mint_tokens(
+        mut self,
+        amount: Amount,
+        nonce: AccountNonce,
+    ) -> Result<Self, ApiServerStorageError> {
+        self.circulating_supply = (self.circulating_supply + amount).ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("token circulating supply overflow".to_string())
+        })?;
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
     }
 
-    pub fn freeze(mut self, is_token_unfreezable: IsTokenUnfreezable, nonce: AccountNonce) -> Self {
+    pub fn unmint_tokens(
+        mut self,
+        amount: Amount,
+        nonce: AccountNonce,
+    ) -> Result<Self, ApiServerStorageError> {
+        self.circulating_supply = (self.circulating_supply - amount).ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("token circulating supply underflow".to_string())
+        })?;
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
+    }
+
+    pub fn freeze(
+        mut self,
+        is_token_unfreezable: IsTokenUnfreezable,
+        nonce: AccountNonce,
+    ) -> Result<Self, ApiServerStorageError> {
         self.frozen = IsTokenFrozen::Yes(is_token_unfreezable);
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
     }
 
-    pub fn unfreeze(mut self, nonce: AccountNonce) -> Self {
+    pub fn unfreeze(mut self, nonce: AccountNonce) -> Result<Self, ApiServerStorageError> {
         self.frozen = IsTokenFrozen::No(IsTokenFreezable::Yes);
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
     }
 
-    pub fn lock(mut self, nonce: AccountNonce) -> Self {
+    pub fn lock(mut self, nonce: AccountNonce) -> Result<Self, ApiServerStorageError> {
         self.is_locked = true;
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
     }
 
-    pub fn change_authority(mut self, authority: Destination, nonce: AccountNonce) -> Self {
+    pub fn change_authority(
+        mut self,
+        authority: Destination,
+        nonce: AccountNonce,
+    ) -> Result<Self, ApiServerStorageError> {
         self.authority = authority;
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
     }
 
-    pub fn change_metadata_uri(mut self, metadata_uri: Vec<u8>, nonce: AccountNonce) -> Self {
+    pub fn change_metadata_uri(
+        mut self,
+        metadata_uri: Vec<u8>,
+        nonce: AccountNonce,
+    ) -> Result<Self, ApiServerStorageError> {
         self.metadata_uri = metadata_uri;
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
     }
 }
 
@@ -1537,5 +1589,98 @@ mod tests {
             ),
             UtxoLock::UntilHeight(block_height),
         );
+    }
+
+    #[test]
+    fn storage_model_arithmetic_overflow_and_underflow_return_errors() {
+        use common::{
+            chain::{
+                config::create_unit_test_config,
+                tokens::{IsTokenFreezable, IsTokenFrozen, TokenTotalSupply},
+            },
+            primitives::{H256, per_thousand::PerThousand},
+        };
+        use crypto::{
+            key::{KeyKind, PrivateKey},
+            vrf::{VRFKeyKind, VRFPrivateKey},
+        };
+        use test_utils::random::Seed;
+
+        let mut rng = test_utils::random::make_seedable_rng(Seed(42));
+        let (_, pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+        let (_, vrf_pk) = VRFPrivateKey::new_from_rng(&mut rng, VRFKeyKind::Schnorrkel);
+        let chain_config = create_unit_test_config();
+
+        let delegation = Delegation::new(
+            BlockHeight::new(1),
+            Destination::AnyoneCanSpend,
+            PoolId::new(H256::zero()),
+            Amount::MAX,
+            AccountNonce::new(0),
+        );
+        assert!(matches!(
+            delegation.stake(Amount::from_atoms(1)),
+            Err(ApiServerStorageError::InvalidBlock(_))
+        ));
+
+        let mut pool_data = PoolDataWithExtraInfo::new(PoolData::new(
+            Destination::PublicKey(pk),
+            Amount::from_atoms(100),
+            Amount::ZERO,
+            vrf_pk,
+            PerThousand::new(0).unwrap(),
+            Amount::ZERO,
+        ));
+        pool_data.delegations_balance = Amount::MAX;
+        assert!(matches!(
+            pool_data.increase_delegation_balance(Amount::from_atoms(1)),
+            Err(ApiServerStorageError::InvalidBlock(_))
+        ));
+
+        let order = Order {
+            creation_block_height: BlockHeight::new(1),
+            conclude_destination: Destination::AnyoneCanSpend,
+            initially_asked: Amount::from_atoms(10),
+            initially_given: Amount::from_atoms(10),
+            ask_balance: Amount::from_atoms(10),
+            ask_currency: CoinOrTokenId::Coin,
+            give_balance: Amount::from_atoms(10),
+            give_currency: CoinOrTokenId::Coin,
+            is_frozen: false,
+            next_nonce: AccountNonce::new(u64::MAX),
+        };
+        assert!(matches!(
+            order.clone().fill(&chain_config, BlockHeight::new(1), Amount::from_atoms(1)),
+            Err(ApiServerStorageError::InvalidBlock(_))
+        ));
+        assert!(matches!(
+            order.conclude(),
+            Err(ApiServerStorageError::InvalidBlock(_))
+        ));
+
+        let token = FungibleTokenData {
+            token_ticker: b"TKN".to_vec(),
+            number_of_decimals: 2,
+            metadata_uri: vec![],
+            circulating_supply: Amount::MAX,
+            total_supply: TokenTotalSupply::Unlimited,
+            is_locked: false,
+            frozen: IsTokenFrozen::No(IsTokenFreezable::Yes),
+            authority: Destination::AnyoneCanSpend,
+            next_nonce: AccountNonce::new(0),
+        };
+        assert!(matches!(
+            token.clone().mint_tokens(Amount::from_atoms(1), AccountNonce::new(0)),
+            Err(ApiServerStorageError::InvalidBlock(_))
+        ));
+
+        let empty_token = FungibleTokenData {
+            circulating_supply: Amount::ZERO,
+            ..token
+        };
+        assert!(matches!(
+            empty_token.unmint_tokens(Amount::from_atoms(1), AccountNonce::new(0)),
+            Err(ApiServerStorageError::InvalidBlock(_))
+        ));
     }
 }

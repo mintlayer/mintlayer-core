@@ -346,7 +346,7 @@ fn update(state: &mut GuiState, message: Message) -> Task<Message> {
             }
             Message::EventOccurred(event) => {
                 if let iced::Event::Window(iced::window::Event::CloseRequested) = event {
-                    panic!("Attempted shutdown during initialization")
+                    iced::window::get_latest().and_then(iced::window::close)
                 } else {
                     // While the screen is loading, ignore all events
                     Task::none()

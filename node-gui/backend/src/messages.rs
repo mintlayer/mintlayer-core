@@ -67,6 +67,20 @@ pub struct WalletInfo {
     pub extra_info: WalletExtraInfo,
 }
 
+impl WalletInfo {
+    /// Returns true when a non-cold wallet is more than one block behind the node tip.
+    pub fn is_still_syncing(&self, node_best_block_height: BlockHeight) -> bool {
+        if self.wallet_type == WalletType::Cold {
+            false
+        } else {
+            self.best_block
+                .1
+                .checked_add(1)
+                .is_some_and(|next| next < node_best_block_height)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountInfo {
     pub name: Option<String>,

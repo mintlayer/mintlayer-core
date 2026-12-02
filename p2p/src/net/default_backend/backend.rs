@@ -524,12 +524,12 @@ where
     /// read what it asked for.
     fn egress_budget_significant_share(&self) -> u64 {
         let peer_manager_config = &self.p2p_config.peer_manager_config;
-        let max_peer_count: u64 = (*peer_manager_config.max_inbound_connections
-            + *peer_manager_config.outbound_full_relay_count
-            + *peer_manager_config.outbound_full_relay_extra_count
-            + *peer_manager_config.outbound_block_relay_count
-            + *peer_manager_config.outbound_block_relay_extra_count)
-            as u64;
+        let max_peer_count = u64::try_from(*peer_manager_config.max_inbound_connections)
+            .unwrap_or(u64::MAX)
+            .saturating_add(*peer_manager_config.outbound_full_relay_count as u64)
+            .saturating_add(*peer_manager_config.outbound_full_relay_extra_count as u64)
+            .saturating_add(*peer_manager_config.outbound_block_relay_count as u64)
+            .saturating_add(*peer_manager_config.outbound_block_relay_extra_count as u64);
         let budget = *self.p2p_config.protocol_config.node_egress_byte_budget;
         budget / max_peer_count.max(1)
     }

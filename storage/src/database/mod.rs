@@ -21,6 +21,7 @@ pub use raw::StorageContents;
 
 use std::borrow::Cow;
 
+pub use internal::TryEncodedEntry;
 use internal::{EntryIterator, TxImpl};
 use utils::shallow_clone::ShallowClone;
 
@@ -291,6 +292,72 @@ where
     ) -> crate::Result<impl Iterator<Item = (DbMap::Key, DbMap::Value)> + 'tx> {
         self.greater_equal_iter(key).map(|item| item.map(|(k, v)| (k, v.decode())))
     }
+
+    /// Fallible iterator over entries with key starting with given prefix.
+    pub fn try_prefix_iter<Pfx>(
+        &self,
+        prefix: &Pfx,
+    ) -> crate::Result<impl Iterator<Item = internal::TryEncodedEntry<DbMap>> + 'tx>
+    where
+        Pfx: Encode,
+        DbMap::Key: HasPrefix<Pfx>,
+    {
+        let prefix = prefix.encode();
+        internal::try_prefix_iter::<DbMap, _>(self.dbtx, self.map_id, &prefix)
+    }
+
+    /// Fallible iterator over keys starting with given prefix.
+    pub fn try_prefix_iter_keys<Pfx>(
+        &self,
+        prefix: &Pfx,
+    ) -> crate::Result<impl Iterator<Item = crate::Result<DbMap::Key>> + 'tx>
+    where
+        Pfx: Encode,
+        DbMap::Key: HasPrefix<Pfx>,
+    {
+        let prefix = prefix.encode();
+        internal::try_prefix_iter_keys::<DbMap, _>(self.dbtx, self.map_id, &prefix)
+    }
+
+    /// Fallible iterator over decoded entries with key starting with given prefix.
+    pub fn try_prefix_iter_decoded<Pfx>(
+        &self,
+        prefix: &Pfx,
+    ) -> crate::Result<impl Iterator<Item = crate::Result<(DbMap::Key, DbMap::Value)>> + 'tx>
+    where
+        Pfx: Encode,
+        DbMap::Key: HasPrefix<Pfx>,
+    {
+        self.try_prefix_iter(prefix)
+            .map(|iter| iter.map(|item| item.map(|(k, v)| (k, v.decode()))))
+    }
+
+    /// Fallible iterator over entries with keys greater than or equal to the specified value.
+    pub fn try_greater_equal_iter(
+        &self,
+        key: &DbMap::Key,
+    ) -> crate::Result<impl Iterator<Item = internal::TryEncodedEntry<DbMap>> + 'tx> {
+        let key = key.encode();
+        internal::try_greater_equal_iter::<DbMap, _>(self.dbtx, self.map_id, &key)
+    }
+
+    /// Fallible iterator over keys greater than or equal to the specified value.
+    pub fn try_greater_equal_iter_keys(
+        &self,
+        key: &DbMap::Key,
+    ) -> crate::Result<impl Iterator<Item = crate::Result<DbMap::Key>> + 'tx> {
+        let key = key.encode();
+        internal::try_greater_equal_iter_keys::<DbMap, _>(self.dbtx, self.map_id, &key)
+    }
+
+    /// Fallible iterator over decoded entries with keys greater than or equal to the specified value.
+    pub fn try_greater_equal_iter_decoded(
+        &self,
+        key: &DbMap::Key,
+    ) -> crate::Result<impl Iterator<Item = crate::Result<(DbMap::Key, DbMap::Value)>> + 'tx> {
+        self.try_greater_equal_iter(key)
+            .map(|iter| iter.map(|item| item.map(|(k, v)| (k, v.decode()))))
+    }
 }
 
 /// Represents a mutable view of a key-value map
@@ -332,6 +399,20 @@ where
     {
         let prefix = prefix.encode();
         internal::prefix_iter(self.dbtx, self.map_id, &prefix)
+    }
+
+    /// Fallible iterator over entries with key starting with given prefix.
+    /// Returns both storage cursor errors and key-decode errors via `Item`.
+    pub fn try_prefix_iter<Pfx>(
+        &self,
+        prefix: &Pfx,
+    ) -> crate::Result<impl Iterator<Item = internal::TryEncodedEntry<DbMap>> + '_>
+    where
+        Pfx: Encode,
+        DbMap::Key: HasPrefix<Pfx>,
+    {
+        let prefix = prefix.encode();
+        internal::try_prefix_iter::<DbMap, _>(self.dbtx, self.map_id, &prefix)
     }
 }
 

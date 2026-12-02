@@ -1086,10 +1086,12 @@ impl<K: AccountKeyChains> Account<K> {
             outputs.push(TxOutput::Transfer(output_value, output_destination));
         }
 
+        let next_block_height =
+            crate::wallet::checked_next_height(self.account_info.best_block_height())?;
         let version = self
             .chain_config
             .chainstate_upgrades()
-            .version_at_height(self.account_info.best_block_height().next_height())
+            .version_at_height(next_block_height)
             .1
             .orders_version();
 
@@ -1143,10 +1145,12 @@ impl<K: AccountKeyChains> Account<K> {
             self.get_new_address(db_tx, KeyPurpose::ReceiveFunds)?.1.into_object()
         };
 
+        let next_block_height =
+            crate::wallet::checked_next_height(self.account_info.best_block_height())?;
         let version = self
             .chain_config
             .chainstate_upgrades()
-            .version_at_height(self.account_info.best_block_height().next_height())
+            .version_at_height(next_block_height)
             .1
             .orders_version();
 
@@ -1417,11 +1421,9 @@ impl<K: AccountKeyChains> Account<K> {
             mempool_config,
         )?;
 
-        let new_token_id = make_token_id(
-            &self.chain_config,
-            self.account_info.best_block_height().next_height(),
-            request.inputs(),
-        )?;
+        let next_block_height =
+            crate::wallet::checked_next_height(self.account_info.best_block_height())?;
+        let new_token_id = make_token_id(&self.chain_config, next_block_height, request.inputs())?;
 
         // update the dummy_token_id with the new_token_id
         let old_token_id = request
@@ -1868,6 +1870,16 @@ impl<K: AccountKeyChains> Account<K> {
     /// Used to reset the in-memory state after a failed operation
     pub fn reload_keys(&mut self, db_tx: &impl WalletStorageReadLocked) -> WalletResult<()> {
         self.key_chain.reload_keys(db_tx)?;
+        Ok(())
+    }
+
+    /// Reload the entire account state (keys, output cache, account info) from DB
+    /// to resynchronize memory after a rolled-back write transaction.
+    pub fn reload_from_database(
+        &mut self,
+        db_tx: &impl WalletStorageReadLocked,
+    ) -> WalletResult<()> {
+        *self = Self::load_from_database(self.chain_config.clone(), db_tx, &self.get_account_id())?;
         Ok(())
     }
 
@@ -2436,7 +2448,8 @@ impl<K: AccountKeyChains> Account<K> {
             .checked_add(blocks.len() as u64)
             .ok_or(WalletError::ScanBlockHeightOverflow)?
             .into();
-        let best_block_id = blocks.last().expect("blocks not empty").header().block_id().into();
+        let best_block_id =
+            blocks.last().ok_or(WalletError::ScanNoBlocks)?.header().block_id().into();
 
         self.account_info.update_best_block(best_block_height, best_block_id);
         db_tx.set_account(&self.key_chain.get_account_id(), &self.account_info)?;

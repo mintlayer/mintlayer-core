@@ -72,8 +72,11 @@ pub const BIP44_KEY_INDEX: usize = 4;
 const DEFAULT_KEY_KIND: ExtendedKeyKind = ExtendedKeyKind::Secp256k1Schnorr;
 const DEFAULT_VRF_KEY_KIND: VRFKeyKind = VRFKeyKind::Schnorrkel;
 /// Default size of the number of unused addresses that need to be checked after the
-/// last used address.
+/// Default lookahead size for address derivation.
 pub const LOOKAHEAD_SIZE: u32 = 20;
+
+/// Upper bound on configurable lookahead size to prevent arithmetic overflow and excessive key derivation.
+pub const MAX_LOOKAHEAD_SIZE: u32 = 10_000;
 
 /// KeyChain errors
 #[derive(thiserror::Error, Debug, Eq, PartialEq)]

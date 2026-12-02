@@ -72,7 +72,7 @@ impl BlockProductionInterface for BlockProduction {
         if e2e_public_key == self.e2e_private_key().public_key() {
             return Err(BlockProductionError::InvalidE2EPublicKey);
         }
-        let shared_secret = self.e2e_private_key().shared_secret(&e2e_public_key);
+        let shared_secret = self.e2e_private_key().shared_secret(&e2e_public_key)?;
         let input_data =
             shared_secret.decrypt_then_decode::<GenerateBlockInputData>(&encrypted_input_data)?;
         self.generate_block(input_data, transactions, transaction_ids, packing_strategy)

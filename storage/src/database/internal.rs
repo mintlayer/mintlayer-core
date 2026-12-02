@@ -18,7 +18,7 @@
 use std::borrow::Cow;
 
 use crate::schema;
-use serialization::{EncodeLike, encoded::Encoded};
+use serialization::{DecodeAll, EncodeLike, encoded::Encoded};
 use storage_core::{
     Backend, DbMapId, Error,
     backend::{self, ReadOps},
@@ -117,4 +117,57 @@ pub fn greater_equal_iter_keys<'tx, DbMap: schema::DbMap, Tx: ReadOps>(
 ) -> crate::Result<impl Iterator<Item = DbMap::Key> + use<'tx, DbMap, Tx>> {
     dbtx.greater_equal_iter(map_id, key)
         .map(|iter| iter.map(|(k, _v)| Encoded::from_bytes_unchecked(k).decode()))
+}
+
+fn decode_key<K: serialization::Decode>(bytes: Vec<u8>) -> crate::Result<K> {
+    K::decode_all(&mut bytes.as_slice()).map_err(|_| Error::Fatal(Fatal::DatabaseCorrupted))
+}
+
+pub type TryEncodedEntry<DbMap> = crate::Result<(
+    <DbMap as schema::DbMap>::Key,
+    Encoded<Vec<u8>, <DbMap as schema::DbMap>::Value>,
+)>;
+
+fn decode_entry<DbMap: schema::DbMap>(
+    item: crate::Result<(storage_core::Data, storage_core::Data)>,
+) -> TryEncodedEntry<DbMap> {
+    let (k, v) = item?;
+    let k = decode_key::<DbMap::Key>(k)?;
+    let v = Encoded::from_bytes(v).map_err(|_| Error::Fatal(Fatal::DatabaseCorrupted))?;
+    Ok((k, v))
+}
+
+pub fn try_prefix_iter<'tx, DbMap: schema::DbMap, Tx: ReadOps>(
+    dbtx: &'tx Tx,
+    map_id: DbMapId,
+    prefix: &'_ [u8],
+) -> crate::Result<impl Iterator<Item = TryEncodedEntry<DbMap>> + use<'tx, DbMap, Tx>> {
+    dbtx.try_prefix_iter(map_id, prefix).map(|iter| iter.map(decode_entry::<DbMap>))
+}
+
+pub fn try_prefix_iter_keys<'tx, DbMap: schema::DbMap, Tx: ReadOps>(
+    dbtx: &'tx Tx,
+    map_id: DbMapId,
+    prefix: &'_ [u8],
+) -> crate::Result<impl Iterator<Item = crate::Result<DbMap::Key>> + use<'tx, DbMap, Tx>> {
+    dbtx.try_prefix_iter(map_id, prefix)
+        .map(|iter| iter.map(|item| decode_key::<DbMap::Key>(item?.0)))
+}
+
+pub fn try_greater_equal_iter<'tx, DbMap: schema::DbMap, Tx: ReadOps>(
+    dbtx: &'tx Tx,
+    map_id: DbMapId,
+    key: &'_ [u8],
+) -> crate::Result<impl Iterator<Item = TryEncodedEntry<DbMap>> + use<'tx, DbMap, Tx>> {
+    dbtx.try_greater_equal_iter(map_id, key)
+        .map(|iter| iter.map(decode_entry::<DbMap>))
+}
+
+pub fn try_greater_equal_iter_keys<'tx, DbMap: schema::DbMap, Tx: ReadOps>(
+    dbtx: &'tx Tx,
+    map_id: DbMapId,
+    key: &'_ [u8],
+) -> crate::Result<impl Iterator<Item = crate::Result<DbMap::Key>> + use<'tx, DbMap, Tx>> {
+    dbtx.try_greater_equal_iter(map_id, key)
+        .map(|iter| iter.map(|item| decode_key::<DbMap::Key>(item?.0)))
 }

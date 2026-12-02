@@ -159,7 +159,7 @@ fn unban_peer_manually(#[case] seed: Seed) {
         (time_getter.get_time_getter().get_time() + ban_duration).unwrap()
     );
 
-    peerdb.unban(&address.as_bannable());
+    peerdb.unban(&address.as_bannable()).unwrap();
 
     // The address is no longer banned.
     assert!(!peerdb.is_address_banned(&address.as_bannable()));
@@ -360,7 +360,7 @@ fn undiscourage_peer_manually(#[case] seed: Seed) {
         (time_getter.get_time_getter().get_time() + discouragement_duration).unwrap()
     );
 
-    peerdb.undiscourage(&address.as_bannable());
+    peerdb.undiscourage(&address.as_bannable()).unwrap();
 
     // The address is no longer discouraged.
     assert!(!peerdb.is_address_discouraged(&address.as_bannable()));
@@ -1520,4 +1520,175 @@ fn discouraged_and_offenses_isolate_ipv6_prefix_64(#[case] seed: Seed) {
     assert_eq!(peerdb.record_recent_offense_with_max(sibling1, 60, 12), 60);
     assert_eq!(peerdb.record_recent_offense_with_max(sibling2, 60, 12), 120);
     assert_eq!(peerdb.inherited_recent_offense_score(&sibling3), 60);
+}
+
+#[test]
+fn unban_and_undiscourage_preserve_in_memory_state_on_db_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use p2p_types::bannable_address::BannableAddress;
+
+    use crate::peer_manager::{peerdb::storage::PeerDbStorageWrite, peerdb_common::TransactionRw};
+
+    struct FailDeleteStorage<S> {
+        inner: S,
+        fail_deletes: Arc<AtomicBool>,
+    }
+
+    struct FailDeleteTxRw<Tx> {
+        inner: Tx,
+        fail_deletes: Arc<AtomicBool>,
+    }
+
+    impl<'t, S: PeerDbStorage + 'static> Transactional<'t> for FailDeleteStorage<S> {
+        type TransactionRo = <S as Transactional<'t>>::TransactionRo;
+        type TransactionRw = FailDeleteTxRw<<S as Transactional<'t>>::TransactionRw>;
+
+        fn transaction_ro<'s: 't>(&'s self) -> Result<Self::TransactionRo, storage::Error> {
+            self.inner.transaction_ro()
+        }
+
+        fn transaction_rw<'s: 't>(&'s self) -> Result<Self::TransactionRw, storage::Error> {
+            Ok(FailDeleteTxRw {
+                inner: self.inner.transaction_rw()?,
+                fail_deletes: Arc::clone(&self.fail_deletes),
+            })
+        }
+    }
+
+    impl<Tx: TransactionRw> TransactionRw for FailDeleteTxRw<Tx> {
+        fn abort(self) {
+            self.inner.abort();
+        }
+
+        fn commit(self) -> Result<(), storage::Error> {
+            self.inner.commit()
+        }
+    }
+
+    impl<Tx: PeerDbStorageWrite> PeerDbStorageWrite for FailDeleteTxRw<Tx> {
+        fn set_version(
+            &mut self,
+            version: crate::peer_manager::peerdb_common::StorageVersion,
+        ) -> crate::Result<()> {
+            self.inner.set_version(version)
+        }
+
+        fn set_salt(&mut self, salt: Salt) -> crate::Result<()> {
+            self.inner.set_salt(salt)
+        }
+
+        fn add_known_address(
+            &mut self,
+            address: &p2p_types::socket_address::SocketAddress,
+            state: KnownAddressState,
+        ) -> crate::Result<()> {
+            self.inner.add_known_address(address, state)
+        }
+
+        fn del_known_address(
+            &mut self,
+            address: &p2p_types::socket_address::SocketAddress,
+        ) -> crate::Result<()> {
+            self.inner.del_known_address(address)
+        }
+
+        fn add_banned_address(
+            &mut self,
+            address: &BannableAddress,
+            time: Time,
+        ) -> crate::Result<()> {
+            self.inner.add_banned_address(address, time)
+        }
+
+        fn del_banned_address(&mut self, address: &BannableAddress) -> crate::Result<()> {
+            if self.fail_deletes.load(Ordering::Relaxed) {
+                return Err(storage::Error::Fatal(storage::error::Fatal::DatabaseCorrupted).into());
+            }
+            self.inner.del_banned_address(address)
+        }
+
+        fn add_discouraged_address(
+            &mut self,
+            address: &BannableAddress,
+            time: Time,
+        ) -> crate::Result<()> {
+            self.inner.add_discouraged_address(address, time)
+        }
+
+        fn del_discouraged_address(&mut self, address: &BannableAddress) -> crate::Result<()> {
+            if self.fail_deletes.load(Ordering::Relaxed) {
+                return Err(storage::Error::Fatal(storage::error::Fatal::DatabaseCorrupted).into());
+            }
+            self.inner.del_discouraged_address(address)
+        }
+
+        fn add_anchor_address(
+            &mut self,
+            address: &p2p_types::socket_address::SocketAddress,
+        ) -> crate::Result<()> {
+            self.inner.add_anchor_address(address)
+        }
+
+        fn del_anchor_address(
+            &mut self,
+            address: &p2p_types::socket_address::SocketAddress,
+        ) -> crate::Result<()> {
+            self.inner.del_anchor_address(address)
+        }
+
+        fn normalize_legacy_mapped_address_keys(&mut self) -> crate::Result<bool> {
+            self.inner.normalize_legacy_mapped_address_keys()
+        }
+    }
+
+    impl<S: PeerDbStorage + 'static> PeerDbStorage for FailDeleteStorage<S> {}
+
+    let mut rng = make_seedable_rng(Seed::from_entropy());
+    let fail_deletes = Arc::new(AtomicBool::new(false));
+    let db_store = FailDeleteStorage {
+        inner: peerdb_inmemory_store(),
+        fail_deletes: Arc::clone(&fail_deletes),
+    };
+    let time_getter = BasicTestTimeGetter::new();
+    let chain_config = create_unit_test_config();
+    let mut peerdb = PeerDb::<_>::new(
+        &chain_config,
+        Arc::new(test_p2p_config()),
+        time_getter.get_time_getter(),
+        db_store,
+        &mut rng,
+    )
+    .unwrap();
+
+    let banned_addr: BannableAddress = "198.51.100.10".parse().unwrap();
+    let discouraged_addr: BannableAddress = "198.51.100.11".parse().unwrap();
+    peerdb.ban(banned_addr, Duration::from_secs(600));
+    peerdb.discourage(discouraged_addr);
+
+    fail_deletes.store(true, Ordering::Relaxed);
+    assert!(peerdb.unban(&banned_addr).is_err());
+    assert!(peerdb.is_address_banned(&banned_addr));
+    assert!(peerdb.undiscourage(&discouraged_addr).is_err());
+    assert!(peerdb.is_address_discouraged(&discouraged_addr));
+
+    fail_deletes.store(false, Ordering::Relaxed);
+    peerdb.unban(&banned_addr).unwrap();
+    assert!(!peerdb.is_address_banned(&banned_addr));
+    peerdb.undiscourage(&discouraged_addr).unwrap();
+    assert!(!peerdb.is_address_discouraged(&discouraged_addr));
+    assert_eq!(
+        peerdb.storage.transaction_ro().unwrap().get_banned_addresses().unwrap().len(),
+        0,
+    );
+    assert_eq!(
+        peerdb
+            .storage
+            .transaction_ro()
+            .unwrap()
+            .get_discouraged_addresses()
+            .unwrap()
+            .len(),
+        0,
+    );
 }

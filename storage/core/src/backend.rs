@@ -46,6 +46,24 @@ pub trait ReadOps {
         map_id: DbMapId,
         key: &[u8],
     ) -> crate::Result<impl Iterator<Item = (Data, Data)> + use<'a, Self>>;
+
+    /// Fallible variant of [`Self::prefix_iter`] that propagates backend iteration errors.
+    fn try_prefix_iter<'a>(
+        &'a self,
+        map_id: DbMapId,
+        prefix: &[u8],
+    ) -> crate::Result<impl Iterator<Item = crate::Result<(Data, Data)>> + use<'a, Self>> {
+        self.prefix_iter(map_id, prefix).map(|iter| iter.map(Ok))
+    }
+
+    /// Fallible variant of [`Self::greater_equal_iter`] that propagates backend iteration errors.
+    fn try_greater_equal_iter<'a>(
+        &'a self,
+        map_id: DbMapId,
+        key: &[u8],
+    ) -> crate::Result<impl Iterator<Item = crate::Result<(Data, Data)>> + use<'a, Self>> {
+        self.greater_equal_iter(map_id, key).map(|iter| iter.map(Ok))
+    }
 }
 
 /// Write database operation

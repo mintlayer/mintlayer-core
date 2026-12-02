@@ -494,14 +494,9 @@ impl Tab for WalletTab {
             .get(&self.selected_account)
             .expect("selected account must be known");
 
-        let is_cold_wallet = wallet_info.wallet_type == WalletType::Cold;
-
-        let still_syncing = if is_cold_wallet {
-            false
-        } else {
-            wallet_info.best_block.1.next_height() < node_state.chain_info.best_block_height
-        }
-        .then_some(WalletMessage::StillSyncing);
+        let still_syncing = wallet_info
+            .is_still_syncing(node_state.chain_info.best_block_height)
+            .then_some(WalletMessage::StillSyncing);
 
         // PaneGrid is used to make the left panel resizable
         let pane_grid: Element<WalletMessage> =

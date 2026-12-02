@@ -1156,7 +1156,7 @@ impl OutputCache {
                     }
                     let issuing_height_estimate = match block_info {
                         Some(info) => info.height,
-                        None => best_block_height.next_height(),
+                        None => crate::wallet::checked_next_height(best_block_height)?,
                     };
                     let token_id =
                         make_token_id(chain_config, issuing_height_estimate, tx.inputs())?;

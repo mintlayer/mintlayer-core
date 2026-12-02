@@ -2749,7 +2749,12 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         chain_config: &ChainConfig,
     ) -> Result<(), ApiServerStorageError> {
         let height = Self::block_height_to_postgres_friendly(block_height)?;
-        let amount_str = amount_to_str(pool_data.staker_balance().expect("no overflow"));
+        let staker_balance = pool_data.staker_balance().map_err(|err| {
+            ApiServerStorageError::LowLevelStorageError(format!(
+                "staker balance overflow for pool {pool_id}: {err}"
+            ))
+        })?;
+        let amount_str = amount_to_str(staker_balance);
         let pool_id = Address::new(chain_config, pool_id)
             .map_err(|_| ApiServerStorageError::AddressableError)?;
 
@@ -3439,6 +3444,12 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         Ok(())
     }
 
+    fn decode_ticker_utf8(bytes: &[u8], kind: &str) -> Result<String, ApiServerStorageError> {
+        String::from_utf8(bytes.to_vec()).map_err(|err| {
+            ApiServerStorageError::InvalidBlock(format!("invalid UTF-8 {kind} ticker: {err}"))
+        })
+    }
+
     pub async fn set_fungible_token_issuance(
         &mut self,
         token_id: TokenId,
@@ -3450,6 +3461,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
 
         let authority = Address::new(chain_config, issuance.authority.clone())
             .map_err(|_| ApiServerStorageError::AddressableError)?;
+        let ticker = Self::decode_ticker_utf8(&issuance.token_ticker, "token")?;
 
         self.tx
             .execute(
@@ -3458,7 +3470,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                     &token_id.encode(),
                     &height,
                     &issuance.encode(),
-                    &String::from_utf8(issuance.token_ticker).expect("Ticker is valid UTF-8 string"),
+                    &ticker,
                     &authority.into_string(),
                 ],
             )
@@ -3487,6 +3499,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         let height = Self::block_height_to_postgres_friendly(block_height)?;
         let authority = Address::new(chain_config, issuance.authority.clone())
             .map_err(|_| ApiServerStorageError::AddressableError)?;
+        let ticker = Self::decode_ticker_utf8(&issuance.token_ticker, "token")?;
 
         self.tx
             .execute(
@@ -3503,7 +3516,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                     &token_id.encode(),
                     &height,
                     &issuance.encode(),
-                    &String::from_utf8(issuance.token_ticker).expect("Ticker is valid UTF-8 string"),
+                    &ticker,
                     &authority.into_string(),
                 ],
             )
@@ -3891,6 +3904,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         let ticker = match &issuance {
             NftIssuance::V0(data) => data.metadata.ticker(),
         };
+        let ticker = Self::decode_ticker_utf8(ticker, "NFT")?;
 
         self.tx
             .execute(
@@ -3899,7 +3913,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                     &token_id.encode(),
                     &height,
                     &issuance.encode(),
-                    &String::from_utf8(ticker.clone()).expect("Ticker is valid UTF-8 string"),
+                    &ticker,
                     &owner.encode()
                 ],
             )
@@ -4045,7 +4059,11 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         };
 
         let (decoded_order_id, order) = decode_order_from_row(&data, chain_config)?;
-        assert_eq!(order_id, decoded_order_id);
+        if order_id != decoded_order_id {
+            return Err(ApiServerStorageError::DeserializationError(format!(
+                "order id mismatch: expected {order_id}, decoded {decoded_order_id}"
+            )));
+        }
 
         Ok(Some(order))
     }

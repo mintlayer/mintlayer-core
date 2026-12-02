@@ -1694,7 +1694,8 @@ where
         // otherwise the by-authority listing keeps serving the old authority.
         let same_height_authority_change = token_data
             .clone()
-            .change_authority(random_destination2.clone(), token_data.next_nonce);
+            .change_authority(random_destination2.clone(), token_data.next_nonce)
+            .unwrap();
         db_tx
             .set_fungible_token_data(
                 random_token_id,
@@ -1733,7 +1734,9 @@ where
                 Amount::from_atoms(rng.random_range(1..1000)),
                 token_data.next_nonce,
             )
-            .lock(token_data.next_nonce.increment().unwrap());
+            .unwrap()
+            .lock(token_data.next_nonce.increment().unwrap())
+            .unwrap();
 
         db_tx
             .set_fungible_token_data(
@@ -1772,7 +1775,8 @@ where
         let random_destination2 = Destination::PublicKeyHash(PublicKeyHash::from(&pk2));
         let token_change_authority = locked_token_data
             .clone()
-            .change_authority(random_destination2.clone(), locked_token_data.next_nonce);
+            .change_authority(random_destination2.clone(), locked_token_data.next_nonce)
+            .unwrap();
 
         db_tx
             .set_fungible_token_data(
@@ -2197,7 +2201,8 @@ async fn orders<'a, S: for<'b> Transactional<'b>>(rng: &mut impl CryptoRng, stor
     );
 
     // Fill one order
-    let order2_filled = order2.clone().fill(&chain_config, block_height, Amount::from_atoms(1));
+    let order2_filled =
+        order2.clone().fill(&chain_config, block_height, Amount::from_atoms(1)).unwrap();
     db_tx
         .set_order_at_height(order2_id, &order2_filled, block_height.next_height())
         .await
@@ -2600,7 +2605,8 @@ where
     };
     let token_at_h30 = token_at_h10
         .clone()
-        .mint_tokens(Amount::from_atoms(500), token_at_h10.next_nonce);
+        .mint_tokens(Amount::from_atoms(500), token_at_h10.next_nonce)
+        .unwrap();
     db_tx
         .set_fungible_token_issuance(token_id, h10, token_at_h10.clone())
         .await
@@ -2640,7 +2646,8 @@ where
         CoinOrTokenId::Coin,
         CoinOrTokenId::TokenId(token_id),
     );
-    let order_at_h30 = order_at_h10.clone().fill(&chain_config, h30, Amount::from_atoms(1));
+    let order_at_h30 =
+        order_at_h10.clone().fill(&chain_config, h30, Amount::from_atoms(1)).unwrap();
     db_tx.set_order_at_height(order_id, &order_at_h10, h10).await.unwrap();
     db_tx.set_order_at_height(order_id, &order_at_h30, h30).await.unwrap();
 
@@ -2744,8 +2751,8 @@ where
         CoinOrTokenId::TokenId(token_id),
     );
     let fill_amount = (order_created.initially_asked / 2).unwrap();
-    let order_filled = order_created.clone().fill(&chain_config, h20, fill_amount);
-    let order_concluded = order_filled.clone().conclude();
+    let order_filled = order_created.clone().fill(&chain_config, h20, fill_amount).unwrap();
+    let order_concluded = order_filled.clone().conclude().unwrap();
 
     // creation: the give amount is credited to the open-order bucket
     db_tx.set_order_at_height(order_id, &order_created, h10).await.unwrap();
@@ -3146,8 +3153,12 @@ where
 
     // a fully filled (concluded) order is no longer part of the book
     let block_height = BlockHeight::new(100);
-    let order1_concluded =
-        order1.clone().fill(&chain_config, block_height, order1.ask_balance).conclude();
+    let order1_concluded = order1
+        .clone()
+        .fill(&chain_config, block_height, order1.ask_balance)
+        .unwrap()
+        .conclude()
+        .unwrap();
     db_tx
         .set_order_at_height(order1_id, &order1_concluded, block_height.next_height())
         .await

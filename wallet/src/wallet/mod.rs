@@ -324,6 +324,12 @@ pub enum WalletError {
     },
     #[error("Block height overflow while scanning blocks")]
     ScanBlockHeightOverflow,
+    #[error("Lookahead size must be between 1 and {0}")]
+    InvalidLookaheadSize(u32),
+}
+
+pub(crate) fn checked_next_height(height: BlockHeight) -> WalletResult<BlockHeight> {
+    height.checked_add(1).ok_or(WalletError::ScanBlockHeightOverflow)
 }
 
 /// Result type used for the wallet
@@ -818,9 +824,10 @@ where
             &mut db_tx,
             &self.signer_provider,
         )?;
-        self.next_unused_account = accounts.pop_last().expect("not empty accounts");
-        self.accounts = accounts;
+        let next_unused_account = accounts.pop_last().ok_or(WalletError::WalletNotInitialized)?;
         db_tx.commit()?;
+        self.next_unused_account = next_unused_account;
+        self.accounts = accounts;
         Ok(())
     }
 
@@ -829,15 +836,9 @@ where
         &mut self,
         wallet_events: Option<&impl WalletEvents>,
     ) -> WalletResult<()> {
-        let mut db_tx = self.db.transaction_rw(None)?;
-
-        for account in self.accounts.values_mut() {
-            account.reset_inmempool_txs_to_inactive(&mut db_tx, wallet_events)?;
-        }
-
-        db_tx.commit()?;
-
-        Ok(())
+        self.for_accounts_rw(false, |account, db_tx| {
+            account.reset_inmempool_txs_to_inactive(db_tx, wallet_events)
+        })
     }
 
     fn reset_wallet_transactions(
@@ -1076,6 +1077,10 @@ where
         lookahead_size: u32,
         force_reduce: bool,
     ) -> WalletResult<()> {
+        ensure!(
+            lookahead_size > 0 && lookahead_size <= crate::key_chain::MAX_LOOKAHEAD_SIZE,
+            WalletError::InvalidLookaheadSize(crate::key_chain::MAX_LOOKAHEAD_SIZE)
+        );
         let last_used = self.accounts.values().fold(None, |last, acc| {
             let usage = acc.get_addresses_usage(KeyPurpose::ReceiveFunds);
             std::cmp::max(last, usage.last_used().map(U31::into_u32))
@@ -1095,9 +1100,10 @@ where
             &mut db_tx,
             &self.signer_provider,
         )?;
-        self.next_unused_account = accounts.pop_last().expect("not empty accounts");
-        self.accounts = accounts;
+        let next_unused_account = accounts.pop_last().ok_or(WalletError::WalletNotInitialized)?;
         db_tx.commit()?;
+        self.next_unused_account = next_unused_account;
+        self.accounts = accounts;
 
         Ok(())
     }
@@ -1111,9 +1117,13 @@ where
     }
 
     pub fn wallet_info(&self) -> (H256, Vec<Option<String>>) {
-        let acc_id = self.accounts.values().next().expect("not empty").get_account_id();
+        let acc_hash = self
+            .accounts
+            .values()
+            .next()
+            .map_or_else(H256::zero, |acc| hash_encoded(&acc.get_account_id()));
         let names = self.accounts.values().map(|acc| acc.name().clone()).collect();
-        (hash_encoded(&acc_id), names)
+        (acc_hash, names)
     }
 
     pub fn hardware_wallet_info(&self) -> Option<HardwareWalletFullInfo> {
@@ -1146,11 +1156,7 @@ where
         name: Option<String>,
     ) -> WalletResult<(U31, Option<String>)> {
         ensure!(
-            self.accounts
-                .values()
-                .last()
-                .expect("must have a default account")
-                .has_transactions(),
+            self.accounts.values().last().is_some_and(|acc| acc.has_transactions()),
             WalletError::EmptyLastAccount
         );
         ensure!(
@@ -1174,25 +1180,31 @@ where
         )
         .await?;
 
-        self.next_unused_account.1.set_name(name.clone(), &mut db_tx)?;
+        // Read before swapping so an aborted/failed DB commit doesn't leave accounts swapped in memory.
+        let (best_block_id, best_block_height) = self.next_unused_account.1.best_block();
+        let db_res = (|| -> WalletResult<()> {
+            self.next_unused_account.1.set_name(name.clone(), &mut db_tx)?;
+            next_unused_account.1.update_best_block(
+                &mut db_tx,
+                best_block_height,
+                best_block_id,
+            )?;
+            db_tx.commit()?;
+            Ok(())
+        })();
+
+        if let Err(err) = db_res {
+            let ro_tx = self.db.transaction_ro()?;
+            self.next_unused_account.1.reload_from_database(&ro_tx)?;
+            return Err(err);
+        }
+
         std::mem::swap(&mut self.next_unused_account, &mut next_unused_account);
-        let (next_account_index, next_account) = next_unused_account;
+        let (promoted_account_index, promoted_account) = next_unused_account;
 
-        // no need to rescan the blockchain from the start for the next unused account as we have been
-        // scanning for addresses of the previous next unused account and it is not allowed to create a gap in
-        // the account indexes
-        let (best_block_id, best_block_height) = next_account.best_block();
-        self.next_unused_account.1.update_best_block(
-            &mut db_tx,
-            best_block_height,
-            best_block_id,
-        )?;
+        self.accounts.insert(promoted_account_index, promoted_account);
 
-        db_tx.commit()?;
-
-        self.accounts.insert(next_account_index, next_account);
-
-        Ok((next_account_index, name))
+        Ok((promoted_account_index, name))
     }
 
     pub fn set_account_name(
@@ -1216,13 +1228,70 @@ where
     ) -> WalletResult<T> {
         let mut db_tx = self.db.transaction_rw(None)?;
         let account = Self::get_account_mut(&mut self.accounts, account_index)?;
-        let value = f(account, &mut db_tx)?;
-        // The in-memory wallet state has already changed, so rolling back
-        // the DB transaction will make the wallet state inconsistent.
-        // This should not happen with the sqlite backend in normal situations,
-        // so let's abort the process instead.
-        db_tx.commit().expect("RW transaction commit failed unexpectedly");
-        Ok(value)
+        match f(account, &mut db_tx) {
+            Ok(value) => {
+                if let Err(err) = db_tx.commit() {
+                    let ro_tx = self.db.transaction_ro()?;
+                    account.reload_from_database(&ro_tx)?;
+                    return Err(err.into());
+                }
+                Ok(value)
+            }
+            Err(err) => {
+                db_tx.abort();
+                let ro_tx = self.db.transaction_ro()?;
+                account.reload_from_database(&ro_tx)?;
+                Err(err)
+            }
+        }
+    }
+
+    fn reload_accounts_from_db(
+        db: &Store<B>,
+        accounts: &mut BTreeMap<U31, Account<P::K>>,
+        next_unused_account: Option<&mut Account<P::K>>,
+    ) -> WalletResult<()> {
+        let ro_tx = db.transaction_ro()?;
+        for account in accounts.values_mut() {
+            account.reload_from_database(&ro_tx)?;
+        }
+        if let Some(unused) = next_unused_account {
+            unused.reload_from_database(&ro_tx)?;
+        }
+        Ok(())
+    }
+
+    fn for_accounts_rw(
+        &mut self,
+        include_unused: bool,
+        mut f: impl FnMut(&mut Account<P::K>, &mut StoreTxRw<B>) -> WalletResult<()>,
+    ) -> WalletResult<()> {
+        let mut db_tx = self.db.transaction_rw(None)?;
+        let res = (|| {
+            for account in self.accounts.values_mut() {
+                f(account, &mut db_tx)?;
+            }
+            if include_unused {
+                f(&mut self.next_unused_account.1, &mut db_tx)?;
+            }
+            Ok(())
+        })();
+
+        let unused = include_unused.then_some(&mut self.next_unused_account.1);
+        match res {
+            Ok(()) => {
+                if let Err(err) = db_tx.commit() {
+                    Self::reload_accounts_from_db(&self.db, &mut self.accounts, unused)?;
+                    return Err(err.into());
+                }
+                Ok(())
+            }
+            Err(err) => {
+                db_tx.abort();
+                Self::reload_accounts_from_db(&self.db, &mut self.accounts, unused)?;
+                Err(err)
+            }
+        }
     }
 
     fn for_account_rw_unlocked<T>(
@@ -1244,8 +1313,11 @@ where
             &mut self.signer_provider,
         ) {
             Ok(value) => {
-                // Abort the process if the DB transaction fails. See `for_account_rw` for more information.
-                db_tx.commit().expect("RW transaction commit failed unexpectedly");
+                if let Err(err) = db_tx.commit() {
+                    let ro_tx = self.db.transaction_ro()?;
+                    account.reload_keys(&ro_tx)?;
+                    return Err(err.into());
+                }
                 Ok(value)
             }
             Err(err) => {
@@ -1283,8 +1355,11 @@ where
 
         match result {
             Ok(value) => {
-                // Abort the process if the DB transaction fails. See `for_account_rw` for more information.
-                db_tx.commit().expect("RW transaction commit failed unexpectedly");
+                if let Err(err) = db_tx.commit() {
+                    let ro_tx = self.db.transaction_ro()?;
+                    account.reload_keys(&ro_tx)?;
+                    return Err(err.into());
+                }
                 Ok(value)
             }
             Err(err) => {
@@ -1331,7 +1406,7 @@ where
         error_mapper: impl FnOnce(WalletError) -> WalletError + Send,
     ) -> WalletResult<(SignedTxWithFees, AddlData)> {
         let (_, best_block_height) = self.get_best_block_for_account(account_index)?;
-        let next_block_height = best_block_height.next_height();
+        let next_block_height = checked_next_height(best_block_height)?;
 
         self.async_for_account_rw_unlocked(
             account_index,
@@ -2361,9 +2436,11 @@ where
                 TxAdditionalInfo::new(),
             )
             .await?;
+        let next_block_height =
+            checked_next_height(self.get_best_block_for_account(account_index)?.1)?;
         let token_id = make_token_id(
             self.chain_config.as_ref(),
-            self.get_best_block_for_account(account_index)?.1.next_height(),
+            next_block_height,
             tx.transaction().inputs(),
         )?;
         Ok((token_id, tx))
@@ -2403,9 +2480,11 @@ where
             )
             .await?;
 
+        let next_block_height =
+            checked_next_height(self.get_best_block_for_account(account_index)?.1)?;
         let token_id = make_token_id(
             self.chain_config.as_ref(),
-            self.get_best_block_for_account(account_index)?.1.next_height(),
+            next_block_height,
             signed_transaction.transaction().inputs(),
         )?;
         Ok((token_id, signed_transaction))
@@ -2479,7 +2558,7 @@ where
         current_fee_rate: FeeRate,
     ) -> WalletResult<PartiallySignedTransaction> {
         let (_, best_block_height) = self.get_best_block_for_account(account_index)?;
-        let next_block_height = best_block_height.next_height();
+        let next_block_height = checked_next_height(best_block_height)?;
 
         let ptx_additional_info =
             PtxAdditionalInfo::new().with_pool_info(pool_id, PoolAdditionalInfo { staker_balance });
@@ -2745,7 +2824,7 @@ where
         Vec<SignatureStatus>,
     )> {
         let (_, best_block_height) = self.get_best_block_for_account(account_index)?;
-        let next_block_height = best_block_height.next_height();
+        let next_block_height = checked_next_height(best_block_height)?;
 
         self.async_for_account_key_chain_rw_unlocked(
             account_index,
@@ -2846,14 +2925,27 @@ where
     ) -> WalletResult<()> {
         loop {
             let mut db_tx = self.db.transaction_rw(None)?;
-            let added_new_tx_in_unused_acc = self.next_unused_account.1.scan_new_blocks(
+            let added_new_tx_in_unused_acc = match self.next_unused_account.1.scan_new_blocks(
                 &mut db_tx,
                 wallet_events,
                 common_block_height,
                 &blocks,
-            )?;
-
-            db_tx.commit()?;
+            ) {
+                Ok(added) => {
+                    if let Err(err) = db_tx.commit() {
+                        let ro_tx = self.db.transaction_ro()?;
+                        self.next_unused_account.1.reload_from_database(&ro_tx)?;
+                        return Err(err.into());
+                    }
+                    added
+                }
+                Err(err) => {
+                    db_tx.abort();
+                    let ro_tx = self.db.transaction_ro()?;
+                    self.next_unused_account.1.reload_from_database(&ro_tx)?;
+                    return Err(err);
+                }
+            };
 
             if added_new_tx_in_unused_acc {
                 self.create_next_account(None).await?;
@@ -2873,21 +2965,9 @@ where
         best_block_height: BlockHeight,
         best_block_id: Id<GenBlock>,
     ) -> WalletResult<()> {
-        let mut db_tx = self.db.transaction_rw(None)?;
-
-        for account in self.accounts.values_mut() {
-            account.update_best_block(&mut db_tx, best_block_height, best_block_id)?;
-        }
-
-        self.next_unused_account.1.update_best_block(
-            &mut db_tx,
-            best_block_height,
-            best_block_id,
-        )?;
-
-        db_tx.commit()?;
-
-        Ok(())
+        self.for_accounts_rw(true, |account, db_tx| {
+            account.update_best_block(db_tx, best_block_height, best_block_id)
+        })
     }
 
     /// Adds unconfirmed transactions and UTXOs from the mempool
@@ -2896,15 +2976,9 @@ where
         transactions: &[SignedTransaction],
         wallet_events: &impl WalletEvents,
     ) -> WalletResult<()> {
-        let mut db_tx = self.db.transaction_rw(None)?;
-
-        for account in self.accounts.values_mut() {
-            account.scan_new_inmempool_transactions(transactions, &mut db_tx, wallet_events)?;
-        }
-
-        db_tx.commit()?;
-
-        Ok(())
+        self.for_accounts_rw(false, |account, db_tx| {
+            account.scan_new_inmempool_transactions(transactions, db_tx, wallet_events)
+        })
     }
 
     /// Save an unconfirmed transaction in case we need to rebroadcast it later
@@ -2914,16 +2988,10 @@ where
         transaction: SignedTransaction,
         wallet_events: &impl WalletEvents,
     ) -> WalletResult<()> {
-        let mut db_tx = self.db.transaction_rw(None)?;
-
         let txs = [transaction];
-        for account in self.accounts.values_mut() {
-            account.scan_new_inactive_transactions(&txs, &mut db_tx, wallet_events)?;
-        }
-
-        db_tx.commit()?;
-
-        Ok(())
+        self.for_accounts_rw(false, |account, db_tx| {
+            account.scan_new_inactive_transactions(&txs, db_tx, wallet_events)
+        })
     }
 
     /// Save an unconfirmed transaction for a specific account in case we need to rebroadcast it later
@@ -2940,10 +3008,10 @@ where
     }
 
     pub fn set_median_time(&mut self, median_time: BlockTimestamp) -> WalletResult<()> {
-        self.latest_median_time = median_time;
         let mut db_tx = self.db.transaction_rw(None)?;
         db_tx.set_median_time(median_time)?;
         db_tx.commit()?;
+        self.latest_median_time = median_time;
         Ok(())
     }
 }

@@ -2134,15 +2134,13 @@ where
                 response_sender.send(Ok(()));
             }
             PeerManagerEvent::Unban(address, response_sender) => {
-                self.peerdb.unban(&address);
-                response_sender.send(Ok(()));
+                response_sender.send(self.peerdb.unban(&address));
             }
             PeerManagerEvent::ListDiscouraged(response_sender) => {
                 response_sender.send(self.peerdb.list_discouraged().collect())
             }
             PeerManagerEvent::Undiscourage(address, response_sender) => {
-                self.peerdb.undiscourage(&address);
-                response_sender.send(Ok(()));
+                response_sender.send(self.peerdb.undiscourage(&address));
             }
             PeerManagerEvent::EnableNetworking {
                 enable,
@@ -2387,8 +2385,8 @@ where
             // If a ping has already been sent, wait for a reply first, do not send another ping request!
             match &peer.sent_ping {
                 Some(sent_ping) => {
-                    let timeout_time = (sent_ping.timestamp + *self.p2p_config.ping_timeout)
-                        .expect("Both times are local, so this can't happen");
+                    let timeout_time =
+                        sent_ping.timestamp.saturating_duration_add(*self.p2p_config.ping_timeout);
                     if now >= timeout_time {
                         log::info!("Ping check: dead peer detected: {peer_id}");
                         dead_peers.push(*peer_id);
@@ -2436,9 +2434,9 @@ where
         let last_heartbeat_time = self.last_heartbeat_time.unwrap_or(self.init_time);
 
         let next_heartbeat_min_time =
-            (last_heartbeat_time + HEARTBEAT_INTERVAL_MIN).expect("Cannot happen");
+            last_heartbeat_time.saturating_duration_add(HEARTBEAT_INTERVAL_MIN);
         let next_heartbeat_max_time =
-            (last_heartbeat_time + HEARTBEAT_INTERVAL_MAX).expect("Cannot happen");
+            last_heartbeat_time.saturating_duration_add(HEARTBEAT_INTERVAL_MAX);
 
         (now >= next_heartbeat_min_time && is_early_heartbeat) || now >= next_heartbeat_max_time
     }
@@ -2469,7 +2467,7 @@ where
         let last_time = self.last_dns_query_time.unwrap_or(self.init_time);
 
         let now = self.time_getter.get_time();
-        let next_time = (last_time + DNS_SEED_QUERY_INTERVAL).expect("Cannot happen");
+        let next_time = last_time.saturating_duration_add(DNS_SEED_QUERY_INTERVAL);
 
         // Query the dns seed if some time has passed, but we still don't have peers
         // or if the tip is stale.
@@ -2484,8 +2482,7 @@ where
         if ping_check_enabled {
             let now = self.time_getter.get_time();
             let last_time = self.last_ping_check_time.unwrap_or(self.init_time);
-            let next_time =
-                (last_time + *self.p2p_config.ping_check_period).expect("Cannot happen");
+            let next_time = last_time.saturating_duration_add(*self.p2p_config.ping_check_period);
 
             now >= next_time
         } else {

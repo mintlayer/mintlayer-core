@@ -125,8 +125,7 @@ impl HandshakeHandler {
         // Note: in tests max_clock_diff can be very large, e.g. larger than local_time_start's
         // duration since epoch, so use saturating subtraction here.
         let accepted_peer_time_start = local_time_start.saturating_duration_sub(max_offset);
-        let accepted_peer_time_end = (local_time_end + max_offset)
-            .expect("Local time plus a small offset should not overflow");
+        let accepted_peer_time_end = local_time_end.saturating_duration_add(max_offset);
         let accepted_peer_time = accepted_peer_time_start..=accepted_peer_time_end;
 
         let remote_time = Time::from_duration_since_epoch(remote_time.as_duration_since_epoch());

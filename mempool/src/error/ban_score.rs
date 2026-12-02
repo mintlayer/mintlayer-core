@@ -172,6 +172,7 @@ impl MempoolBanScore for ReorgError {
             ReorgError::OldTipIndex => 0,
             ReorgError::NewTipIndex => 0,
             ReorgError::BlockNotFound(_) => 0,
+            ReorgError::GenesisReached(_, _) => 0,
         }
     }
 }

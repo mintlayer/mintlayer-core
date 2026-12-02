@@ -9316,3 +9316,58 @@ async fn scan_new_blocks_rejects_invalid_scan_data() {
         )
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn set_lookahead_size_rejects_out_of_range_values() {
+    let chain_config = Arc::new(create_regtest());
+    let mut wallet = create_wallet(chain_config).await;
+
+    let err_zero = wallet.set_lookahead_size(0, false).unwrap_err();
+    assert!(matches!(err_zero, WalletError::InvalidLookaheadSize(_)));
+
+    let max_lookahead = crate::key_chain::MAX_LOOKAHEAD_SIZE;
+    let err_too_large = wallet.set_lookahead_size(max_lookahead + 1, false).unwrap_err();
+    assert_eq!(
+        err_too_large.to_string(),
+        WalletError::InvalidLookaheadSize(max_lookahead).to_string(),
+    );
+
+    wallet.set_lookahead_size(max_lookahead, false).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn rolled_back_account_mutations_reload_name_and_standalone_keys() {
+    use crate::key_chain::AccountKeyChains;
+
+    let chain_config = Arc::new(create_regtest());
+    let mut wallet = create_wallet(chain_config).await;
+
+    let mut rng = make_seedable_rng(Seed::from_entropy());
+    let (sk, pk) =
+        crypto::key::PrivateKey::new_from_rng(&mut rng, crypto::key::KeyKind::Secp256k1Schnorr);
+    let dest = Destination::PublicKey(pk.clone());
+    let dest_pkh = Destination::PublicKeyHash((&pk).into());
+
+    let err = wallet
+        .for_account_rw(DEFAULT_ACCOUNT_INDEX, |acc, db_tx| {
+            acc.set_name(Some("dirty".to_string()), db_tx)?;
+            Err::<(), _>(WalletError::EmptyAccountName)
+        })
+        .unwrap_err();
+    assert!(matches!(err, WalletError::EmptyAccountName));
+    assert_eq!(
+        wallet.accounts.get(&DEFAULT_ACCOUNT_INDEX).unwrap().name(),
+        &None,
+    );
+
+    let err = wallet
+        .for_account_rw_unlocked(DEFAULT_ACCOUNT_INDEX, |acc, db_tx, _, _| {
+            acc.add_standalone_private_key(db_tx, sk, Some("dirty-key".to_string()))?;
+            Err::<(), _>(WalletError::EmptyAccountName)
+        })
+        .unwrap_err();
+    assert!(matches!(err, WalletError::EmptyAccountName));
+    let key_chain = wallet.accounts.get(&DEFAULT_ACCOUNT_INDEX).unwrap().key_chain();
+    assert!(!key_chain.has_private_key_for_destination(&dest));
+    assert!(!key_chain.has_private_key_for_destination(&dest_pkh));
+}

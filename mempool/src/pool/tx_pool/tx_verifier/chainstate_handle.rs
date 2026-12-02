@@ -33,6 +33,7 @@ use common::{
     },
     primitives::{Amount, Id},
 };
+use logging::log;
 use orders_accounting::{
     OrderData, OrdersAccountingStorageRead, OrdersAccountingUndo, OrdersAccountingView,
 };
@@ -262,9 +263,6 @@ impl TransactionVerifierStorageRef for ChainstateHandle {
         let block_id = *block_id;
         self.call(move |c| c.get_gen_block_index_for_persisted_block(&block_id))
             .map_err(|e| match e {
-                // TODO Handle this properly. For now we just panic on non-storage errors which should
-                // not happen. A more principled solution is to have a more accurate error types that
-                // communicate that so panics can be avoided completely.
                 Error::Chainstate(e) => match e {
                     ChainstateError::ProcessBlockError(chainstate::BlockError::StorageError(e)) => {
                         e
@@ -272,13 +270,32 @@ impl TransactionVerifierStorageRef for ChainstateHandle {
                     ChainstateError::FailedToReadProperty(
                         chainstate::PropertyQueryError::StorageError(e),
                     ) => e,
-                    _ => panic!("unexpected non-storage error"),
+                    other => {
+                        log::error!(
+                            "Unexpected chainstate error while fetching gen block index {block_id:x}: {other}"
+                        );
+                        storage_result::Error::Fatal(storage_result::Fatal::InternalError(
+                            other.to_string(),
+                        ))
+                    }
                 },
-                // TODO Handle this properly. This is a consequence of the error being
-                // `storage_result::Error` rather than `Self::Error`.
-                Error::Subsystem(_) => panic!("subsystem failure"),
+                Error::Subsystem(e) => {
+                    log::error!(
+                        "Subsystem failure while fetching gen block index {block_id:x}: {e}"
+                    );
+                    storage_result::Error::Fatal(storage_result::Fatal::InternalError(
+                        e.to_string(),
+                    ))
+                }
                 // Only ever produced by `get_undo_data`, never by this call.
-                Error::UnsupportedUndoDataSource(_) => panic!("unexpected non-storage error"),
+                Error::UnsupportedUndoDataSource(source) => {
+                    log::error!(
+                        "Unexpected undo data source {source:?} while fetching gen block index {block_id:x}"
+                    );
+                    storage_result::Error::Fatal(storage_result::Fatal::InternalError(format!(
+                        "unexpected undo data source {source:?}"
+                    )))
+                }
             })
     }
 

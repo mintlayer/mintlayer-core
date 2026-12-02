@@ -432,52 +432,62 @@ where
                     is_reachable,
                 ) {
                     (Some(ip), false, true) => {
-                        let connection_info = new_state
-                            .connection_info()
-                            .expect("Connection info must be present for a reachable address");
-                        dns_server_cmd_tx
-                            .send(DnsServerCommand::AddAddress(
+                        if let Some(connection_info) = new_state.connection_info() {
+                            if let Err(err) = dns_server_cmd_tx.send(DnsServerCommand::AddAddress(
                                 ip,
                                 connection_info.peer_software_info.clone(),
-                            ))
-                            .expect("sending must succeed (AddAddress)");
+                            )) {
+                                log::error!(
+                                    "Failed to send AddAddress to DNS server for {ip}: {err}"
+                                );
+                            }
+                        } else {
+                            log::error!("Connection info missing for reachable address {address}");
+                        }
                     }
                     (Some(ip), true, false) => {
-                        dns_server_cmd_tx
-                            .send(DnsServerCommand::DelAddress(ip))
-                            .expect("sending must succeed (DelAddress)");
+                        if let Err(err) = dns_server_cmd_tx.send(DnsServerCommand::DelAddress(ip)) {
+                            log::error!("Failed to send DelAddress to DNS server for {ip}: {err}");
+                        }
                     }
                     _ => {}
                 }
 
                 if new_state.is_persistent() {
-                    let connection_info = new_state
-                        .connection_info()
-                        .expect("Connection info must be present for a persistent address");
-                    update_db(storage, |tx| {
-                        tx.add_address(
-                            &address,
-                            &AddressInfo {
-                                software_info: connection_info.peer_software_info.clone(),
-                                last_addr_list_request_time: connection_info
-                                    .last_addr_list_request_time
-                                    .map(|time| time.as_duration_since_epoch()),
-                            },
-                        )
-                    })
-                    .expect("update_db must succeed (add_address)");
-                } else if old_state.is_persistent() {
-                    update_db(storage, |tx| tx.del_address(&address))
-                        .expect("update_db must succeed (del_address)");
+                    if let Some(connection_info) = new_state.connection_info() {
+                        if let Err(err) = update_db(storage, |tx| {
+                            tx.add_address(
+                                &address,
+                                &AddressInfo {
+                                    software_info: connection_info.peer_software_info.clone(),
+                                    last_addr_list_request_time: connection_info
+                                        .last_addr_list_request_time
+                                        .map(|time| time.as_duration_since_epoch()),
+                                },
+                            )
+                        }) {
+                            log::error!("DB failure when adding address {address}: {err}");
+                        }
+                    } else {
+                        log::error!("Connection info missing for persistent address {address}");
+                    }
+                } else if old_state.is_persistent()
+                    && let Err(err) = update_db(storage, |tx| tx.del_address(&address))
+                {
+                    log::error!("DB failure when deleting address {address}: {err}");
                 }
             }
             CrawlerCommand::MarkAsBanned { address, ban_until } => {
-                update_db(storage, |tx| tx.add_banned_address(&address, ban_until))
-                    .expect("update_db must succeed (add_banned_address)");
+                if let Err(err) =
+                    update_db(storage, |tx| tx.add_banned_address(&address, ban_until))
+                {
+                    log::error!("DB failure when marking address {address:?} as banned: {err}");
+                }
             }
             CrawlerCommand::RemoveBannedStatus { address } => {
-                update_db(storage, |tx| tx.del_banned_address(&address))
-                    .expect("update_db must succeed (del_banned_address)");
+                if let Err(err) = update_db(storage, |tx| tx.del_banned_address(&address)) {
+                    log::error!("DB failure when removing banned status for {address:?}: {err}");
+                }
             }
         }
     }

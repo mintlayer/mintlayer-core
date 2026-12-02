@@ -408,7 +408,7 @@ pub async fn setup(
         options.top_level.data_dir.as_ref(),
         options.top_level.create_data_dir_if_missing,
     )
-    .expect("Failed to prepare data directory");
+    .context("Failed to prepare data directory")?;
 
     // Lock data dir
     let lock_file = lock_data_dir(&data_dir)?;
@@ -811,8 +811,9 @@ async fn start(
                 if let Some(storage_subdir_name) = storage_config.subdirectory_name() {
                     let path = datadir_path.join(storage_subdir_name);
                     if path.exists() {
-                        std::fs::remove_dir_all(path)
-                            .expect("Removing chainstate storage directory must succeed");
+                        std::fs::remove_dir_all(path).context(
+                            "Failed to remove incompatible chainstate storage directory",
+                        )?;
                     }
                 }
 

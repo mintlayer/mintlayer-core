@@ -214,12 +214,12 @@ where
             tokio::select! {
                 block_id = new_tip_receiver.recv() => {
                     // This error can only occur when chainstate drops an events subscriber.
-                    let block_id = block_id.expect("New tip sender was closed");
+                    let block_id = block_id.ok_or(P2pError::ChannelClosed)?;
                     self.handle_new_tip(block_id).await?;
                 },
 
                 tx_proc = tx_processed_receiver.recv() => {
-                    let tx_proc = tx_proc.expect("Transaction processed sender closed");
+                    let tx_proc = tx_proc.ok_or(P2pError::ChannelClosed)?;
                     self.handle_transaction_processed(&tx_proc)?;
                 },
 

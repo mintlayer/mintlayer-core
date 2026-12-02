@@ -117,14 +117,8 @@ pub fn view_left_panel(
             .on_press(WalletMessage::SelectPanel(panel))
             .padding(panel_button_row_padding)
     };
-    let is_cold_wallet = wallet_info.wallet_type == WalletType::Cold;
-
     // `next_height` is used to prevent flickering when a new block is found
-    let show_scan_progress = if is_cold_wallet {
-        false
-    } else {
-        wallet_info.best_block.1.next_height() < node_state.chain_info.best_block_height
-    };
+    let show_scan_progress = wallet_info.is_still_syncing(node_state.chain_info.best_block_height);
 
     #[cfg(any(feature = "trezor", feature = "ledger"))]
     let hardware_wallet_panels = || {

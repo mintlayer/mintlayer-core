@@ -173,7 +173,10 @@ pub enum ControllerError<N: NodeInterface> {
     #[error("The node is not in sync yet")]
     NodeNotInSyncYet,
 
-    #[error("Lookahead size cannot be 0")]
+    #[error(
+        "Lookahead size must be between 1 and {}",
+        wallet::key_chain::MAX_LOOKAHEAD_SIZE
+    )]
     InvalidLookaheadSize,
 
     #[error("Wallet file already open")]
@@ -675,13 +678,16 @@ where
     ///
     /// # Returns
     ///
-    /// This method returns an error if you try to set lookahead size to 0
+    /// This method returns an error if lookahead size is 0 or exceeds `MAX_LOOKAHEAD_SIZE`.
     pub fn set_lookahead_size(
         &mut self,
         lookahead_size: u32,
         force_reduce: bool,
     ) -> Result<(), ControllerError<N>> {
-        utils::ensure!(lookahead_size > 0, ControllerError::InvalidLookaheadSize);
+        utils::ensure!(
+            lookahead_size > 0 && lookahead_size <= wallet::key_chain::MAX_LOOKAHEAD_SIZE,
+            ControllerError::InvalidLookaheadSize
+        );
 
         self.wallet
             .set_lookahead_size(lookahead_size, force_reduce)
@@ -746,7 +752,7 @@ where
         let mut rng = make_true_rng();
         let ephemeral_private_key = EndToEndPrivateKey::new_from_rng(&mut rng);
         let ephemeral_public_key = ephemeral_private_key.public_key();
-        let shared_secret = ephemeral_private_key.shared_secret(&public_key);
+        let shared_secret = ephemeral_private_key.shared_secret(&public_key)?;
         let encrypted_input_data = shared_secret.encode_then_encrypt(&input_data, &mut rng)?;
 
         self.rpc_client

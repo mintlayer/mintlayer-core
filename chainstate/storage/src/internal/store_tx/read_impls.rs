@@ -71,20 +71,39 @@ mod private {
 
     pub fn filter_delegation_shares_for_poolid(
         pool_id: PoolId,
-        iter: impl Iterator<Item = ((PoolId, DelegationId), Amount)>,
+        iter: impl Iterator<Item = storage::Result<((PoolId, DelegationId), Amount)>>,
     ) -> crate::Result<Option<BTreeMap<DelegationId, Amount>>> {
         let range_start = (pool_id, DelegationId::new(H256::zero()));
         let range_end = (pool_id, DelegationId::new(H256::repeat_byte(0xFF)));
         let range = range_start..=range_end;
 
-        let shares = iter.filter(|(k, _)| range.contains(k));
-
-        let result = shares.map(|((_pool_id, del_id), v)| (del_id, v)).collect::<BTreeMap<_, _>>();
+        let mut result = BTreeMap::new();
+        for item in iter {
+            let ((item_pool_id, del_id), v) = item?;
+            let key = (item_pool_id, del_id);
+            if range.contains(&key) {
+                result.insert(del_id, v);
+            }
+        }
         if result.is_empty() {
             Ok(None)
         } else {
             Ok(Some(result))
         }
+    }
+
+    pub fn collect_block_tree_by_height(
+        iter: impl Iterator<Item = storage::Result<(Id<Block>, BlockIndex)>>,
+        start_from: BlockHeight,
+    ) -> crate::Result<BTreeMap<BlockHeight, Vec<Id<Block>>>> {
+        let mut result = BTreeMap::<BlockHeight, Vec<Id<Block>>>::new();
+        for item in iter {
+            let (_, bi) = item?;
+            if bi.block_height() >= start_from {
+                result.entry(bi.block_height()).or_default().push(*bi.block_id());
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -196,16 +215,8 @@ impl<B: storage::SharedBackend> BlockchainStorageRead for super::StoreTxRo<'_, B
         start_from: BlockHeight,
     ) -> crate::Result<BTreeMap<BlockHeight, Vec<Id<Block>>>> {
         let map = self.0.get::<db::DBBlockIndex, _>();
-        let items = map.prefix_iter_decoded(&())?;
-
-        let mut result = BTreeMap::<BlockHeight, Vec<Id<Block>>>::new();
-        for (_, bi) in items {
-            if bi.block_height() >= start_from {
-                result.entry(bi.block_height()).or_default().push(*bi.block_id());
-            }
-        }
-
-        Ok(result)
+        let items = map.try_prefix_iter_decoded(&())?;
+        private::collect_block_tree_by_height(items, start_from)
     }
 
     #[log_error]
@@ -243,22 +254,24 @@ impl<B: storage::SharedBackend> BlockchainStorageRead for super::StoreTxRo<'_, B
     #[log_error]
     fn get_block_map_keys(&self) -> crate::Result<BTreeSet<Id<Block>>> {
         let map = self.0.get::<db::DBBlock, _>();
-        let items = map.prefix_iter_keys(&())?;
-        Ok(items.collect::<BTreeSet<_>>())
+        let items = map.try_prefix_iter_keys(&())?.collect::<storage::Result<BTreeSet<_>>>()?;
+        Ok(items)
     }
 
     #[log_error]
     fn get_block_index_map(&self) -> crate::Result<BTreeMap<Id<Block>, BlockIndex>> {
         let map = self.0.get::<db::DBBlockIndex, _>();
-        let items = map.prefix_iter_decoded(&())?;
-        Ok(items.collect::<BTreeMap<_, _>>())
+        let items =
+            map.try_prefix_iter_decoded(&())?.collect::<storage::Result<BTreeMap<_, _>>>()?;
+        Ok(items)
     }
 
     #[log_error]
     fn get_block_by_height_map(&self) -> crate::Result<BTreeMap<BlockHeight, Id<GenBlock>>> {
         let map = self.0.get::<db::DBBlockByHeight, _>();
-        let items = map.prefix_iter_decoded(&())?;
-        Ok(items.collect::<BTreeMap<_, _>>())
+        let items =
+            map.try_prefix_iter_decoded(&())?.collect::<storage::Result<BTreeMap<_, _>>>()?;
+        Ok(items)
     }
 
     #[log_error]
@@ -331,7 +344,7 @@ impl<B: storage::SharedBackend> PoSAccountingStorageRead<TipStorageTag>
         pool_id: PoolId,
     ) -> crate::Result<Option<BTreeMap<DelegationId, Amount>>> {
         let db_map = self.0.get::<db::DBAccountingPoolDelegationSharesTip, _>();
-        let shares_iter = db_map.prefix_iter_decoded(&())?;
+        let shares_iter = db_map.try_prefix_iter_decoded(&())?;
         private::filter_delegation_shares_for_poolid(pool_id, shares_iter)
     }
 
@@ -379,7 +392,7 @@ impl<B: storage::SharedBackend> PoSAccountingStorageRead<SealedStorageTag>
         pool_id: PoolId,
     ) -> crate::Result<Option<BTreeMap<DelegationId, Amount>>> {
         let db_map = self.0.get::<db::DBAccountingPoolDelegationSharesSealed, _>();
-        let shares_iter = db_map.prefix_iter_decoded(&())?;
+        let shares_iter = db_map.try_prefix_iter_decoded(&())?;
         private::filter_delegation_shares_for_poolid(pool_id, shares_iter)
     }
 
@@ -428,8 +441,8 @@ impl<B: storage::SharedBackend> OrdersAccountingStorageRead for super::StoreTxRo
     #[log_error]
     fn get_all_order_ids(&self) -> crate::Result<BTreeSet<OrderId>> {
         let map = self.0.get::<db::DBOrdersData, _>();
-        let iter = map.prefix_iter_keys(&())?;
-        Ok(iter.collect::<BTreeSet<_>>())
+        let iter = map.try_prefix_iter_keys(&())?.collect::<storage::Result<BTreeSet<_>>>()?;
+        Ok(iter)
     }
 }
 
@@ -541,16 +554,8 @@ impl<B: storage::SharedBackend> BlockchainStorageRead for super::StoreTxRw<'_, B
         start_from: BlockHeight,
     ) -> crate::Result<BTreeMap<BlockHeight, Vec<Id<Block>>>> {
         let map = self.get_map::<db::DBBlockIndex, _>()?;
-        let items = map.prefix_iter_decoded(&())?;
-
-        let mut result = BTreeMap::<BlockHeight, Vec<Id<Block>>>::new();
-        for (_, bi) in items {
-            if bi.block_height() >= start_from {
-                result.entry(bi.block_height()).or_default().push(*bi.block_id());
-            }
-        }
-
-        Ok(result)
+        let items = map.try_prefix_iter_decoded(&())?;
+        private::collect_block_tree_by_height(items, start_from)
     }
 
     #[log_error]
@@ -591,24 +596,26 @@ impl<B: storage::SharedBackend> BlockchainStorageRead for super::StoreTxRw<'_, B
     #[log_error]
     fn get_block_map_keys(&self) -> crate::Result<BTreeSet<Id<Block>>> {
         let map = self.get_map::<db::DBBlock, _>()?;
-        let items = map.prefix_iter_keys(&())?;
-        Ok(items.collect::<BTreeSet<_>>())
+        let items = map.try_prefix_iter_keys(&())?.collect::<storage::Result<BTreeSet<_>>>()?;
+        Ok(items)
     }
 
     // TODO: same as above.
     #[log_error]
     fn get_block_index_map(&self) -> crate::Result<BTreeMap<Id<Block>, BlockIndex>> {
         let map = self.get_map::<db::DBBlockIndex, _>()?;
-        let items = map.prefix_iter_decoded(&())?;
-        Ok(items.collect::<BTreeMap<_, _>>())
+        let items =
+            map.try_prefix_iter_decoded(&())?.collect::<storage::Result<BTreeMap<_, _>>>()?;
+        Ok(items)
     }
 
     // TODO: same as above.
     #[log_error]
     fn get_block_by_height_map(&self) -> crate::Result<BTreeMap<BlockHeight, Id<GenBlock>>> {
         let map = self.get_map::<db::DBBlockByHeight, _>()?;
-        let items = map.prefix_iter_decoded(&())?;
-        Ok(items.collect::<BTreeMap<_, _>>())
+        let items =
+            map.try_prefix_iter_decoded(&())?.collect::<storage::Result<BTreeMap<_, _>>>()?;
+        Ok(items)
     }
 
     #[log_error]
@@ -681,7 +688,7 @@ impl<B: storage::SharedBackend> PoSAccountingStorageRead<TipStorageTag>
         pool_id: PoolId,
     ) -> crate::Result<Option<BTreeMap<DelegationId, Amount>>> {
         let db_map = self.get_map::<db::DBAccountingPoolDelegationSharesTip, _>()?;
-        let shares_iter = db_map.prefix_iter_decoded(&())?;
+        let shares_iter = db_map.try_prefix_iter_decoded(&())?;
         private::filter_delegation_shares_for_poolid(pool_id, shares_iter)
     }
 
@@ -729,7 +736,7 @@ impl<B: storage::SharedBackend> PoSAccountingStorageRead<SealedStorageTag>
         pool_id: PoolId,
     ) -> crate::Result<Option<BTreeMap<DelegationId, Amount>>> {
         let db_map = self.get_map::<db::DBAccountingPoolDelegationSharesSealed, _>()?;
-        let shares_iter = db_map.prefix_iter_decoded(&())?;
+        let shares_iter = db_map.try_prefix_iter_decoded(&())?;
         private::filter_delegation_shares_for_poolid(pool_id, shares_iter)
     }
 
@@ -778,7 +785,7 @@ impl<B: storage::SharedBackend> OrdersAccountingStorageRead for super::StoreTxRw
     #[log_error]
     fn get_all_order_ids(&self) -> crate::Result<BTreeSet<OrderId>> {
         let map = self.get_map::<db::DBOrdersData, _>()?;
-        let iter = map.prefix_iter_keys(&())?;
-        Ok(iter.collect::<BTreeSet<_>>())
+        let iter = map.try_prefix_iter_keys(&())?.collect::<storage::Result<BTreeSet<_>>>()?;
+        Ok(iter)
     }
 }

@@ -19,6 +19,7 @@ use anyhow::Context as _;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use chainstate::ChainstateEvent;
+use logging::log;
 use utils::tap_log::TapLog;
 
 use super::{backend_impl::Backend, messages::BackendEvent};
@@ -63,13 +64,19 @@ impl ChainstateEventHandler {
             // The `chain_info_updated` field is needed because `run` must be cancel-safe.
             // The `run` call can be canceled between `await` points, but we need to update the UI after receiving `NewTip` event.
             if self.chain_info_updated {
-                let chain_info = self
-                    .chainstate
-                    .call(|this| this.info().expect("Chainstate::info should not fail"))
-                    .await
-                    .expect("Chainstate::info should not fail");
-                Backend::send_event(&self.event_tx, BackendEvent::ChainInfo(chain_info));
-                self.chain_info_updated = false;
+                match self.chainstate.call(|this| this.info()).await {
+                    Ok(Ok(chain_info)) => {
+                        Backend::send_event(&self.event_tx, BackendEvent::ChainInfo(chain_info));
+                        self.chain_info_updated = false;
+                    }
+                    Ok(Err(err)) => {
+                        log::error!("Failed to query chainstate info: {err}");
+                    }
+                    Err(err) => {
+                        log::debug!("Chainstate channel closed while fetching info: {err}");
+                        return;
+                    }
+                }
             }
 
             let chainstate_event_opt = self.chainstate_event_rx.recv().await;

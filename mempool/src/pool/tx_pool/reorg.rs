@@ -49,12 +49,13 @@ fn collect_blocks<C: ChainstateInterface + ?Sized>(
     stop_id: Id<GenBlock>,
 ) -> Result<Vec<Block>, ReorgError> {
     let chain_config = chainstate.get_chain_config();
+    let start_id = curr_id;
     let mut result = Vec::new();
     while curr_id != stop_id {
         let curr_block_id = curr_id
             .classify(chain_config)
             .chain_block_id()
-            .expect("Reached genesis before the stopping block");
+            .ok_or(ReorgError::GenesisReached(start_id, stop_id))?;
         let block = chainstate
             .get_block(&curr_block_id)?
             .ok_or(ReorgError::BlockNotFound(curr_block_id))?;

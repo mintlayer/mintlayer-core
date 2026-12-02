@@ -126,6 +126,8 @@ enum FetchBlockError<T: NodeInterface> {
         wallet_block_id: Id<GenBlock>,
         wallet_block_height: BlockHeight,
     },
+    #[error("Block height overflow at {0}")]
+    BlockHeightOverflow(BlockHeight),
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -365,8 +367,15 @@ async fn fetch_next_blocks<T: NodeInterface>(
     block_to_fetch: usize,
     rpc_client: &T,
 ) -> Result<FetchedBlocks, FetchBlockError<T>> {
+    let next_height =
+        current
+            .common_block_height
+            .checked_add(1)
+            .ok_or(FetchBlockError::BlockHeightOverflow(
+                current.common_block_height,
+            ))?;
     let blocks = rpc_client
-        .get_mainchain_blocks(current.common_block_height.next_height(), block_to_fetch)
+        .get_mainchain_blocks(next_height, block_to_fetch)
         .await
         .map_err(FetchBlockError::UnexpectedRpcError)?;
     match blocks.first() {
