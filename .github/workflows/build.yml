@@ -198,9 +198,13 @@ jobs:
         working-directory: ./mintlayer-core
 
       - name: Install Rust
+        env:
+          # The value originates in the PR's Cargo.toml; pass it as an environment
+          # variable instead of ${{ }} interpolation so it cannot inject shell.
+          RUST_VERSION: ${{ steps.extract_cargo_info.outputs.RUST_VERSION }}
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
-            --default-toolchain ${{ steps.extract_cargo_info.outputs.RUST_VERSION }}
+            --default-toolchain "$RUST_VERSION"
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@9ac8eb8524181110c3ce1b7e409e8fee720b6427 # nextest
@@ -341,9 +345,13 @@ jobs:
         working-directory: ./mintlayer-core
 
       - name: Install Rust
+        env:
+          # The value originates in the PR's Cargo.toml; pass it as an environment
+          # variable instead of ${{ }} interpolation so it cannot inject shell.
+          RUST_VERSION: ${{ steps.extract_cargo_info.outputs.RUST_VERSION }}
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
-            --default-toolchain ${{ steps.extract_cargo_info.outputs.RUST_VERSION }}
+            --default-toolchain "$RUST_VERSION"
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@9ac8eb8524181110c3ce1b7e409e8fee720b6427 # nextest

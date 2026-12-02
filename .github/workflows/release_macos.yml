@@ -19,6 +19,7 @@ jobs:
     - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
+        persist-credentials: false  # the checkout is only built, never pushed
 
     - name: Extract version from tag
       id: get_version
