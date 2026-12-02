@@ -186,7 +186,7 @@ mod inbound {
         let peer2 = PeerId::new();
         let peer3 = PeerId::new();
 
-        fn make_candidate(peer_id: PeerId, ping_min: i64) -> EvictionCandidate {
+        fn make_candidate(peer_id: PeerId, ping_min: u128) -> EvictionCandidate {
             EvictionCandidate {
                 age: Duration::ZERO,
                 peer_id,
@@ -230,6 +230,37 @@ mod inbound {
             ),
             vec![make_candidate(peer2, 234)]
         );
+    }
+
+    #[test]
+    fn test_ping_extreme_values_do_not_overflow() {
+        let peer_fast = PeerId::new();
+        let peer_huge = PeerId::new();
+        let peer_unknown = PeerId::new();
+
+        let make_candidate = |peer_id, ping_min| EvictionCandidate {
+            age: Duration::ZERO,
+            peer_id,
+            net_group_keyed: NetGroupKeyed(1),
+            ping_min,
+            peer_role: PeerRole::Inbound,
+            last_tip_block_time: None,
+            last_tx_time: None,
+            expecting_blocks_since: None,
+            is_banned_or_discouraged: false,
+        };
+
+        let candidates = vec![
+            make_candidate(peer_unknown, u128::MAX),
+            make_candidate(peer_huge, Duration::from_secs(u64::MAX).as_micros()),
+            make_candidate(peer_fast, 50),
+        ];
+
+        // The two lowest-latency peers (`peer_fast` and `peer_huge`) are preserved;
+        // `peer_unknown` (`u128::MAX`) remains a candidate for eviction without overflowing.
+        let remaining = filter_fast_ping(candidates, 2);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].peer_id, peer_unknown);
     }
 
     #[tracing::instrument(skip(seed))]
@@ -412,7 +443,7 @@ mod inbound {
         config: &PeerManagerConfig,
     ) -> bool {
         // Check that `preserved_inbound_count_ping` peers with the lowest ping times are preserved
-        candidate.ping_min = index as i64;
+        candidate.ping_min = index as u128;
         index < *config.preserved_inbound_count_ping
     }
 

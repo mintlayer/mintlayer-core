@@ -54,8 +54,8 @@ pub struct EvictionCandidate {
     /// Deterministically randomized address group ID
     net_group_keyed: NetGroupKeyed,
 
-    /// Minimum ping time in microseconds (or i64::MAX if not known yet)
-    ping_min: i64,
+    /// Minimum ping time in microseconds (or u128::MAX if not known yet)
+    ping_min: u128,
 
     /// Inbound or Outbound
     peer_role: PeerRole,
@@ -99,7 +99,7 @@ impl EvictionCandidate {
             net_group_keyed: NetGroupKeyed(random_state.get_hash(
                 &AddressGroup::from_peer_address(&peer.peer_address.as_peer_address()),
             )),
-            ping_min: peer.ping_min.map_or(i64::MAX, |val| val.as_micros() as i64),
+            ping_min: peer.ping_min.map_or(u128::MAX, |val| val.as_micros()),
             peer_role: peer.peer_role,
             last_tip_block_time: peer.last_tip_block_time,
             last_tx_time: peer.last_tx_time,
@@ -164,7 +164,7 @@ fn filter_fast_ping(
     mut candidates: Vec<EvictionCandidate>,
     count: usize,
 ) -> Vec<EvictionCandidate> {
-    candidates.sort_unstable_by_key(|peer| -peer.ping_min);
+    candidates.sort_unstable_by_key(|peer| std::cmp::Reverse(peer.ping_min));
     candidates.truncate(candidates.len().saturating_sub(count));
     candidates
 }
