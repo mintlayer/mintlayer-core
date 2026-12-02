@@ -52,7 +52,7 @@ pub enum KdfConfig {
 /// Note that the result stores the hashed password as it's appropriate
 /// for client/server authentication. To use this for encryption,
 /// call the function into_challenge() to remove the hashed password.
-#[derive(Clone, Debug, Encode, Decode, PartialEq, Eq)]
+#[derive(Clone, Encode, Decode, PartialEq, Eq)]
 pub enum KdfResult {
     #[codec(index = 0)]
     Argon2id {
@@ -60,6 +60,22 @@ pub enum KdfResult {
         salt: Vec<u8>,
         hashed_password: Vec<u8>,
     },
+}
+
+impl std::fmt::Debug for KdfResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The hashed password is the symmetric encryption key itself (see the enum docs); keep
+        // it out of the formatted output - this type can end up in log lines through derived
+        // Debug impls of larger structures.
+        match self {
+            KdfResult::Argon2id { config, salt, .. } => f
+                .debug_struct("KdfResult::Argon2id")
+                .field("config", config)
+                .field("salt", salt)
+                .field("hashed_password", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 impl KdfResult {

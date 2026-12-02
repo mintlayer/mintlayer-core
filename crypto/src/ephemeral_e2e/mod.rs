@@ -15,7 +15,7 @@
 
 pub mod error;
 
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use randomness::{CryptoRng, adapters::Rng08Adapter};
 use serialization::{Decode, DecodeAll, Encode};
@@ -66,8 +66,15 @@ impl EndToEndPrivateKey {
             return Err(error::Error::SelfSharedSecret);
         }
 
+        let shared_secret = self.key.diffie_hellman(&other_public_key.key);
+        // A low-order or identity peer key yields a known-constant shared secret; refuse
+        // non-contributory results so a degenerate key can never establish a usable channel.
+        if !shared_secret.was_contributory() {
+            return Err(error::Error::NonContributoryPeerKey);
+        }
+
         Ok(SharedSecret {
-            secret: self.key.diffie_hellman(&other_public_key.key).to_bytes(),
+            secret: shared_secret.to_bytes(),
         })
     }
 }
@@ -101,7 +108,7 @@ impl Decode for EndToEndPublicKey {
     }
 }
 
-#[derive(Zeroize, Clone, PartialEq, Eq)]
+#[derive(Zeroize, ZeroizeOnDrop, Clone, PartialEq, Eq)]
 pub struct SharedSecret {
     secret: [u8; 32],
 }

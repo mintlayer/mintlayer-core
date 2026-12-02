@@ -15,10 +15,18 @@
 
 use wallet_types::seed_phrase::SerializableSeedPhrase;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, rpc_description::HasValueHint)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, rpc_description::HasValueHint)]
 pub struct SeedWithPassPhrase {
     pub seed_phrase: Vec<String>,
     pub passphrase: Option<String>,
+}
+
+impl std::fmt::Debug for SeedWithPassPhrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep the mnemonic and passphrase out of the formatted output; this type can end up
+        // in log lines through derived Debug impls of larger structures.
+        f.write_str("SeedWithPassPhrase(<redacted>)")
+    }
 }
 
 impl SeedWithPassPhrase {
@@ -33,5 +41,22 @@ impl SeedWithPassPhrase {
                 passphrase: passphrase.take(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod seed_with_pass_phrase_debug_tests {
+    use super::SeedWithPassPhrase;
+
+    #[test]
+    fn debug_output_is_redacted() {
+        let seed = SeedWithPassPhrase {
+            seed_phrase: vec!["abandon".to_owned(), "ability".to_owned(), "able".to_owned()],
+            passphrase: Some("hunter2".to_owned()),
+        };
+        let formatted = format!("{seed:?}");
+        assert!(formatted.contains("<redacted>"), "got: {formatted}");
+        assert!(!formatted.contains("abandon"), "got: {formatted}");
+        assert!(!formatted.contains("hunter2"), "got: {formatted}");
     }
 }
