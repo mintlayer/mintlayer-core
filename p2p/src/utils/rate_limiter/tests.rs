@@ -72,6 +72,28 @@ fn rate_limiter_accept_weighted() {
     let mut rate_limiter = RateLimiter::new(now, 1.0, 0, 10);
     assert!(!rate_limiter.accept_weighted(now, 1));
     let now = Time::from_secs_since_epoch(5);
+    assert!(rate_limiter.can_accept_weighted(now, 5));
     assert!(rate_limiter.accept_weighted(now, 5));
+    assert!(!rate_limiter.can_accept_weighted(now, 1));
     assert!(!rate_limiter.accept_weighted(now, 1));
+}
+
+#[test]
+fn rate_limiter_never_goes_negative_and_handles_backward_clock_jump() {
+    let t0 = Time::from_secs_since_epoch(100);
+    let mut limiter = RateLimiter::new(t0, 0.0, 1, 1);
+
+    // Exhaust the single token and verify internal tokens do not accumulate negative debt
+    // from floating-point tolerance.
+    assert!(limiter.accept_weighted(t0, 1));
+    assert!(limiter.tokens >= 0.0);
+    assert!(!limiter.accept_weighted(t0, 1));
+    assert!(limiter.tokens >= 0.0);
+
+    // Zero-cost check still passes cleanly; backward clock jump does not panic or grant tokens.
+    assert!(limiter.can_accept_weighted(t0, 0));
+    let earlier = Time::from_secs_since_epoch(50);
+    assert!(!limiter.can_accept_weighted(earlier, 1));
+    assert!(!limiter.accept_weighted(earlier, 1));
+    assert!(limiter.tokens >= 0.0);
 }
