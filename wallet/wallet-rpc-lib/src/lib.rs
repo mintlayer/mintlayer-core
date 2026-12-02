@@ -38,11 +38,12 @@ use logging::log;
 
 use utils::shallow_clone::ShallowClone;
 
-// The bound on the whole shutdown sequence, which joins the wallet worker task. The
-// bound must exceed the wallet's device operation timeout (`wallet::signer::trezor_signer`
-// `DEVICE_OPERATION_TIMEOUT`, currently 120s), so that an in-flight hardware wallet unit of
-// background work can still finish and the graceful-drain guarantee holds. Node calls
-// inside a unit are separately bounded by the RPC client request timeout.
+// A termination bound on the whole shutdown sequence, which joins the wallet worker task.
+// It is sized to exceed the wallet's device operation timeout (`wallet::signer::trezor_signer`
+// `DEVICE_OPERATION_TIMEOUT`, currently 120s), so an in-flight hardware wallet unit of
+// background work can finish instead of being cut off by shutdown; it does not guarantee
+// that arbitrarily long units of background work drain gracefully. Node calls inside a unit
+// are separately bounded by the RPC client request timeout.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(150);
 
 #[derive(thiserror::Error, Debug)]

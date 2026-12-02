@@ -93,8 +93,6 @@ pub use node_comm::{
     rpc_client::NodeRpcClient,
 };
 use randomness::{RngExt as _, make_pseudo_rng, make_true_rng};
-#[cfg(feature = "trezor")]
-use wallet::signer::SignerError;
 #[cfg(feature = "ledger")]
 use wallet::signer::ledger_signer::LedgerSignerProvider;
 #[cfg(feature = "trezor")]
@@ -374,11 +372,10 @@ where
                 best_block,
                 wallet_type,
                 async |_db_tx| {
-                    TrezorSignerProvider::new(
+                    TrezorSignerProvider::new_bounded(
                         device_id.map(|device_id| SelectedDevice { device_id }),
                     )
-                    .map_err(SignerError::TrezorError)
-                    .map_err(Into::into)
+                    .await
                 },
             )
             .await
@@ -456,11 +453,10 @@ where
                     db,
                     wallet_type,
                     async |_db_tx| {
-                        TrezorSignerProvider::new(
+                        TrezorSignerProvider::new_bounded(
                             device_id.map(|device_id| SelectedDevice { device_id }),
                         )
-                        .map_err(SignerError::TrezorError)
-                        .map_err(Into::into)
+                        .await
                     },
                 )
                 .await
@@ -587,11 +583,12 @@ where
                     current_controller_mode,
                     force_change_wallet_type,
                     async |db_tx| {
-                        TrezorSignerProvider::load_from_database(
+                        TrezorSignerProvider::load_from_database_bounded(
                             chain_config.clone(),
                             &db_tx,
                             device_id,
                         )
+                        .await
                     },
                 )
                 .await
