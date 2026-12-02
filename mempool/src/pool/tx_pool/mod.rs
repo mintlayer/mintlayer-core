@@ -179,25 +179,28 @@ impl<M> TxPool<M> {
     /// Return up to `max_count` transactions in the insertion order, starting strictly
     /// after `after` (from the beginning when `after` is `None`). The transactions are
     /// cloned page by page, so a single page of a large pool never clones the whole
-    /// pool. A cursor transaction that is no longer in the pool yields an empty page,
-    /// which lets a paging client stop instead of restarting from the beginning.
+    /// pool. A cursor transaction that is no longer in the pool (confirmed, evicted or
+    /// replaced) fails with [`crate::rpc::MempoolRpcError::CursorExpired`] instead of
+    /// yielding an empty page, which would silently hide all the transactions inserted
+    /// after the cursor left the pool.
     pub fn get_in_insertion_order(
         &self,
         after: Option<&Id<Transaction>>,
         max_count: usize,
-    ) -> Vec<SignedTransaction> {
+    ) -> Result<Vec<SignedTransaction>, crate::rpc::MempoolRpcError> {
         let after_seq_no = match after {
             Some(tx_id) => match self.store.seq_no_of_tx(tx_id) {
                 Some(seq_no) => Some(seq_no),
-                None => return Vec::new(),
+                None => return Err(crate::rpc::MempoolRpcError::CursorExpired { tx_id: *tx_id }),
             },
             None => None,
         };
-        self.store
+        Ok(self
+            .store
             .txs_iter_in_insertion_order(after_seq_no)
             .take(max_count)
             .cloned()
-            .collect()
+            .collect())
     }
 
     pub fn get_all_by_descendant_score(&self) -> Vec<SignedTransaction> {

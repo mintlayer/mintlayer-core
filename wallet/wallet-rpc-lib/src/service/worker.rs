@@ -126,20 +126,31 @@ where
                 // A unit of background work completed; take the wallet back. This arm
                 // precedes the user request processing, because buffered commands can
                 // only run once the wallet has been reclaimed.
-                controller = async {
-                    match background_work.as_mut() {
-                        Some(handle) => match handle.await {
-                            Ok(controller) => Some(controller),
-                            Err(join_error) => {
-                                log::error!("Wallet background work task failed: {join_error}");
-                                None
-                            }
-                        },
-                        None => std::future::pending().await,
+                join_result = async {
+                    if let Some(handle) = background_work.as_mut() {
+                        Some(handle.await)
+                    } else {
+                        // With no in-flight unit of work, this arm must never resolve.
+                        std::future::pending().await
                     }
                 } => {
                     background_work = None;
-                    self.controller = controller;
+                    match join_result {
+                        Some(Ok(controller)) => self.controller = Some(controller),
+                        Some(Err(join_error)) => {
+                            // A failed unit of background work leaves the open wallet in
+                            // an unrecoverable state; stop the service instead of
+                            // silently running on without the wallet, so the failure
+                            // terminates the daemon (which also ends the RPC server) and
+                            // is observed, rather than just closing the wallet unnoticed.
+                            log::error!(
+                                "Wallet background work task failed; stopping the wallet service: {join_error}"
+                            );
+                            return;
+                        }
+                        // The arm future above never resolves without an in-flight unit.
+                        None => unreachable!("background work join resolved with no work"),
+                    }
                 }
 
                 // Give priority to user request processing

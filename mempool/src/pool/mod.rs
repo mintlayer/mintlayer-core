@@ -270,9 +270,9 @@ impl<M> Mempool<M> {
         &self,
         after: Option<&Id<Transaction>>,
         max_count: usize,
-    ) -> Vec<SignedTransaction> {
+    ) -> Result<Vec<SignedTransaction>, crate::rpc::MempoolRpcError> {
         match &self.0 {
-            MempoolState::InIbd(_) => Vec::new(),
+            MempoolState::InIbd(_) => Ok(Vec::new()),
             MempoolState::AfterIbd(state) => state.tx_pool.get_in_insertion_order(after, max_count),
         }
     }

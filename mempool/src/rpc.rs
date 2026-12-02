@@ -38,6 +38,22 @@ pub const DEFAULT_MAX_COUNT: usize = 1000;
 /// a client that needs more than this pages through the pool with the `after` cursor.
 pub const MAX_COUNT: usize = 5000;
 
+/// The stable message of [`MempoolRpcError::CursorExpired`]. The RPC transport only
+/// carries the error's Display text, so RPC clients detect the case by this message
+/// (see also `blockprod::RECOVERABLE_MEMPOOL_ERROR_MSG` for the same convention).
+pub const CURSOR_EXPIRED_ERROR_MSG: &str = "Mempool cursor expired";
+
+/// Errors of the paged mempool queries.
+#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
+pub enum MempoolRpcError {
+    /// The cursor transaction is no longer in the pool: it has been confirmed, evicted
+    /// or replaced while the client was paging. It is reported as an error (instead of
+    /// an empty page) so that a paging client notices the gap instead of silently
+    /// missing every transaction inserted after the cursor left the pool.
+    #[error("{CURSOR_EXPIRED_ERROR_MSG}: transaction {tx_id:x}")]
+    CursorExpired { tx_id: Id<Transaction> },
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rpc::description::HasValueHint)]
 pub struct GetTxResponse {
     pub id: Id<Transaction>,
@@ -76,8 +92,11 @@ trait MempoolRpc {
     ///
     /// A client that needs the whole pool pages through it: each page starts at the last
     /// transaction of the previous page, and a page that comes back shorter than the
-    /// requested count - in particular an empty page for a cursor transaction that has
-    /// since left the pool - means the end has been reached.
+    /// requested count means the end has been reached. If the cursor transaction has
+    /// since left the pool (it has been confirmed, evicted or replaced), the call fails
+    /// with the `mempool::rpc::CURSOR_EXPIRED_ERROR_MSG` message; a paging client should
+    /// then restart the pagination from the beginning instead of stopping, otherwise it
+    /// would silently miss every transaction inserted after the cursor left the pool.
     ///
     /// Note that this call may be expensive.
     #[method(name = "transactions")]
@@ -164,7 +183,7 @@ impl MempoolRpcServer for super::MempoolHandle {
     ) -> rpc::RpcResult<Vec<HexEncoded<SignedTransaction>>> {
         let max_count = max_count.unwrap_or(DEFAULT_MAX_COUNT).min(MAX_COUNT);
         let txs: Vec<SignedTransaction> = rpc::handle_result(
-            self.call(move |this| -> Vec<SignedTransaction> {
+            self.call(move |this| {
                 this.get_transactions_in_insertion_order(after.as_ref(), max_count)
             })
             .await,

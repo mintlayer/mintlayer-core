@@ -143,7 +143,7 @@ impl MempoolInterface for Mempool {
         &self,
         after: Option<&Id<Transaction>>,
         max_count: usize,
-    ) -> Vec<SignedTransaction> {
+    ) -> Result<Vec<SignedTransaction>, crate::rpc::MempoolRpcError> {
         self.get_in_insertion_order(after, max_count)
     }
 

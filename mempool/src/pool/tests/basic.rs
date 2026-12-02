@@ -26,6 +26,7 @@ use common::chain::{
 use test_utils::BasicTestTimeGetter;
 
 use crate::event::NewTipEvent;
+use crate::rpc::MempoolRpcError;
 use crate::tx_options::TxOptionsOverrides;
 use crate::tx_origin::LocalTxOrigin;
 
@@ -590,8 +591,10 @@ async fn get_all_txs_in_insertion_order(#[case] seed: Seed) {
 
 // Check that `get_in_insertion_order` respects the page size and the cursor: pages
 // concatenate to the full insertion order, a page size larger than the pool returns
-// everything at once, and a cursor transaction that is not in the pool yields an
-// empty page.
+// everything at once, and a cursor transaction that is no longer in the pool (e.g.
+// confirmed, evicted or replaced) fails with a typed error instead of yielding an
+// empty page, which would silently hide all the transactions inserted after the
+// cursor left the pool.
 #[rstest]
 #[case(Seed::from_entropy())]
 #[trace]
@@ -657,7 +660,9 @@ async fn get_txs_in_insertion_order_is_paged(#[case] seed: Seed) {
     let mut paged_txs = Vec::new();
     let mut after = None;
     loop {
-        let page = mempool.get_in_insertion_order(after.as_ref(), page_size);
+        let page = mempool
+            .get_in_insertion_order(after.as_ref(), page_size)
+            .expect("pool paging must not fail for a present cursor");
         assert!(page.len() <= page_size);
         let end_reached = page.len() < page_size;
         let last_tx_id = page.last().map(|tx| tx.transaction().get_id());
@@ -670,11 +675,14 @@ async fn get_txs_in_insertion_order_is_paged(#[case] seed: Seed) {
     assert_eq!(paged_txs, expected_txs);
 
     // A page size larger than the pool returns everything in one page.
-    let all_txs = mempool.get_in_insertion_order(None, (tx_count * 2).try_into().unwrap());
+    let all_txs = mempool
+        .get_in_insertion_order(None, (tx_count * 2).try_into().unwrap())
+        .expect("pool paging must not fail for a None cursor");
     assert_eq!(all_txs, expected_txs);
 
-    // A cursor transaction that is not in the pool yields an empty page, so a paging
-    // client stops instead of restarting from the beginning.
+    // A cursor transaction that is no longer in the pool fails with a typed error, so
+    // a paging client notices the gap (and can restart from the beginning) instead of
+    // silently stopping on an empty page.
     let missing_tx_id = TransactionBuilder::new()
         .add_input(
             UtxoOutPoint::new(genesis_id.into(), tx_count).into(),
@@ -687,7 +695,12 @@ async fn get_txs_in_insertion_order_is_paged(#[case] seed: Seed) {
         .build()
         .transaction()
         .get_id();
-    assert!(mempool.get_in_insertion_order(Some(&missing_tx_id), page_size).is_empty());
+    assert_eq!(
+        mempool.get_in_insertion_order(Some(&missing_tx_id), page_size),
+        Err(MempoolRpcError::CursorExpired {
+            tx_id: missing_tx_id
+        })
+    );
 }
 
 // The Trusted trust policy (documented as a mempool policy-check bypass) is not

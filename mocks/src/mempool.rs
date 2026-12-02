@@ -53,7 +53,7 @@ mockall::mock! {
             &self,
             after: Option<&'a Id<Transaction>>,
             max_count: usize,
-        ) -> Vec<SignedTransaction>;
+        ) -> Result<Vec<SignedTransaction>, mempool::rpc::MempoolRpcError>;
         fn transaction(&self, id: &Id<Transaction>) -> Option<SignedTransaction>;
         fn orphan_transaction(&self, id: &Id<Transaction>) -> Option<SignedTransaction>;
         fn contains_transaction(&self, tx: &Id<Transaction>) -> bool;

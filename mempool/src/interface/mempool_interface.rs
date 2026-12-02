@@ -50,13 +50,15 @@ pub trait MempoolInterface: Send + Sync {
 
     /// Get up to `max_count` transactions from mempool, in the insertion order,
     /// starting strictly after `after` (from the beginning when `after` is `None`).
-    /// A cursor transaction that is no longer in the mempool yields an empty page,
-    /// which lets a paging client stop instead of restarting from the beginning.
+    /// A cursor transaction that is no longer in the mempool (confirmed, evicted or
+    /// replaced) fails with [`MempoolRpcError::CursorExpired`] instead of yielding an
+    /// empty page, so a paging client notices the gap instead of silently missing every
+    /// transaction inserted after the cursor left the pool.
     fn get_transactions_in_insertion_order(
         &self,
         after: Option<&Id<Transaction>>,
         max_count: usize,
-    ) -> Vec<SignedTransaction>;
+    ) -> Result<Vec<SignedTransaction>, crate::rpc::MempoolRpcError>;
 
     /// Get a specific transaction from the main mempool (non-orphan)
     fn transaction(&self, id: &Id<Transaction>) -> Option<SignedTransaction>;
