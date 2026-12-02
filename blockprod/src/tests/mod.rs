@@ -72,7 +72,7 @@ async fn test_make_blockproduction() {
 async fn generate_block_e2e_rejects_own_public_key() {
     use crypto::ephemeral_e2e::EndToEndPrivateKey;
     use mempool::tx_accumulator::PackingStrategy;
-    
+
     use test_utils::random::{Seed, make_seedable_rng};
 
     use crate::{BlockProductionError, interface::blockprod_interface::BlockProductionInterface};
