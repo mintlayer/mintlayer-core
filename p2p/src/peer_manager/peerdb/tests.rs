@@ -1391,3 +1391,133 @@ fn folded_legacy_rows_merge_with_canonical_ones(#[case] seed: Seed) {
             .is_none()
     );
 }
+
+#[tracing::instrument(skip(seed))]
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+fn discouraged_and_recent_offenses_respect_bounds_and_heartbeat_batches_cleanup(
+    #[case] seed: Seed,
+) {
+    let mut rng = make_seedable_rng(seed);
+
+    let db_store = peerdb_inmemory_store();
+    let time_getter = BasicTestTimeGetter::new();
+    let chain_config = create_unit_test_config();
+    let discouragement_duration = Duration::from_secs(60);
+    let mut peerdb = PeerDb::<_>::new(
+        &chain_config,
+        Arc::new(test_p2p_config_with_ban_config(BanConfig {
+            discouragement_duration: discouragement_duration.into(),
+            discouragement_threshold: Default::default(),
+        })),
+        time_getter.get_time_getter(),
+        db_store,
+        &mut rng,
+    )
+    .unwrap();
+
+    let addr1 = TestAddressMaker::new_random_address(&mut rng).as_bannable();
+    let addr2 = TestAddressMaker::new_random_address(&mut rng).as_bannable();
+    let addr3 = TestAddressMaker::new_random_address(&mut rng).as_bannable();
+
+    // Discouragement table respects its capacity limit by evicting the earliest-expiring entry.
+    peerdb.discourage_with_max(addr1, 2);
+    time_getter.advance_time(Duration::from_secs(5));
+    peerdb.discourage_with_max(addr2, 2);
+    time_getter.advance_time(Duration::from_secs(5));
+    peerdb.discourage_with_max(addr3, 2);
+
+    assert!(!peerdb.is_address_discouraged(&addr1));
+    assert!(peerdb.is_address_discouraged(&addr2));
+    assert!(peerdb.is_address_discouraged(&addr3));
+    let stored_discouraged =
+        peerdb.storage.transaction_ro().unwrap().get_discouraged_addresses().unwrap();
+    assert_eq!(stored_discouraged.len(), 2);
+
+    // Recent offenses table respects its capacity limit by evicting the oldest entry.
+    peerdb.record_recent_offense_with_max(addr1, 10, 2);
+    time_getter.advance_time(Duration::from_secs(1));
+    peerdb.record_recent_offense_with_max(addr2, 20, 2);
+    time_getter.advance_time(Duration::from_secs(1));
+    peerdb.record_recent_offense_with_max(addr3, 30, 2);
+
+    assert_eq!(peerdb.recent_offenses.len(), 2);
+    assert_eq!(peerdb.inherited_recent_offense_score(&addr1), 0);
+    assert_eq!(peerdb.inherited_recent_offense_score(&addr2), 10);
+    assert_eq!(peerdb.inherited_recent_offense_score(&addr3), 15);
+
+    // Heartbeat cleans up all expired discouraged and banned entries in one pass.
+    peerdb.ban(addr1, Duration::from_secs(10));
+    time_getter.advance_time(discouragement_duration + Duration::from_secs(1));
+    peerdb.heartbeat();
+
+    assert_eq!(peerdb.list_discouraged().count(), 0);
+    assert_eq!(peerdb.list_banned().count(), 0);
+    assert!(
+        peerdb
+            .storage
+            .transaction_ro()
+            .unwrap()
+            .get_discouraged_addresses()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        peerdb
+            .storage
+            .transaction_ro()
+            .unwrap()
+            .get_banned_addresses()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tracing::instrument(skip(seed))]
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+fn discouraged_and_offenses_isolate_ipv6_prefix_64(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let db_store = peerdb_inmemory_store();
+    let time_getter = BasicTestTimeGetter::new();
+    let chain_config = create_unit_test_config();
+    let mut peerdb = PeerDb::<_>::new(
+        &chain_config,
+        Arc::new(test_p2p_config()),
+        time_getter.get_time_getter(),
+        db_store,
+        &mut rng,
+    )
+    .unwrap();
+
+    // Unrelated IPv4 must never be evicted when a single IPv6 /64 rotates /128 addresses.
+    let v4_addr: crate::types::bannable_address::BannableAddress = "198.51.100.5".parse().unwrap();
+    peerdb.discourage_with_max(v4_addr, 12);
+
+    let mut v6_addrs = Vec::new();
+    for host in 1..=super::MAX_ENTRIES_PER_IPV6_PREFIX + 3 {
+        time_getter.advance_time(Duration::from_secs(1));
+        let addr: crate::types::bannable_address::BannableAddress =
+            format!("2001:db8:0:1::{host}").parse().unwrap();
+        peerdb.discourage_with_max(addr, 12);
+        v6_addrs.push(addr);
+    }
+
+    assert!(peerdb.is_address_discouraged(&v4_addr));
+    let retained_in_prefix =
+        v6_addrs.iter().filter(|addr| peerdb.is_address_discouraged(addr)).count();
+    assert_eq!(retained_in_prefix, super::MAX_ENTRIES_PER_IPV6_PREFIX);
+
+    // Recent offense scores accumulate across distinct /128s inside the same /64.
+    let sibling1: crate::types::bannable_address::BannableAddress =
+        "2001:db8:0:2::1".parse().unwrap();
+    let sibling2: crate::types::bannable_address::BannableAddress =
+        "2001:db8:0:2::2".parse().unwrap();
+    let sibling3: crate::types::bannable_address::BannableAddress =
+        "2001:db8:0:2::3".parse().unwrap();
+    assert_eq!(peerdb.record_recent_offense_with_max(sibling1, 60, 12), 60);
+    assert_eq!(peerdb.record_recent_offense_with_max(sibling2, 60, 12), 120);
+    assert_eq!(peerdb.inherited_recent_offense_score(&sibling3), 60);
+}
