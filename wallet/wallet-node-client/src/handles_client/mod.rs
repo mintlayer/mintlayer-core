@@ -145,6 +145,7 @@ impl NodeInterfaceError for WalletHandlesClientError {
                 | BlockProductionError::JobManagerError(_)
                 | BlockProductionError::MempoolBlockConstruction(_)
                 | BlockProductionError::E2eError(_)
+                | BlockProductionError::InvalidE2EPublicKey
                 | BlockProductionError::TimestampOverflow(_, _)
                 | BlockProductionError::ChainstateError(_)
                 | BlockProductionError::WrongHeightRange(_, _)

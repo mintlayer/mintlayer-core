@@ -66,6 +66,12 @@ impl BlockProductionInterface for BlockProduction {
         transaction_ids: Vec<Id<Transaction>>,
         packing_strategy: PackingStrategy,
     ) -> Result<Block, BlockProductionError> {
+        // `shared_secret` asserts on the node's own public key, which aborts the
+        // process in release builds, so such a request is rejected with a typed
+        // error before it can reach that.
+        if e2e_public_key == self.e2e_private_key().public_key() {
+            return Err(BlockProductionError::InvalidE2EPublicKey);
+        }
         let shared_secret = self.e2e_private_key().shared_secret(&e2e_public_key);
         let input_data =
             shared_secret.decrypt_then_decode::<GenerateBlockInputData>(&encrypted_input_data)?;

@@ -89,6 +89,9 @@ pub enum BlockProductionError {
     #[error("Failed to decrypt generate-block input data: {0}")]
     E2eError(#[from] ephemeral_e2e::error::Error),
 
+    #[error("End-to-end encryption public key must not be the node's own public key")]
+    InvalidE2EPublicKey,
+
     #[error("Overflowed when calculating a block timestamp: {0} + {1}")]
     TimestampOverflow(BlockTimestamp, u64),
 
