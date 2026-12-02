@@ -4613,6 +4613,9 @@ fn escape_for_like(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::storage::storage_api::UtxoLock;
+    use common::chain::timelock::OutputTimeLock;
+
     use super::*;
 
     /// Regression: a block height beyond the postgres bigint range must return a
@@ -4636,5 +4639,52 @@ mod tests {
         ))
         .expect("i64::MAX is representable in postgres bigint");
         assert_eq!(height, i64::MAX);
+    }
+
+    /// Round trip: every expiry `UtxoLock::from_output_lock` produces for an
+    /// unbounded consensus-valid lock must survive the postgres-friendly `i64`
+    /// conversions; a rejected value would make `set_locked_utxo_at_height` fail
+    /// for that block on every scanner restart.
+    #[test]
+    fn saturated_utxo_lock_expiries_round_trip_to_postgres() {
+        fn assert_postgres_representable(lock: UtxoLock) {
+            match lock.into_time_and_height() {
+                (Some(time), None) => {
+                    let stored = QueryFromConnection::block_time_to_postgres_friendly(time)
+                        .expect("saturated timestamp must survive the i64 postgres conversion");
+                    assert_eq!(stored, i64::MAX);
+                }
+                (None, Some(height)) => {
+                    let stored = QueryFromConnection::block_height_to_postgres_friendly(height)
+                        .expect("saturated height must survive the i64 postgres conversion");
+                    assert_eq!(stored, i64::MAX);
+                }
+                _ => panic!("a utxo lock must carry exactly one expiry"),
+            }
+        }
+
+        let one_second = BlockTimestamp::from_int_seconds(1);
+        let genesis_height = BlockHeight::new(1);
+
+        assert_postgres_representable(UtxoLock::from_output_lock(
+            OutputTimeLock::ForSeconds(u64::MAX),
+            one_second,
+            genesis_height,
+        ));
+        assert_postgres_representable(UtxoLock::from_output_lock(
+            OutputTimeLock::ForBlockCount(u64::MAX),
+            one_second,
+            genesis_height,
+        ));
+        assert_postgres_representable(UtxoLock::from_output_lock(
+            OutputTimeLock::UntilTime(BlockTimestamp::from_int_seconds(u64::MAX)),
+            one_second,
+            genesis_height,
+        ));
+        assert_postgres_representable(UtxoLock::from_output_lock(
+            OutputTimeLock::UntilHeight(BlockHeight::new(u64::MAX)),
+            one_second,
+            genesis_height,
+        ));
     }
 }

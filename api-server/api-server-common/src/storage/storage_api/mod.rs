@@ -407,27 +407,57 @@ pub enum UtxoLock {
 }
 
 impl UtxoLock {
+    // Largest lock expiry the storage schema can represent: the postgres backend
+    // stores expiries as `i64` (see `block_height_to_postgres_friendly` and
+    // `block_time_to_postgres_friendly`), so saturating an out-of-range
+    // consensus-valid lock to `u64::MAX` would make the write path reject it.
+    // Realistic block timestamps and heights stay far below this bound, so a
+    // saturated lock is still locked effectively forever.
+    const MAX_REPRESENTABLE_TIMESTAMP: BlockTimestamp =
+        BlockTimestamp::from_int_seconds(i64::MAX as u64);
+    const MAX_REPRESENTABLE_HEIGHT: BlockHeight = BlockHeight::new(i64::MAX as u64);
+
+    /// Saturate an expiry computation to [`Self::MAX_REPRESENTABLE_TIMESTAMP`]:
+    /// `None` (arithmetic overflow) and results beyond the representable range
+    /// both map to the sentinel.
+    fn saturate_time(expires: Option<BlockTimestamp>) -> BlockTimestamp {
+        expires
+            .unwrap_or(Self::MAX_REPRESENTABLE_TIMESTAMP)
+            .min(Self::MAX_REPRESENTABLE_TIMESTAMP)
+    }
+
+    /// Saturate an expiry computation to [`Self::MAX_REPRESENTABLE_HEIGHT`]:
+    /// `None` (arithmetic overflow) and results beyond the representable range
+    /// both map to the sentinel.
+    fn saturate_height(expires: Option<BlockHeight>) -> BlockHeight {
+        expires
+            .unwrap_or(Self::MAX_REPRESENTABLE_HEIGHT)
+            .min(Self::MAX_REPRESENTABLE_HEIGHT)
+    }
+
     pub fn from_output_lock(
         lock: OutputTimeLock,
         block_timestamp: BlockTimestamp,
         block_height: BlockHeight,
     ) -> Self {
         match lock {
-            OutputTimeLock::UntilTime(time) => UtxoLock::UntilTime(time),
-            OutputTimeLock::UntilHeight(height) => UtxoLock::UntilHeight(height),
+            OutputTimeLock::UntilTime(time) => {
+                UtxoLock::UntilTime(time.min(Self::MAX_REPRESENTABLE_TIMESTAMP))
+            }
+            OutputTimeLock::UntilHeight(height) => {
+                UtxoLock::UntilHeight(height.min(Self::MAX_REPRESENTABLE_HEIGHT))
+            }
             OutputTimeLock::ForSeconds(time) => {
                 // Consensus-valid inputs may carry unbounded lock durations; saturate to
-                // the maximum instead of aborting (locked effectively forever).
-                UtxoLock::UntilTime(
-                    block_timestamp.add_int_seconds(time).unwrap_or(BlockTimestamp::max()),
-                )
+                // the representable maximum instead of aborting (locked effectively
+                // forever).
+                UtxoLock::UntilTime(Self::saturate_time(block_timestamp.add_int_seconds(time)))
             }
             OutputTimeLock::ForBlockCount(height) => {
                 // Consensus-valid inputs may carry unbounded lock durations; saturate to
-                // the maximum instead of aborting (locked effectively forever).
-                UtxoLock::UntilHeight(
-                    block_height.checked_add(height).unwrap_or(BlockHeight::max()),
-                )
+                // the representable maximum instead of aborting (locked effectively
+                // forever).
+                UtxoLock::UntilHeight(Self::saturate_height(block_height.checked_add(height)))
             }
         }
     }
@@ -1433,21 +1463,25 @@ mod tests {
         assert!(matches!(err, PosError::DelegationBalanceSubtractionError));
     }
 
-    /// Consensus-valid inputs may carry unbounded lock durations, so an
-    /// overflowing lock must saturate to the type maximum (locked effectively
-    /// forever) instead of panicking.
+    /// Consensus-valid inputs may carry unbounded lock durations or direct
+    /// until-values beyond the storage schema's `i64` range, so locks must
+    /// saturate to the largest schema-representable expiry (locked effectively
+    /// forever) instead of panicking or producing an unwritable value.
     #[test]
     fn utxo_lock_from_output_lock_saturates_on_overflow() {
         let block_timestamp = BlockTimestamp::from_int_seconds(1);
         let block_height = BlockHeight::new(1);
+        let max_representable_timestamp = BlockTimestamp::from_int_seconds(i64::MAX as u64);
+        let max_representable_height = BlockHeight::new(i64::MAX as u64);
 
+        // arithmetic overflow saturates to the representable maximum
         assert_eq!(
             UtxoLock::from_output_lock(
                 OutputTimeLock::ForSeconds(u64::MAX),
                 block_timestamp,
                 block_height,
             ),
-            UtxoLock::UntilTime(BlockTimestamp::max()),
+            UtxoLock::UntilTime(max_representable_timestamp),
         );
         assert_eq!(
             UtxoLock::from_output_lock(
@@ -1455,7 +1489,53 @@ mod tests {
                 block_timestamp,
                 block_height,
             ),
-            UtxoLock::UntilHeight(BlockHeight::max()),
+            UtxoLock::UntilHeight(max_representable_height),
+        );
+
+        // a direct until-value beyond the representable range is clamped
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::UntilTime(BlockTimestamp::from_int_seconds(u64::MAX)),
+                block_timestamp,
+                block_height,
+            ),
+            UtxoLock::UntilTime(max_representable_timestamp),
+        );
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::UntilHeight(BlockHeight::new(u64::MAX)),
+                block_timestamp,
+                block_height,
+            ),
+            UtxoLock::UntilHeight(max_representable_height),
+        );
+
+        // a sum that fits u64 but exceeds the representable range is clamped
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::ForSeconds(1),
+                BlockTimestamp::from_int_seconds(i64::MAX as u64),
+                block_height,
+            ),
+            UtxoLock::UntilTime(max_representable_timestamp),
+        );
+
+        // in-range locks are preserved as-is
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::UntilTime(block_timestamp),
+                block_timestamp,
+                block_height,
+            ),
+            UtxoLock::UntilTime(block_timestamp),
+        );
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::UntilHeight(block_height),
+                block_timestamp,
+                block_height,
+            ),
+            UtxoLock::UntilHeight(block_height),
         );
     }
 }

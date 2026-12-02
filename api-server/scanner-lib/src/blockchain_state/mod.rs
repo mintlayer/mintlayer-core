@@ -1912,6 +1912,12 @@ async fn token_decimals<T: ApiServerStorageRead>(
     // record (e.g. zero-amount transfers or orders); such a reference carries
     // no decimals information, so default to 0 (display-only) instead of
     // wedging the indexer.
+    //
+    // This fallback is for rendering only (amounts are also exposed in atoms);
+    // it is snapshotted into the indexed rows and never refreshed, so if the
+    // token is issued only later with real decimals, values indexed before the
+    // issuance keep grouping digits by 0 decimals ("1000 XYZ" instead of
+    // "0.0001 XYZ") until a re-index.
     let decimals = if let Some(decimals) = new_tokens.get(&token_id) {
         *decimals
     } else {
