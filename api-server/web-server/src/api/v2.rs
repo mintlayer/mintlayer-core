@@ -3010,6 +3010,12 @@ async fn currency_decimals_for_pair(
 
     for currency in [base, quote] {
         if let CoinOrTokenId::TokenId(token_id) = currency {
+            // Consensus-valid history can reference a token id without an issuance
+            // record (e.g. zero-amount transfers or orders); such a reference
+            // carries no decimals information, so default to 0 (display-only)
+            // instead of failing the whole book, consistent with the listing's
+            // get_tokens_decimals. The default may misgroup the digits of a token
+            // that is issued only later, until a re-index.
             let token_decimals = db_tx
                 .get_token_num_decimals(*token_id)
                 .await
@@ -3019,9 +3025,7 @@ async fn currency_decimals_for_pair(
                         ApiServerWebServerServerError::InternalServerError,
                     )
                 })?
-                .ok_or(ApiServerWebServerError::NotFound(
-                    ApiServerWebServerNotFoundError::TokenNotFound,
-                ))?;
+                .unwrap_or(0);
             decimals.insert(*currency, token_decimals);
         }
     }
@@ -3328,7 +3332,6 @@ mod tests {
             tokens::{IsTokenFreezable, IsTokenFrozen, TokenTotalSupply},
         };
         use common::primitives::BlockHeight;
-        use randomness::RngExt as _;
         use test_utils::random::{Seed, make_seedable_rng};
 
         let chain_config = create_regtest();
@@ -3369,6 +3372,69 @@ mod tests {
         assert_eq!(
             decimals,
             BTreeMap::from([(issued_token_id, 5), (unissued_token_id, 0)]),
+        );
+    }
+
+    /// The order book pair decimals follow the same display-only tolerance as the
+    /// listing: a pair referencing a token without an issuance record must not
+    /// fail the whole book, so the unissued currency gets the default of 0
+    /// decimals while the coin and the issued token keep their real decimals.
+    #[tokio::test]
+    async fn order_book_pair_with_unissued_currency_gets_zero_decimals() {
+        use api_server_common::storage::impls::in_memory::transactional::TransactionalApiServerInMemoryStorage;
+        use api_server_common::storage::storage_api::{
+            ApiServerStorageWrite as _, ApiServerTransactionRw as _, FungibleTokenData,
+            Transactional as _,
+        };
+        use common::chain::{
+            AccountNonce, Destination,
+            tokens::{IsTokenFreezable, IsTokenFrozen, TokenTotalSupply},
+        };
+        use common::primitives::BlockHeight;
+        use test_utils::random::{Seed, make_seedable_rng};
+
+        let chain_config = create_regtest();
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+
+        let issued_token_id = TokenId::new(H256::random_using(&mut rng));
+        {
+            let mut db_tx = storage.transaction_rw().await.unwrap();
+            db_tx
+                .set_fungible_token_issuance(
+                    issued_token_id,
+                    BlockHeight::new(1),
+                    FungibleTokenData {
+                        token_ticker: b"XYZ".to_vec(),
+                        number_of_decimals: 5,
+                        metadata_uri: Vec::new(),
+                        circulating_supply: Amount::ZERO,
+                        total_supply: TokenTotalSupply::Unlimited,
+                        is_locked: false,
+                        frozen: IsTokenFrozen::No(IsTokenFreezable::No),
+                        authority: Destination::AnyoneCanSpend,
+                        next_nonce: AccountNonce::new(0),
+                    },
+                )
+                .await
+                .unwrap();
+            db_tx.commit().await.unwrap();
+        }
+
+        let unissued_token_id = TokenId::new(H256::random_using(&mut rng));
+        let base = CoinOrTokenId::TokenId(issued_token_id);
+        let quote = CoinOrTokenId::TokenId(unissued_token_id);
+
+        let db_tx = storage.transaction_ro().await.unwrap();
+        let decimals =
+            currency_decimals_for_pair(&db_tx, &base, &quote, &chain_config).await.unwrap();
+        assert_eq!(
+            decimals,
+            BTreeMap::from([
+                (CoinOrTokenId::Coin, chain_config.coin_decimals()),
+                (base, 5),
+                (quote, 0),
+            ]),
         );
     }
 }
