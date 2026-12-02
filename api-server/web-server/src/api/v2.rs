@@ -2770,44 +2770,7 @@ pub async fn order_pair_book<T: ApiServerStorage>(
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    // aggregate the remaining balances into price levels; the storage layer caps
-    // the input at ORDER_BOOK_MAX_ORDERS entries, so each request (regardless of
-    // the requested page size) pays one O(ORDER_BOOK_MAX_ORDERS) scan+aggregate —
-    // acceptable for the capped input, but worth knowing before adding pages to
-    // the walk
-    let mut levels = BTreeMap::<Rational<u128>, u128>::new();
-    for (ask_balance, give_balance) in entries {
-        // defensive: the storage layer filters these out, but a zero balance would
-        // yield a zero-denominator price whose `Ord` compares equal to every other
-        // key and silently corrupts the level map, so skip it here as well
-        if ask_balance == Amount::ZERO || give_balance == Amount::ZERO {
-            continue;
-        }
-        let (price, base_amount) = if base_is_ask {
-            (
-                Rational::new(give_balance.into_atoms(), ask_balance.into_atoms()),
-                ask_balance.into_atoms(),
-            )
-        } else {
-            (
-                Rational::new(ask_balance.into_atoms(), give_balance.into_atoms()),
-                give_balance.into_atoms(),
-            )
-        };
-        // reduce the fraction so equal prices always map to the same level; a zero
-        // denominator would corrupt the level ordering, so it maps to an internal
-        // server error instead of degrading silently
-        let price = reduce_rational(price).ok_or_else(|| {
-            logging::log::error!("order book price with a zero denominator reached reduction");
-            ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
-        })?;
-
-        let level = levels.entry(price).or_insert(0);
-        *level = level.checked_add(base_amount).ok_or_else(|| {
-            logging::log::error!("order book level amount overflow");
-            ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
-        })?;
-    }
+    let levels = aggregate_order_book_levels(entries, base_is_ask)?;
 
     // the ask book is ordered by the ascending price, the bid book by the descending one
     let mut levels: Vec<_> = levels.into_iter().collect();
@@ -2971,6 +2934,53 @@ fn reduce_rational(rational: Rational<u128>) -> Option<Rational<u128>> {
         *rational.numer() / numer,
         *rational.denom() / numer,
     ))
+}
+
+/// Aggregates the remaining balances of the book entries into price levels: the
+/// map key is the price in quote atoms per one base atom (reduced, so equal
+/// prices always map to the same level), the value is the summed base amount.
+fn aggregate_order_book_levels(
+    entries: Vec<(Amount, Amount)>,
+    base_is_ask: bool,
+) -> Result<BTreeMap<Rational<u128>, u128>, ApiServerWebServerError> {
+    // the storage layer caps the input at ORDER_BOOK_MAX_ORDERS entries, so each
+    // request (regardless of the requested page size) pays one
+    // O(ORDER_BOOK_MAX_ORDERS) scan+aggregate — acceptable for the capped input,
+    // but worth knowing before adding pages to the walk
+    let mut levels = BTreeMap::<Rational<u128>, u128>::new();
+    for (ask_balance, give_balance) in entries {
+        // defensive: the storage layer filters these out, but a zero balance would
+        // yield a zero-denominator price whose `Ord` compares equal to every other
+        // key and silently corrupts the level map, so skip it here as well
+        if ask_balance == Amount::ZERO || give_balance == Amount::ZERO {
+            continue;
+        }
+        let (price, base_amount) = if base_is_ask {
+            (
+                Rational::new(give_balance.into_atoms(), ask_balance.into_atoms()),
+                ask_balance.into_atoms(),
+            )
+        } else {
+            (
+                Rational::new(ask_balance.into_atoms(), give_balance.into_atoms()),
+                give_balance.into_atoms(),
+            )
+        };
+        // reduce the fraction so equal prices always map to the same level; a zero
+        // denominator would corrupt the level ordering, so it maps to an internal
+        // server error instead of degrading silently
+        let price = reduce_rational(price).ok_or_else(|| {
+            logging::log::error!("order book price with a zero denominator reached reduction");
+            ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
+        })?;
+
+        let level = levels.entry(price).or_insert(0);
+        // the levels are display-only aggregations; a few orders at one price
+        // level can overflow the summed amount, so saturate the level instead of
+        // failing the whole book for the pair
+        *level = level.saturating_add(base_amount);
+    }
+    Ok(levels)
 }
 
 async fn currency_decimals_for_pair(
@@ -3254,5 +3264,34 @@ mod tests {
         let offset_and_items =
             get_absolute_offset_and_items(&params).expect("the index range boundary is valid");
         assert_eq!(offset_and_items.offset, i64::MAX as u64);
+    }
+
+    /// The order book level aggregation is a display-only sum: entries at the
+    /// same price level whose base amounts sum past the u128 bound saturate the
+    /// level instead of failing the whole book, while the levels that fit are
+    /// summed exactly.
+    #[test]
+    fn order_book_level_aggregation_saturates_instead_of_failing() {
+        // two asks of the same price (one quote atom per one base atom) whose
+        // base amounts sum past the u128 bound
+        let levels = aggregate_order_book_levels(
+            vec![
+                (Amount::from_atoms(u128::MAX), Amount::from_atoms(1)),
+                (Amount::from_atoms(u128::MAX), Amount::from_atoms(1)),
+            ],
+            true,
+        )
+        .expect("the aggregation must not fail");
+        assert_eq!(levels.get(&Rational::new(1, u128::MAX)), Some(&u128::MAX));
+
+        let levels = aggregate_order_book_levels(
+            vec![
+                (Amount::from_atoms(10), Amount::from_atoms(10)),
+                (Amount::from_atoms(20), Amount::from_atoms(20)),
+            ],
+            true,
+        )
+        .expect("the aggregation must not fail");
+        assert_eq!(levels.get(&Rational::new(1, 1)), Some(&30));
     }
 }
