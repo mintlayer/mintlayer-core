@@ -188,8 +188,8 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
     pub fn get_best_block_id(&self) -> Result<Id<GenBlock>, PropertyQueryError> {
         self.db_tx
             .get_best_block_id()
-            .map_err(PropertyQueryError::from)
-            .map(|bid| bid.expect("Best block ID not initialized"))
+            .map_err(PropertyQueryError::from)?
+            .ok_or(PropertyQueryError::BestBlockIdNotFound)
     }
 
     #[log_error]
@@ -704,7 +704,7 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
             let epoch_data_cache = EpochDataCache::from_data(&self.db_tx, consumed_epoch_data);
             (utxos_cache, pos_delta, epoch_data_cache)
         } else {
-            let utxos_cache = UtxosCache::new(&utxos_db).expect("should not fail");
+            let utxos_cache = UtxosCache::new(&utxos_db).map_err(CheckBlockError::StorageError)?;
             let pos_delta = PoSAccountingDelta::new(&pos_db);
             let epoch_data_cache = EpochDataCache::new(&self.db_tx);
             (utxos_cache, pos_delta, epoch_data_cache)
@@ -1443,7 +1443,7 @@ impl<S: BlockchainStorageWrite, V: TransactionVerificationStrategy> ChainstateRe
     ) -> Result<GenBlockIndex, BlockError> {
         let best_block_id = self
             .get_best_block_id()
-            .expect("Best block not initialized")
+            .map_err(BlockError::PropertyQueryError)?
             .classify(self.chain_config)
             .chain_block_id()
             .expect("Cannot disconnect genesis");
@@ -1455,9 +1455,13 @@ impl<S: BlockchainStorageWrite, V: TransactionVerificationStrategy> ChainstateRe
 
         let block_index = self
             .get_block_index(&best_block_id)
-            .expect("Database error on retrieving current best block index")
-            .expect("Best block index not present in the database");
-        let block = self.get_block_from_index(&block_index)?.expect("Inconsistent DB");
+            .map_err(BlockError::PropertyQueryError)?
+            .ok_or(PropertyQueryError::BlockIndexNotFound(best_block_id.into()))
+            .map_err(BlockError::PropertyQueryError)?;
+        let block = self
+            .get_block_from_index(&block_index)?
+            .ok_or(PropertyQueryError::BlockNotFound(*block_index.block_id()))
+            .map_err(BlockError::PropertyQueryError)?;
         // Disconnect transactions
         self.disconnect_transactions(&block.into())?;
         self.db_tx.set_best_block_id(block_index.prev_block_id())?;
@@ -1466,7 +1470,7 @@ impl<S: BlockchainStorageWrite, V: TransactionVerificationStrategy> ChainstateRe
 
         let prev_block_index = self
             .get_previous_block_index(&block_index)
-            .expect("Previous block index retrieval failed");
+            .map_err(BlockError::PropertyQueryError)?;
 
         self.post_disconnect_tip(prev_block_index.block_height())?;
         Ok(prev_block_index)

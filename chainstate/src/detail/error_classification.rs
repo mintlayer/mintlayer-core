@@ -442,6 +442,7 @@ impl BlockProcessingErrorClassification for PropertyQueryError {
     fn classify(&self) -> BlockProcessingErrorClass {
         match self {
             PropertyQueryError::BestBlockIndexNotFound
+            | PropertyQueryError::BestBlockIdNotFound
             | PropertyQueryError::BlockNotFound(_)
             | PropertyQueryError::BlockIndexNotFound(_)
             | PropertyQueryError::PrevBlockIndexNotFound { .. }

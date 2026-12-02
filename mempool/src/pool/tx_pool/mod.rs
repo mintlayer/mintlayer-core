@@ -103,15 +103,15 @@ impl<M> TxPool<M> {
         chainstate_handle: chainstate::ChainstateHandle,
         clock: TimeGetter,
         memory_usage_estimator: M,
-    ) -> Self {
+    ) -> Result<Self, tx_verifier::Error> {
         let tx_verifier = tx_verifier::create(
             chain_config.shallow_clone(),
             chainstate_handle.shallow_clone(),
-        );
+        )?;
         let mempool_config = Arc::new(mempool_config);
         let store = MempoolStore::new(Arc::clone(&mempool_config));
 
-        Self {
+        Ok(Self {
             chain_config,
             mempool_config,
             store,
@@ -122,7 +122,7 @@ impl<M> TxPool<M> {
             clock,
             memory_usage_estimator,
             tx_verifier,
-        }
+        })
     }
 
     pub fn initial_max_size() -> config::MempoolMaxSize {
@@ -153,18 +153,18 @@ impl<M> TxPool<M> {
     }
 
     // Reset the mempool state, returning the list of transactions previously stored in mempool
-    pub fn reset(&mut self) -> impl Iterator<Item = TxEntry> + use<M> {
+    pub fn reset(&mut self) -> Result<impl Iterator<Item = TxEntry> + use<M>, tx_verifier::Error> {
         // Discard the old tx verifier and replace it with a fresh one
         self.tx_verifier = tx_verifier::create(
             self.chain_config.shallow_clone(),
             self.chainstate_handle.shallow_clone(),
-        );
+        )?;
 
-        std::mem::replace(
+        Ok(std::mem::replace(
             &mut self.store,
             MempoolStore::new(Arc::clone(&self.mempool_config)),
         )
-        .into_transactions()
+        .into_transactions())
     }
 
     pub fn is_ibd(&self) -> bool {

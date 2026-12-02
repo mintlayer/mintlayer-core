@@ -138,7 +138,7 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
         );
 
         let cur_tip = self.get_best_block_id()?;
-        let mut tx_verifier = TransactionVerifier::new(self, self.chain_config);
+        let mut tx_verifier = TransactionVerifier::new(self, self.chain_config)?;
         let mut epoch_data_cache = EpochDataCache::new(&self.db_tx);
 
         // Disconnect the current chain if it is not a genesis

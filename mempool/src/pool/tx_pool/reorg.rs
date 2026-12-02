@@ -205,7 +205,7 @@ fn reorg_mempool_transactions<M: MemoryUsageEstimator>(
     connected_txs: impl Iterator<Item = TxEntry>,
     mut finalizer: impl for<'b> FnMut(ReorgTxOutcome<'b>, &'b TxPool<M>),
 ) -> Result<(), ReorgError> {
-    let old_transactions = tx_pool.reset();
+    let old_transactions = tx_pool.reset()?;
 
     log::debug!(
         "Reorging mempool txs, tx_verifier's best block for utxos after mempool reset: {:x}",

@@ -111,7 +111,7 @@ fn utxo_set_from_chain_hierarchy(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(()));
 
-    let mut verifier1 = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier1 = TransactionVerifier::new(&store, &chain_config).unwrap();
     verifier1.utxo_cache.add_utxo(&outpoint1, utxo1, false).unwrap();
     verifier1.utxo_block_undo = UtxosBlockUndoCache::new_for_test(BTreeMap::from([(
         TransactionSource::Chain(block_1_id),
@@ -198,7 +198,7 @@ fn tokens_set_hierarchy(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(()));
 
-    let mut verifier1 = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier1 = TransactionVerifier::new(&store, &chain_config).unwrap();
     verifier1.token_issuance_cache = TokenIssuanceCache::new_for_test(
         BTreeMap::from([(token_id_1, CachedAuxDataOp::Write(token_data_1.clone()))]),
         BTreeMap::from([(
@@ -284,7 +284,7 @@ fn utxo_del_from_chain_hierarchy(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut verifier1 = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier1 = TransactionVerifier::new(&store, &chain_config).unwrap();
     verifier1.utxo_cache.spend_utxo(&outpoint1).unwrap();
     verifier1.utxo_block_undo = UtxosBlockUndoCache::new_for_test(BTreeMap::from([(
         TransactionSource::Chain(block_1_id),
@@ -356,7 +356,7 @@ fn tokens_del_hierarchy(#[case] seed: Seed) {
     store.expect_del_token_id().with(eq(tx_id_1)).times(1).return_const(Ok(()));
     store.expect_del_token_id().with(eq(tx_id_2)).times(1).return_const(Ok(()));
 
-    let mut verifier1 = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier1 = TransactionVerifier::new(&store, &chain_config).unwrap();
     verifier1.token_issuance_cache = TokenIssuanceCache::new_for_test(
         BTreeMap::from([(token_id_1, CachedAuxDataOp::Erase)]),
         BTreeMap::from([(tx_id_1, CachedTokenIndexOp::Erase)]),
@@ -412,7 +412,7 @@ fn utxo_conflict_hierarchy(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut verifier1 = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier1 = TransactionVerifier::new(&store, &chain_config).unwrap();
     verifier1.utxo_cache.add_utxo(&outpoint1, utxo1, false).unwrap();
 
     let verifier2 = {
@@ -506,7 +506,7 @@ fn block_undo_from_chain_conflict_hierarchy(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut verifier1 = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier1 = TransactionVerifier::new(&store, &chain_config).unwrap();
     verifier1.utxo_block_undo = UtxosBlockUndoCache::new_for_test(BTreeMap::from([(
         TransactionSource::Chain(block_id),
         CachedUtxoBlockUndoOp::Write(block_undo_1),
@@ -553,7 +553,7 @@ fn block_undo_from_chain_conflict_reward_hierarchy(#[case] seed: Seed) {
     let mut store = mock::MockStore::new();
     store.expect_get_best_block_for_utxos().return_const(Ok(H256::zero().into()));
 
-    let mut verifier1 = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier1 = TransactionVerifier::new(&store, &chain_config).unwrap();
     verifier1.utxo_block_undo = UtxosBlockUndoCache::new_for_test(BTreeMap::from([(
         TransactionSource::Chain(block_id),
         CachedUtxoBlockUndoOp::Write(block_undo_1),
@@ -631,7 +631,7 @@ fn tokens_conflict_hierarchy(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(()));
 
-    let mut verifier1 = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier1 = TransactionVerifier::new(&store, &chain_config).unwrap();
     verifier1.token_issuance_cache = TokenIssuanceCache::new_for_test(
         BTreeMap::from([(token_id_1, CachedAuxDataOp::Write(token_data_1.clone()))]),
         BTreeMap::from([(
@@ -715,7 +715,7 @@ fn pos_accounting_stake_pool_set_hierarchy(#[case] seed: Seed) {
 
     store.expect_apply_accounting_delta().times(1).return_const(Ok(()));
 
-    let mut verifier1 = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier1 = TransactionVerifier::new(&store, &chain_config).unwrap();
     let _ = verifier1
         .pos_accounting_adapter
         .operations(TransactionSource::Mempool)
@@ -796,7 +796,7 @@ fn pos_accounting_stake_pool_undo_set_hierarchy(#[case] seed: Seed) {
     store.expect_apply_accounting_delta().times(1).return_const(Ok(()));
 
     let mut verifier1 = {
-        let mut verifier = TransactionVerifier::new(&store, &chain_config);
+        let mut verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
         let undo = verifier
             .pos_accounting_adapter
             .operations(TransactionSource::Mempool)
@@ -902,7 +902,7 @@ fn pos_accounting_stake_pool_and_delegation_undo_set_hierarchy(#[case] seed: See
     store.expect_apply_accounting_delta().times(1).return_const(Ok(()));
 
     let mut verifier1 = {
-        let mut verifier = TransactionVerifier::new(&store, &chain_config);
+        let mut verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
         let undo = verifier
             .pos_accounting_adapter
             .operations(TransactionSource::Mempool)
@@ -1014,7 +1014,7 @@ fn pos_accounting_stake_pool_undo_del_hierarchy(#[case] seed: Seed) {
         .return_const(Ok(()));
 
     let mut verifier1 = {
-        let mut verifier = TransactionVerifier::new(&store, &chain_config);
+        let mut verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
         verifier.pos_accounting_block_undo =
             AccountingBlockUndoCache::new_for_test(BTreeMap::from([(
@@ -1089,7 +1089,7 @@ fn nonce_set_hierarchy(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(()));
 
-    let mut verifier1 = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier1 = TransactionVerifier::new(&store, &chain_config).unwrap();
     verifier1.account_nonce = BTreeMap::from([(account1, CachedOperation::Write(nonce1))]);
 
     let verifier2 = {
@@ -1149,7 +1149,7 @@ fn nonce_del_hierarchy(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(()));
 
-    let mut verifier1 = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier1 = TransactionVerifier::new(&store, &chain_config).unwrap();
     verifier1.account_nonce = BTreeMap::from([(account1, CachedOperation::Erase)]);
 
     let verifier2 = {
@@ -1244,7 +1244,7 @@ fn tokens_v1_set_hierarchy(#[case] seed: Seed) {
         .return_const(Ok(()));
 
     let mut verifier1 = {
-        let mut verifier = TransactionVerifier::new(&store, &chain_config);
+        let mut verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
         let undo_issue = verifier
             .tokens_accounting_cache
             .issue_token(token_id_1, token_data1.clone())
@@ -1357,7 +1357,7 @@ fn tokens_v1_set_issue_and_lock_undo_hierarchy(#[case] seed: Seed) {
         .return_const(Ok(()));
 
     let mut verifier1 = {
-        let mut verifier = TransactionVerifier::new(&store, &chain_config);
+        let mut verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
         let undo_issue = verifier
             .tokens_accounting_cache
             .issue_token(token_id_1, token_data1.clone())
@@ -1462,7 +1462,7 @@ fn tokens_v1_del_undo_hierarchy(#[case] seed: Seed) {
         .return_const(Ok(()));
 
     let mut verifier1 = {
-        let mut verifier = TransactionVerifier::new(&store, &chain_config);
+        let mut verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
         verifier.tokens_accounting_block_undo =
             AccountingBlockUndoCache::new_for_test(BTreeMap::from([(
@@ -1539,7 +1539,7 @@ fn utxo_set_from_chain_hierarchy_with_derived(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(()));
 
-    let mut verifier_base = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier_base = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     let mut verifier_tx_1 = verifier_base.derive_child();
     verifier_tx_1.utxo_cache.add_utxo(&outpoint1, utxo1, false).unwrap();
@@ -1607,7 +1607,7 @@ fn utxo_del_from_chain_hierarchy_with_derived(#[case] seed: Seed) {
         .return_const(Ok(DeltaMergeUndo::new()));
     store.expect_del_utxo_undo_data().times(1).return_const(Ok(()));
 
-    let mut verifier_base = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier_base = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     let mut verifier_tx_1 = verifier_base.derive_child();
     verifier_tx_1.utxo_cache.add_utxo(&outpoint1, utxo1, false).unwrap();

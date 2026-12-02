@@ -46,7 +46,7 @@ use utxo::{Utxo, UtxosStorageRead, UtxosView};
 
 /// Chainstate handle error includes errors coming from chainstate and inter-subprocess
 /// communication errors.
-#[derive(thiserror::Error, PartialEq, Eq, Debug)]
+#[derive(thiserror::Error, PartialEq, Eq, Clone, Debug)]
 pub enum Error {
     #[error("Chainstate error: {0}")]
     Chainstate(#[from] ChainstateError),

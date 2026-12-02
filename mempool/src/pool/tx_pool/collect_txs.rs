@@ -91,7 +91,9 @@ pub fn collect_txs<M>(
     let mut tx_verifier = tx_verifier::create(
         mempool.chain_config.shallow_clone(),
         mempool.chainstate_handle.shallow_clone(),
-    );
+    )
+    .map_err(TxValidationError::from)
+    .map_err(BlockConstructionError::from)?;
 
     let best_index = mempool
         .blocking_chainstate_handle()

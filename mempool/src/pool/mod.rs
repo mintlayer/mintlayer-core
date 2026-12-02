@@ -173,7 +173,7 @@ impl<M: MemoryUsageEstimator + ShallowClone> Mempool<M> {
                     chainstate_handle,
                     clock.clone(),
                     memory_usage_estimator,
-                );
+                )?;
                 tx_pool.set_max_size(*max_size)?;
 
                 *self = Self(MempoolState::AfterIbd(MempoolStateAfterIbd {

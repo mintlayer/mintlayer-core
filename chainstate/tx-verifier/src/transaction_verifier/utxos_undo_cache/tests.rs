@@ -113,7 +113,7 @@ fn connect_txs_in_hierarchy_default(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     base_verifier
         .utxo_block_undo
@@ -229,7 +229,7 @@ fn connect_txs_in_hierarchy_disposable(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     let mut verifier2 = base_verifier.derive_child();
     verifier2
@@ -317,7 +317,7 @@ fn connect_txs_in_hierarchy_twice(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     base_verifier
         .utxo_block_undo
@@ -403,7 +403,7 @@ fn connect_reward_in_hierarchy_twice(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     base_verifier
         .utxo_block_undo
@@ -532,7 +532,7 @@ fn disconnect_txs_in_hierarchy_default(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     // Try undo tx1 with a dependency
     let can_disconnect = base_verifier
@@ -694,7 +694,7 @@ fn disconnect_txs_in_hierarchy_disposable(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     let mut derived_verifier = base_verifier.derive_child();
 
@@ -831,7 +831,7 @@ fn connect_disconnect_for_mempool(#[case] seed: Seed) {
     let mut store = mock::MockStore::new();
     store.expect_get_best_block_for_utxos().return_const(Ok(H256::zero().into()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     base_verifier
         .utxo_block_undo
@@ -892,7 +892,7 @@ fn connect_disconnect_connect_for_mempool(#[case] seed: Seed) {
     let mut store = mock::MockStore::new();
     store.expect_get_best_block_for_utxos().return_const(Ok(H256::zero().into()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     // Connect a transaction in base
     base_verifier

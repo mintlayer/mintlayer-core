@@ -23,7 +23,9 @@ use common::{
     primitives::{H256, Id, amount::DisplayAmount},
 };
 
-use crate::{config::ConfigError, pool::fee::Fee, tx_options::TrustedTrustPolicyUnsupported};
+use crate::{
+    config::ConfigError, pool::fee::Fee, tx_options::TrustedTrustPolicyUnsupported, tx_verifier,
+};
 
 pub use ban_score::MempoolBanScore;
 
@@ -252,6 +254,9 @@ pub enum MempoolConflictError {
 pub enum ReorgError {
     #[error("Chainstate error: {0}")]
     ChainstateError(#[from] ChainstateError),
+
+    #[error("Tx verifier error: {0}")]
+    TxVerifierError(#[from] tx_verifier::Error),
 
     #[error("Subsystem call error: {0}")]
     SubsystemCallError(#[from] subsystem::error::CallError),

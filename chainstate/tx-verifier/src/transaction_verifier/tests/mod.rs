@@ -79,7 +79,7 @@ fn untaken_dex_trade_matches_are_reported_when_consuming() {
     let chain_config = ConfigBuilder::test_chain().build();
     let mut store = mock::MockStore::new();
     store.expect_get_best_block_for_utxos().return_const(Ok(H256::zero().into()));
-    let mut verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
     verifier.dex_trade_matches.push(untaken_dex_trade_match());
     verifier.consume().unwrap();
 }
@@ -90,7 +90,7 @@ fn untaken_dex_trade_matches_are_reported_when_consuming() {
     let chain_config = ConfigBuilder::test_chain().build();
     let mut store = mock::MockStore::new();
     store.expect_get_best_block_for_utxos().return_const(Ok(H256::zero().into()));
-    let mut verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
     verifier.dex_trade_matches.push(untaken_dex_trade_match());
     // the matches are dropped and the state is consumed regardless
     verifier.consume().unwrap();

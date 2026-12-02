@@ -166,6 +166,7 @@ impl MempoolBanScore for ReorgError {
             ReorgError::ChainstateError(err) => err.mempool_ban_score(),
 
             // Internal errors
+            ReorgError::TxVerifierError(_) => 0,
             ReorgError::SubsystemCallError(_) => 0,
             ReorgError::BestBlockForUtxos => 0,
             ReorgError::OldTipIndex => 0,
