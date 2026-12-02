@@ -99,6 +99,15 @@ pub fn collect_txs<M>(
         .blocking_chainstate_handle()
         .call(|c| c.get_best_block_index())?
         .map_err(TxValidationError::from)?;
+    // The template is anchored to the mempool tip (checked above and re-checked at the end of
+    // this function). The chainstate tip can still race a fork switch mid-collection, and the
+    // height-dependent checks below (timelocks, reward maturity) run at `best_index`'s height;
+    // a chainstate tip different from the mempool tip means those checks would run at the wrong
+    // height, so bail with a recoverable error and let the caller retry once the tip settles.
+    let best_index_block_id = best_index.block_id();
+    if best_index_block_id != mempool_tip {
+        return Ok(None);
+    }
     let tx_source = TransactionSourceForConnect::for_mempool(&best_index);
 
     // Use transactions already in the Accumulator to check for uniqueness and to update the

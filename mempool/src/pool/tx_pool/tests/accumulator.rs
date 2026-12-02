@@ -624,3 +624,52 @@ async fn timelocked_htlc_refund(
     assert_eq!(has_tx1, in_accumulator_at1);
     assert!(accumulator.transactions().len() <= 1);
 }
+
+/// A chainstate tip that differs from the mempool tip must stop collection: the height-dependent
+/// checks would otherwise run at the chainstate's height while the template is anchored to the
+/// mempool tip (the fork-switch oscillation window).
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collect_txs_bails_while_the_chainstate_tip_differs_from_the_mempool_tip(
+    #[case] seed: Seed,
+) {
+    let mut rng = make_seedable_rng(seed);
+    let tf = TestFramework::builder(&mut rng).build();
+    let genesis_id = tf.genesis().get_id();
+    // Genesis timestamp + a small offset, so the block is a valid successor.
+    let block_time = tf.genesis().timestamp().into_time().as_secs_since_epoch() + 15;
+
+    let tx0 = make_tx(&mut rng, &[(genesis_id.into(), 0)], &[900_000_000_000]);
+    let mut mempool = setup_with_chainstate(tf.chainstate());
+    assert_eq!(mempool.add_transaction_test(tx0), Ok(TxStatus::InMempool));
+
+    let mempool_tip = mempool.best_block_id();
+
+    // Advance the chainstate behind the mempool's back: submit a block straight to the
+    // chainstate handle without the tip-change notification the mempool normally gets.
+    let chainstate = mempool.chainstate_handle().shallow_clone();
+    let block = make_test_block(
+        vec![],
+        genesis_id,
+        BlockTimestamp::from_int_seconds(block_time),
+    );
+    chainstate
+        .call_mut(move |c| c.process_block(block, BlockSource::Local))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let accumulator = Box::new(DefaultTxAccumulator::new(
+        1_000_000,
+        mempool_tip,
+        DUMMY_TIMESTAMP,
+    ));
+    // The pre-gate passes (the accumulator expects the mempool tip); the fresh chainstate read
+    // differs, so collection must bail instead of validating at the wrong height.
+    let collected = mempool
+        .collect_txs(accumulator, vec![], PackingStrategy::FillSpaceFromMempool)
+        .unwrap();
+    assert!(collected.is_none());
+}
