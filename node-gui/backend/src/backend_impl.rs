@@ -738,7 +738,12 @@ impl Backend {
                     Error::WalletLocked,
                 )),
             )) => EncryptionState::EnabledLocked,
-            Err(_) => EncryptionState::Disabled,
+            // Any other failure (e.g. corrupted data on re-encryption) leaves the
+            // encryption state unknown; don't misreport the wallet as unencrypted.
+            Err(err) => {
+                log::error!("Failed to determine the wallet encryption state: {err}");
+                return Err(BackendError::WalletError(err.to_string()));
+            }
         };
         let best_block = wallet_rpc
             .best_block()
