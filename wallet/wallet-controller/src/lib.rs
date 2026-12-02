@@ -34,7 +34,7 @@ use chainstate::tx_verifier::{
     self, error::ScriptError, input_check::signature_only_check::SignatureOnlyVerifiable,
 };
 use futures::StreamExt;
-use futures::{TryStreamExt, never::Never, stream::FuturesOrdered};
+use futures::{TryStreamExt, stream::FuturesOrdered};
 use helpers::{
     fetch_input_infos, fetch_rpc_token_info, fetch_utxo, fetch_utxo_extra_info, into_balances,
 };
@@ -246,6 +246,11 @@ pub struct Controller<T, W, B: storage::Backend + 'static> {
     mempool_events: MempoolEvents,
     should_rescan_mempool_txs: bool,
 
+    /// The earliest time the pending-transaction reconcile-and-rebroadcast pass may
+    /// run again; kept on the controller so the pass cadence survives across the
+    /// separate iterations of background work performed by the wallet service.
+    rebroadcast_timer: Time,
+
     repush_tracker: rebroadcast::RepushTracker,
 }
 
@@ -308,6 +313,7 @@ where
             wallet_events,
             mempool_events,
             should_rescan_mempool_txs: true,
+            rebroadcast_timer: get_time(),
             repush_tracker: rebroadcast::RepushTracker::new(),
         })
     }
@@ -1699,170 +1705,171 @@ where
         tasks.try_collect().await
     }
 
-    /// Synchronize the wallet in the background from the node's blockchain.
-    /// Try staking new blocks if staking was started.
-    pub async fn run(&mut self) -> Result<Never, ControllerError<N>> {
-        let mut rebroadcast_txs_timer = get_time();
+    /// Perform one iteration of the background work loop: synchronize the wallet
+    /// from the node's blockchain, try staking a new block if staking was started,
+    /// handle the mempool events that arrive within one poll interval and run the
+    /// pending-transaction reconcile-and-rebroadcast pass.
+    ///
+    /// The wallet service calls this repeatedly as the units of its background work,
+    /// so each iteration runs to completion even if the service observes a shutdown
+    /// request or a user command while it is in flight.
+    pub async fn do_periodic_work(&mut self) {
         let staking_started = self.staking_started.clone();
 
-        'outer: loop {
-            let sync_res = self.sync_once().await;
+        let sync_res = self.sync_once().await;
 
-            if let Err(e) = sync_res {
-                log::error!("Wallet sync error: {e}");
-                tokio::time::sleep(ERROR_DELAY).await;
-                continue;
-            }
+        if let Err(e) = sync_res {
+            log::error!("Wallet sync error: {e}");
+            tokio::time::sleep(ERROR_DELAY).await;
+            return;
+        }
 
-            for account_index in staking_started.iter() {
-                let generate_res = self
-                    .generate_block(
-                        *account_index,
-                        vec![],
-                        vec![],
-                        PackingStrategy::FillSpaceFromMempool,
-                    )
-                    .await;
+        for account_index in staking_started.iter() {
+            let generate_res = self
+                .generate_block(
+                    *account_index,
+                    vec![],
+                    vec![],
+                    PackingStrategy::FillSpaceFromMempool,
+                )
+                .await;
 
-                if let Ok(block) = generate_res {
-                    log::info!(
-                        "New block generated successfully, with block id: {:x}",
-                        block.get_id()
-                    );
+            if let Ok(block) = generate_res {
+                log::info!(
+                    "New block generated successfully, with block id: {:x}",
+                    block.get_id()
+                );
 
-                    let submit_res = self.rpc_client.submit_block(block).await;
-                    if let Err(e) = submit_res {
-                        log::error!("Block submit failed: {e}");
-                        tokio::time::sleep(ERROR_DELAY).await;
-                    }
-
-                    continue 'outer;
+                let submit_res = self.rpc_client.submit_block(block).await;
+                if let Err(e) = submit_res {
+                    log::error!("Block submit failed: {e}");
+                    tokio::time::sleep(ERROR_DELAY).await;
                 }
+
+                return;
             }
+        }
 
-            match self.wallet_mode {
-                WalletControllerMode::Hot => {
-                    // fetch all mempool transactions after a broken connection or after the initial sync
-                    if self.should_rescan_mempool_txs {
-                        let txs = self.rpc_client.mempool_get_transactions().await;
+        match self.wallet_mode {
+            WalletControllerMode::Hot => {
+                // fetch all mempool transactions after a broken connection or after the initial sync
+                if self.should_rescan_mempool_txs {
+                    let txs = self.rpc_client.mempool_get_transactions().await;
 
-                        match txs {
-                            Ok(txs) => {
-                                if let Err(err) =
-                                    self.wallet.add_mempool_transactions(&txs, &self.wallet_events)
-                                {
-                                    log::error!("Error adding mempool transactions: {err}");
-                                } else {
-                                    self.should_rescan_mempool_txs = false
-                                }
+                    match txs {
+                        Ok(txs) => {
+                            if let Err(err) =
+                                self.wallet.add_mempool_transactions(&txs, &self.wallet_events)
+                            {
+                                log::error!("Error adding mempool transactions: {err}");
+                            } else {
+                                self.should_rescan_mempool_txs = false
                             }
-                            Err(err) => {
-                                log::error!(
-                                    "Failed to fetch all transactions from the mempool: {err}"
-                                );
-                                tokio::time::sleep(ERROR_DELAY).await;
-                                continue;
-                            }
+                        }
+                        Err(err) => {
+                            log::error!("Failed to fetch all transactions from the mempool: {err}");
+                            tokio::time::sleep(ERROR_DELAY).await;
+                            return;
                         }
                     }
                 }
-                WalletControllerMode::Cold => {}
             }
+            WalletControllerMode::Cold => {}
+        }
 
-            let mut delay = Box::pin(tokio::time::sleep(NORMAL_DELAY));
+        let mut delay = Box::pin(tokio::time::sleep(NORMAL_DELAY));
 
-            loop {
-                tokio::select! {
-                    _ = &mut delay => {
-                        break;
-                    }
+        loop {
+            tokio::select! {
+                _ = &mut delay => {
+                    break;
+                }
 
-                    maybe_event = self.mempool_events.next() => {
-                        let event = match maybe_event {
-                            Some(e) => e,
-                            None => {
-                                // Note: currently the wallet is unable to automatically reconnect to the node when
-                                // the connection is dropped, so for now this branch mostly handles a hypothetical
-                                // situation when the connection is still up, but the stream itself somehow got closed.
+                maybe_event = self.mempool_events.next() => {
+                    let event = match maybe_event {
+                        Some(e) => e,
+                        None => {
+                            // Note: currently the wallet is unable to automatically reconnect to the node when
+                            // the connection is dropped, so for now this branch mostly handles a hypothetical
+                            // situation when the connection is still up, but the stream itself somehow got closed.
 
-                                log::error!("Mempool notifications channel is closed");
+                            log::error!("Mempool notifications channel is closed");
 
-                                // Reset in-mempool transactions to inactive so we can rescan them when we connect again.
-                                // Note: an error here must not propagate out of `run()`: the wallet service would
-                                // restart the loop immediately without any backoff, spinning on a persistent
-                                // error. Log it and go through the same ERROR_DELAY as the other error paths.
-                                if let Err(err) =
-                                    self.wallet.reset_inmempool_txs_to_inactive(Some(&self.wallet_events))
-                                {
-                                    log::error!("Failed to reset in-mempool transactions: {err}");
-                                }
-                                self.should_rescan_mempool_txs = true;
-
-                                tokio::time::sleep(ERROR_DELAY).await;
-                                match self.rpc_client
-                                    .mempool_subscribe_to_events()
-                                    .await {
-                                    Ok(events) => {
-                                        self.mempool_events = events;
-                                    }
-                                    Err(err) => {
-                                        log::error!("Re-subscribing to mempool notifications failed: {err}");
-                                    }
-                                }
-                                break
+                            // Reset in-mempool transactions to inactive so we can rescan them when we connect again.
+                            // Note: an error here must not propagate out of the background work: the wallet service
+                            // would restart it immediately without any backoff, spinning on a persistent
+                            // error. Log it and go through the same ERROR_DELAY as the other error paths.
+                            if let Err(err) =
+                                self.wallet.reset_inmempool_txs_to_inactive(Some(&self.wallet_events))
+                            {
+                                log::error!("Failed to reset in-mempool transactions: {err}");
                             }
-                        };
+                            self.should_rescan_mempool_txs = true;
 
-                        match event {
-                            // TODO: mempool can evict transactions - there is a size limit for the entire mempool
-                            // (MAX_MEMPOOL_SIZE_BYTES by default, which is 300Mb) and an expiration time for each tx
-                            // (DEFAULT_MEMPOOL_EXPIRY, which is currently 2 weeks). The wallet must be aware of this
-                            // and mark all its in-mempool txs that have been evicted as inactive.
-                            // At this moment eviction happens when a new tx is being added to the mempool, but note
-                            // that a `NewTransaction` event is not guaranteed in this case (e.g. if the newly added
-                            // tx gets evicted too). Additionally, txs may be evicted after the mempool has been explicitly
-                            // trimmed via `set_max_size`.
-                            // So, the simpler (but not 100% reliable) solution would be to check all of the wallet's
-                            // in-mempool txs for whether they're still in mempool (preferably via a dedicated rpc method,
-                            // to avoid overhead) whenever a `NewTransaction` event arrives.
-                            // A better solution is to introduce a separate mempool event, `TransactionsRemoved`,
-                            // that would contain ids of all txs that have been evicted or removed due to other reasons
-                            // (plus maybe the reason for the eviction/removal).
+                            tokio::time::sleep(ERROR_DELAY).await;
+                            match self.rpc_client
+                                .mempool_subscribe_to_events()
+                                .await {
+                                Ok(events) => {
+                                    self.mempool_events = events;
+                                }
+                                Err(err) => {
+                                    log::error!("Re-subscribing to mempool notifications failed: {err}");
+                                }
+                            }
+                            break
+                        }
+                    };
 
-                            MempoolEvent::NewTransaction { tx_id } => {
-                                let transaction = self.rpc_client
-                                    .mempool_get_transaction(tx_id)
-                                    .await;
+                    match event {
+                        // TODO: mempool can evict transactions - there is a size limit for the entire mempool
+                        // (MAX_MEMPOOL_SIZE_BYTES by default, which is 300Mb) and an expiration time for each tx
+                        // (DEFAULT_MEMPOOL_EXPIRY, which is currently 2 weeks). The wallet must be aware of this
+                        // and mark all its in-mempool txs that have been evicted as inactive.
+                        // At this moment eviction happens when a new tx is being added to the mempool, but note
+                        // that a `NewTransaction` event is not guaranteed in this case (e.g. if the newly added
+                        // tx gets evicted too). Additionally, txs may be evicted after the mempool has been explicitly
+                        // trimmed via `set_max_size`.
+                        // So, the simpler (but not 100% reliable) solution would be to check all of the wallet's
+                        // in-mempool txs for whether they're still in mempool (preferably via a dedicated rpc method,
+                        // to avoid overhead) whenever a `NewTransaction` event arrives.
+                        // A better solution is to introduce a separate mempool event, `TransactionsRemoved`,
+                        // that would contain ids of all txs that have been evicted or removed due to other reasons
+                        // (plus maybe the reason for the eviction/removal).
 
-                                match transaction {
-                                    Ok(Some(transaction)) => {
-                                        let txs = [transaction];
-                                        if let Err(err) = self.wallet.add_mempool_transactions(&txs, &self.wallet_events) {
-                                            log::error!("Error adding mempool transaction {tx_id:x} to the wallet: {err}");
-                                        }
+                        MempoolEvent::NewTransaction { tx_id } => {
+                            let transaction = self.rpc_client
+                                .mempool_get_transaction(tx_id)
+                                .await;
+
+                            match transaction {
+                                Ok(Some(transaction)) => {
+                                    let txs = [transaction];
+                                    if let Err(err) = self.wallet.add_mempool_transactions(&txs, &self.wallet_events) {
+                                        log::error!("Error adding mempool transaction {tx_id:x} to the wallet: {err}");
                                     }
-                                    Ok(None) => {
-                                        log::warn!("Transaction {tx_id:x} announced by mempool, but not found when fetched");
-                                    }
-                                    Err(err) => {
-                                        log::error!("Error fetching transaction {tx_id:x} from mempool: {err}");
-                                    }
+                                }
+                                Ok(None) => {
+                                    log::warn!("Transaction {tx_id:x} announced by mempool, but not found when fetched");
+                                }
+                                Err(err) => {
+                                    log::error!("Error fetching transaction {tx_id:x} from mempool: {err}");
                                 }
                             }
                         }
                     }
                 }
             }
+        }
 
-            // Note: normally a wallet in the cold mode will not have any transactions to broadcast. However, if it was
-            // force-converted from a hot wallet, it may have such transactions, in which case `rebroadcast_txs` will
-            // repeatedly print the warning "Rebroadcasting ... failed: Method is not available in cold wallet mode".
-            // So we avoid calling `reconcile_and_rebroadcast` in the cold mode.
-            match self.wallet_mode {
-                WalletControllerMode::Cold => {}
-                WalletControllerMode::Hot => {
-                    self.reconcile_and_rebroadcast(&mut rebroadcast_txs_timer).await;
-                }
+        // Note: normally a wallet in the cold mode will not have any transactions to broadcast. However, if it was
+        // force-converted from a hot wallet, it may have such transactions, in which case `rebroadcast_txs` will
+        // repeatedly print the warning "Rebroadcasting ... failed: Method is not available in cold wallet mode".
+        // So we avoid calling `reconcile_and_rebroadcast` in the cold mode.
+        match self.wallet_mode {
+            WalletControllerMode::Cold => {}
+            WalletControllerMode::Hot => {
+                self.reconcile_and_rebroadcast().await;
             }
         }
     }
@@ -1874,8 +1881,8 @@ where
     /// time, so a due transaction can never trigger a hot loop.
     const MIN_PASS_GAP_SEC: u64 = 5;
 
-    async fn reconcile_and_rebroadcast(&mut self, rebroadcast_timer: &mut Time) {
-        if get_time() < *rebroadcast_timer {
+    async fn reconcile_and_rebroadcast(&mut self) {
+        if get_time() < self.rebroadcast_timer {
             return;
         }
 
@@ -1899,7 +1906,7 @@ where
         // stuck this pass rather than backoff-scheduled, so it has no
         // meaningful due time and must not shrink the pass interval to the
         // minimum gap indefinitely.
-        *rebroadcast_timer = match self.repush_tracker.next_wake() {
+        self.rebroadcast_timer = match self.repush_tracker.next_wake() {
             Some(due) if due > now && due < regular_wake => due.max(min_gap),
             _ => regular_wake,
         };
