@@ -32,13 +32,10 @@ use common::{chain::ChainConfig, time_getter::TimeGetter};
 use logging::log;
 use networking::{
     error::NetworkingError,
-    transport::{
-        ConnectedSocketInfo, MessageReader, MessageWriter, PeerStream, TransportSocket,
-        new_message_stream,
-    },
+    transport::{MessageReader, MessageWriter, PeerStream, TransportSocket, new_message_stream},
     types::ConnectionDirection,
 };
-use p2p_types::{peer_address::PeerAddress, services::Services, socket_addr_ext::SocketAddrExt};
+use p2p_types::{peer_address::PeerAddress, services::Services, socket_address::SocketAddress};
 use serialization::Encode as _;
 use utils::tokio_spawn_in_current_tracing_span;
 
@@ -146,6 +143,7 @@ where
     #![allow(clippy::too_many_arguments)]
     pub fn new(
         peer_id: PeerId,
+        peer_address: SocketAddress,
         connection_info: ConnectionInfo,
         egress_byte_budget: Arc<EgressByteBudget>,
         chain_config: Arc<ChainConfig>,
@@ -156,13 +154,17 @@ where
         node_protocol_version: ProtocolVersion,
         time_getter: TimeGetter,
         observer: Option<Arc<dyn BackendObserver + Send + Sync>>,
-    ) -> crate::Result<Self> {
-        let peer_address = socket.remote_address()?.as_peer_address();
+    ) -> Self {
+        // The peer address is the one captured when the connection was established;
+        // the socket is not queried here, as a peer-triggerable failure (e.g. a
+        // connection reset right after the handshake) must not fail the peer's
+        // creation.
+        let peer_address = peer_address.as_peer_address();
 
         let (socket_reader, socket_writer) =
             new_message_stream(socket, Some(*p2p_config.protocol_config.max_message_size));
 
-        Ok(Self {
+        Self {
             peer_id,
             peer_address,
             egress_byte_budget,
@@ -176,7 +178,7 @@ where
             node_protocol_version,
             time_getter,
             observer,
-        })
+        }
     }
 
     // Note: the channels used by this function to propagate messages to other parts of p2p

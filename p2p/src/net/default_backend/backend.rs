@@ -271,7 +271,8 @@ where
                         local_services_override,
                     },
                     address,
-                )
+                );
+                Ok(())
             }
             Err(err) => {
                 // This happens often (for example, if the remote node is behind NAT), and the
@@ -575,7 +576,7 @@ where
                                         PeerId::new(),
                                         ConnectionInfo::Inbound,
                                         address.into(),
-                                    )?;
+                                    );
                                 }
                             }
                         },
@@ -620,13 +621,16 @@ where
     /// Move the connection to `pending` where it stays until either the connection is closed
     /// or the handshake message is received at which point the peer information is moved from
     /// `pending` to `peers` and the front-end is notified about the peer.
+    ///
+    /// A per-peer socket failure must not abort the connection loop, so this function is
+    /// infallible: everything peer-triggerable is handled in place.
     fn create_pending_peer(
         &mut self,
         socket: T::Stream,
         peer_id: PeerId,
         connection_info: ConnectionInfo,
         peer_address: SocketAddress,
-    ) -> crate::Result<()> {
+    ) {
         let (backend_event_sender, backend_event_receiver) =
             mpsc::channel(BACKEND_PEER_EVENT_CHAN_BUF_SIZE);
 
@@ -644,12 +648,25 @@ where
 
         let (peer_event_sender, peer_event_receiver) = mpsc::channel(PEER_EVENT_CHAN_BUF_SIZE);
         let peer_event_stream = ReceiverStream::new(peer_event_receiver);
-        let bind_address = socket.local_address()?;
+
+        // A failed getsockname must not abort the connection loop; the bind address is
+        // bookkeeping data, so the peer address stands in for it when the socket doesn't
+        // report its local address.
+        let bind_address = match socket.local_address() {
+            Ok(address) => address.into(),
+            Err(err) => {
+                log::debug!(
+                    "Failed to get the local address of peer {peer_id}: {err}; using {peer_address:?} as the bind address"
+                );
+                peer_address
+            }
+        };
 
         self.peer_event_stream_map.insert(peer_id, peer_event_stream);
 
         let peer = peer::Peer::<T>::new(
             peer_id,
+            peer_address,
             connection_info,
             self.egress_byte_budget.shallow_clone(),
             self.chain_config.shallow_clone(),
@@ -660,7 +677,7 @@ where
             self.node_protocol_version,
             self.time_getter.shallow_clone(),
             self.observer.clone(),
-        )?;
+        );
         let shutdown = Arc::clone(&self.shutdown);
         let handle = tokio_spawn_in_current_tracing_span(
             async move {
@@ -680,13 +697,11 @@ where
             PendingPeerContext {
                 handle,
                 peer_address,
-                bind_address: bind_address.into(),
+                bind_address,
                 connection_info,
                 backend_event_sender,
             },
         );
-
-        Ok(())
     }
 
     /// Create new peer after handshake.
@@ -718,13 +733,15 @@ where
 
             // Note: backend_event_sender will be dropped immediately after this; but the receiver
             // part will still produce messages that were in flight when the sender was dropped,
-            // so Peer will be able to receive this event.
-            Self::send_mandatory_backend_event(
-                &backend_event_sender,
-                BackendEvent::Disconnect {
-                    reason: Some(DisconnectionReason::ConnectionFromSelf),
-                },
-            )?;
+            // so Peer will be able to receive this event. The peer's task may have already
+            // exited though (e.g. the connection dropped right after the handshake), in which
+            // case the event cannot be delivered; the peer is gone either way, so the send
+            // failure is ignored.
+            if let Err(err) = backend_event_sender.try_send(BackendEvent::Disconnect {
+                reason: Some(DisconnectionReason::ConnectionFromSelf),
+            }) {
+                log::debug!("Failed to send the disconnect event to peer {peer_id}: {err}");
+            }
             return Ok(());
         }
 

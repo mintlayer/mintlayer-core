@@ -13,11 +13,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{fmt::Debug, sync::Arc, time::Duration};
+use std::{
+    fmt::Debug,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
+use async_trait::async_trait;
 use enum_iterator::all;
+use futures::future::BoxFuture;
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot},
 };
 
@@ -30,8 +39,9 @@ use networking::{
         TestTransportChannel, TestTransportMaker, TestTransportNoise, TestTransportTcp,
     },
     transport::{
-        ChannelStream, MessageReader, MessageWriter, MpscChannelTransport, NoiseTcpTransport,
-        TcpTransportSocket, TransportListener, TransportSocket, new_message_stream,
+        ChannelListener, ChannelStream, ConnectedSocketInfo, MessageReader, MessageWriter,
+        MpscChannelTransport, NoiseTcpTransport, PeerStream, TcpTransportSocket, TransportListener,
+        TransportSocket, new_message_stream,
     },
 };
 use p2p_test_utils::run_with_timeout;
@@ -1694,4 +1704,176 @@ async fn egress_byte_budget_is_freed_by_the_successful_writes() {
         }
     };
     tokio::time::timeout(Duration::from_secs(1), no_punishments).await.unwrap_err();
+}
+
+/// A channel-based transport whose connections report sockets that hide their
+/// local address (as happens when getsockname fails after a connection reset).
+struct TestTransportWithHiddenLocalAddress {
+    inner: MpscChannelTransport,
+}
+
+impl TestTransportWithHiddenLocalAddress {
+    fn new() -> Self {
+        Self {
+            inner: MpscChannelTransport::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl TransportSocket for TestTransportWithHiddenLocalAddress {
+    type Listener = TestListenerWithHiddenLocalAddress;
+    type Stream = TestStreamWithHiddenLocalAddress;
+
+    async fn bind(&self, addresses: Vec<SocketAddr>) -> networking::Result<Self::Listener> {
+        Ok(Self::Listener {
+            inner: self.inner.bind(addresses).await?,
+        })
+    }
+
+    fn connect(&self, address: SocketAddr) -> BoxFuture<'static, networking::Result<Self::Stream>> {
+        let connection_fut = self.inner.connect(address);
+        Box::pin(async move { connection_fut.await.map(TestStreamWithHiddenLocalAddress::new) })
+    }
+}
+
+struct TestListenerWithHiddenLocalAddress {
+    inner: ChannelListener,
+}
+
+#[async_trait]
+impl TransportListener for TestListenerWithHiddenLocalAddress {
+    type Stream = TestStreamWithHiddenLocalAddress;
+
+    async fn accept(&mut self) -> networking::Result<(Self::Stream, SocketAddr)> {
+        let (stream, address) = self.inner.accept().await?;
+        Ok((TestStreamWithHiddenLocalAddress::new(stream), address))
+    }
+
+    fn local_addresses(&self) -> networking::Result<Vec<SocketAddr>> {
+        self.inner.local_addresses()
+    }
+}
+
+/// A functional `ChannelStream` wrapper whose local address is not retrievable.
+struct TestStreamWithHiddenLocalAddress {
+    inner: ChannelStream,
+}
+
+impl TestStreamWithHiddenLocalAddress {
+    fn new(inner: ChannelStream) -> Self {
+        Self { inner }
+    }
+}
+
+impl AsyncRead for TestStreamWithHiddenLocalAddress {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TestStreamWithHiddenLocalAddress {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl PeerStream for TestStreamWithHiddenLocalAddress {}
+
+impl ConnectedSocketInfo for TestStreamWithHiddenLocalAddress {
+    fn local_address(&self) -> networking::Result<SocketAddr> {
+        Err(NetworkingError::IoError(
+            std::io::ErrorKind::AddrNotAvailable,
+        ))
+    }
+
+    fn remote_address(&self) -> networking::Result<SocketAddr> {
+        self.inner.remote_address()
+    }
+}
+
+/// A connection whose socket hides its local address (as with a getsockname
+/// failure after a connection reset) must not take the backend loop down: the
+/// connection is accepted with the peer address standing in for the bind
+/// address, and the loop keeps serving subsequent connections.
+#[tracing::instrument]
+#[tokio::test]
+async fn hidden_local_address_does_not_stop_backend_loop() {
+    run_with_timeout(async {
+        let config = Arc::new(common::chain::config::create_unit_test_config());
+        let p2p_config = Arc::new(test_p2p_config());
+        let shutdown = Arc::new(SeqCstAtomicBool::new(false));
+        let time_getter = TimeGetter::default();
+
+        let (_shutdown_sender, shutdown_receiver) = oneshot::channel();
+        let (_subscribers_sender, subscribers_receiver) = mpsc::unbounded_channel();
+        let (mut local_srv, _, _, _) =
+            DefaultNetworkingService::<TestTransportWithHiddenLocalAddress>::start(
+                true,
+                TestTransportWithHiddenLocalAddress::new(),
+                vec![TestTransportChannel::make_address().into()],
+                Arc::clone(&config),
+                Arc::clone(&p2p_config),
+                time_getter.clone(),
+                Arc::clone(&shutdown),
+                shutdown_receiver,
+                subscribers_receiver,
+            )
+            .await
+            .unwrap();
+
+        let bind_address = local_srv.local_addresses();
+        let local_bind_address = bind_address[0];
+
+        for _ in 0..2 {
+            let (_shutdown_sender, shutdown_receiver) = oneshot::channel();
+            let (_subscribers_sender, subscribers_receiver) = mpsc::unbounded_channel();
+            let (mut remote_srv, _, _, _) =
+                DefaultNetworkingService::<MpscChannelTransport>::start(
+                    true,
+                    MpscChannelTransport::new(),
+                    vec![TestTransportChannel::make_address().into()],
+                    Arc::clone(&config),
+                    Arc::clone(&p2p_config),
+                    time_getter.clone(),
+                    Arc::clone(&shutdown),
+                    shutdown_receiver,
+                    subscribers_receiver,
+                )
+                .await
+                .unwrap();
+
+            remote_srv.connect(local_bind_address, None).unwrap();
+
+            match local_srv.poll_next().await.unwrap() {
+                ConnectivityEvent::InboundAccepted {
+                    peer_address,
+                    bind_address,
+                    ..
+                } => {
+                    // The local address of the connection is not retrievable, so
+                    // the peer address must stand in for the bind address.
+                    assert_eq!(bind_address, peer_address);
+                }
+                _ => panic!("invalid event received, expected incoming connection"),
+            }
+        }
+    })
+    .await;
 }
