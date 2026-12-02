@@ -53,6 +53,12 @@ use wallet_types::{account_info::DEFAULT_ACCOUNT_INDEX, wallet_type::WalletContr
 
 use super::*;
 
+/// Mirrors the chainstate RPC's server-side `get_mainchain_blocks` cap, which
+/// the mock must imitate: a wallet syncing across a longer distance then gets
+/// its blocks over several capped fetches, never in one request. The value is
+/// scaled down for tests so the multi-fetch path runs on a small chain.
+const GET_MAINCHAIN_BLOCKS_MAX_COUNT: usize = 100;
+
 struct MockWallet {
     genesis_id: Id<GenBlock>,
     blocks: Vec<Id<Block>>,
@@ -240,6 +246,10 @@ impl NodeInterface for MockNode {
         from: BlockHeight,
         max_count: usize,
     ) -> Result<Vec<Block>, Self::Error> {
+        // The chainstate RPC caps the per-request block count
+        // (GET_MAINCHAIN_BLOCKS_MAX_COUNT), so the wallet can never assume a
+        // single fetch covers the whole distance it asked for.
+        let max_count = max_count.min(GET_MAINCHAIN_BLOCKS_MAX_COUNT);
         Ok(self
             .tf
             .lock()
@@ -778,4 +788,46 @@ async fn sync_with_account_already_at_node_tip_does_not_panic(#[case] seed: Seed
     // The next sync reports being in sync
     let in_sync = sync_once(&chain_config, &node, &mut wallet, &WalletEventsNoOp).await.unwrap();
     assert!(matches!(in_sync, InSync::Synced));
+}
+
+/// The distance between two account groups can exceed the node's per-fetch cap,
+/// so the group behind must be advanced with several capped fetches and merged
+/// exactly at the next group's common block. A single clamped fetch merged at
+/// the claimed height used to leave the group's accounts short of it, and the
+/// next scan rejected the out-of-order common block height.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn sync_across_a_gap_wider_than_the_fetch_cap_converges(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let node = MockNode::new(&mut rng);
+    let chain_config = Arc::clone(node.tf.lock().unwrap().chainstate.get_chain_config());
+    let (new_tip_tx, mut new_tip_rx) = mpsc::channel(100);
+    let mut wallet = MockWallet::new(&chain_config, new_tip_tx);
+
+    // The account group's common block stands merged_group_height blocks above the
+    // unused account's common block (the genesis), a distance wider than the cap,
+    // and the tip is above both, so the merged group must still be advanced after
+    // the merge.
+    let merged_group_height = GET_MAINCHAIN_BLOCKS_MAX_COUNT * 2 + 50;
+    let tip_height = merged_group_height + 10;
+    {
+        let mut tf = node.tf.lock().unwrap();
+        let mut parent = chain_config.genesis_block_id();
+        let t0 = std::time::Instant::now();
+        parent = tf.create_chain_with_empty_blocks(&parent, tip_height, &mut rng).unwrap();
+        log::info!("{tip_height} empty blocks took {:?}", t0.elapsed());
+    }
+
+    // Pretend the account already synced up to merged_group_height while the
+    // unused account stayed at the genesis.
+    {
+        let tf = node.tf.lock().unwrap();
+        wallet.blocks =
+            (0..merged_group_height).map(|at| *tf.block_indexes[at].block_id()).collect();
+    }
+
+    run_sync(Arc::clone(&chain_config), node.clone(), wallet);
+    wait_new_tip(&node, &mut new_tip_rx).await;
 }

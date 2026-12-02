@@ -247,17 +247,36 @@ async fn fetch_and_sync_to_next_group<T: NodeInterface>(
     wallet: &mut impl SyncingWallet,
     wallet_events: &impl WalletEvents,
 ) -> Result<(NextBlockInfo, Vec<AccountType>), ControllerError<T>> {
-    let blocks_to_fetch_distance = (next_group_block_info.common_block_height
-        - current.0.common_block_height)
-        .ok_or_else(|| {
-            ControllerError::SyncError(
-                "next group block height is lower than the current group block height".to_owned(),
-            )
+    // The node caps the number of blocks returned by a single fetch, so the
+    // distance to the next group can require several fetches. Advance the
+    // current group iteratively from the last fetched block, and merge only once
+    // the fetch actually reached the next group's common block, otherwise the
+    // merge would claim a height the group's accounts were never scanned to.
+    while current.0.common_block_height < next_group_block_info.common_block_height {
+        let blocks_to_fetch_distance = (next_group_block_info.common_block_height
+            - current.0.common_block_height)
+            .ok_or_else(|| {
+                ControllerError::SyncError(
+                    "next group block height is lower than the current group block height"
+                        .to_owned(),
+                )
+            })?;
+        let block_to_fetch = usize::try_from(blocks_to_fetch_distance.to_int()).map_err(|_| {
+            ControllerError::SyncError("block distance does not fit into usize".to_owned())
         })?;
-    let block_to_fetch = usize::try_from(blocks_to_fetch_distance.to_int()).map_err(|_| {
-        ControllerError::SyncError("block distance does not fit into usize".to_owned())
-    })?;
-    fetch_and_sync(&*current, block_to_fetch, rpc_client, wallet, wallet_events).await?;
+        current.0 =
+            fetch_and_sync(&*current, block_to_fetch, rpc_client, wallet, wallet_events).await?;
+    }
+
+    utils::ensure!(
+        current.0.common_block_id == next_group_block_info.common_block_id,
+        ControllerError::SyncError(format!(
+            "the block fetched at height {} ({:x}) is not the next group's common block ({:x})",
+            next_group_block_info.common_block_height,
+            current.0.common_block_id,
+            next_group_block_info.common_block_id
+        ))
+    );
 
     // once the current group accounts are synced up to the next group join them
     next_group_accounts.append(&mut current.1);
@@ -270,7 +289,7 @@ async fn fetch_and_sync<T: NodeInterface>(
     rpc_client: &T,
     wallet: &mut impl SyncingWallet,
     wallet_events: &impl WalletEvents,
-) -> Result<(), ControllerError<T>> {
+) -> Result<NextBlockInfo, ControllerError<T>> {
     let FetchedBlocks {
         blocks,
         common_block_height,
@@ -295,7 +314,12 @@ async fn fetch_and_sync<T: NodeInterface>(
         .await?;
     }
 
-    Ok(())
+    // a fetch can return fewer blocks than requested (the node caps the fetch
+    // size), so the reached block is the last returned one, not the requested one
+    Ok(NextBlockInfo {
+        common_block_id: block_id.into(),
+        common_block_height: BlockHeight::new(new_height),
+    })
 }
 
 async fn scan_new_blocks<T: NodeInterface>(
