@@ -295,6 +295,10 @@ impl AuthorityImpl {
         count: usize,
         rng: &mut impl Rng,
     ) -> Vec<Addr> {
+        if addrs.is_empty() || count == 0 {
+            return Vec::new();
+        }
+
         let same_software_info = SoftwareInfo::current(&self.chain_config);
 
         let (same_version_addrs, other_version_addrs): (Vec<_>, Vec<_>) =
