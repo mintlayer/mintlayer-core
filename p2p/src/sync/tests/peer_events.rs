@@ -62,6 +62,12 @@ async fn connect_peer_twice() {
 
 #[tracing::instrument]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Release builds deliberately downgrade the unknown-peer unregister to a log line
+// instead of panicking, so the panic-backed assertion only holds in debug builds.
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds log instead of panicking"
+)]
 #[should_panic = "Unregistering unknown peer:"]
 async fn disconnect_nonexistent_peer() {
     for_each_protocol_version(|protocol_version| async move {
