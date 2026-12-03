@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install-smoke test for a built .deb. Runs INSIDE a debian:12 container with
 # the repository (or at least packaging/) mounted at /work.
-# Usage: smoke-deb.sh <path/to/pkg.deb> <package-name> node
+# Usage: smoke-deb.sh <path/to/pkg.deb> <package-name>
 set -euo pipefail
 
 # Shared binary list (NODE_BINARIES)
@@ -9,8 +9,6 @@ set -euo pipefail
 
 DEB_FILE="$(readlink -f "$1")"  # apt requires an unambiguous path
 PKG_NAME="$2"
-KIND="$3"
-[ "$KIND" = node ] || { echo "invalid kind: $KIND (expected node)" >&2; exit 2; }
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -53,4 +51,4 @@ echo "== man pages =="
 ls /usr/share/man/man1/mintlayer-*.1.gz >/dev/null
 echo "  ok"
 
-echo "SMOKE OK: $PKG_NAME ($KIND)"
+echo "SMOKE OK: $PKG_NAME"

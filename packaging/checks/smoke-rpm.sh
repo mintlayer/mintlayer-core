@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install-smoke test for a built .rpm. Runs INSIDE the pinned $FEDORA_IMAGE container
 # with the repository mounted at /work.
-# Usage: smoke-rpm.sh <path/to/pkg.rpm> <package-name> node
+# Usage: smoke-rpm.sh <path/to/pkg.rpm> <package-name>
 set -euo pipefail
 
 # Shared binary list (NODE_BINARIES)
@@ -9,8 +9,6 @@ set -euo pipefail
 
 RPM_FILE="$(readlink -f "$1")"
 PKG_NAME="$2"
-KIND="$3"
-[ "$KIND" = node ] || { echo "invalid kind: $KIND (expected node)" >&2; exit 2; }
 
 dnf install -y -q systemd >/dev/null
 dnf install -y -q "$RPM_FILE" >/dev/null
@@ -53,4 +51,4 @@ echo "== man pages =="
 rpm -ql "$PKG_NAME" | grep -q "^/usr/share/man/man1/mintlayer-.*\.1\.gz$"
 echo "  ok"
 
-echo "SMOKE OK: $PKG_NAME ($KIND)"
+echo "SMOKE OK: $PKG_NAME"

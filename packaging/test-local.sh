@@ -194,12 +194,12 @@ for arch in "${ARCHES[@]}"; do
         run_step "smoke deb node ($debarch)" \
             docker run --rm $platform -v "$REPO_ROOT:/work" -w /work debian:12 \
             packaging/checks/smoke-deb.sh packaging/dist/Mintlayer_Node_linux_${VERSION}_${debarch}.deb \
-            mintlayer-node node
+            mintlayer-node
 
         run_step "smoke rpm node ($arch)" \
             docker run --rm -v "$REPO_ROOT:/work" -w /work "$FEDORA_IMAGE" \
             packaging/checks/smoke-rpm.sh packaging/dist/Mintlayer_Node_linux_${VERSION}_${arch}.rpm \
-            mintlayer-node node
+            mintlayer-node
 
         # The aarch64 leg relies on the qemu binfmt handlers (already required
         # for the deb/rpm arm64 smoke tests) plus smoke-arch.sh's foreign-arch

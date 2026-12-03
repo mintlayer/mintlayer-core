@@ -20,7 +20,7 @@ for triple in "$@"; do
 
     for f in "Mintlayer_Node_linux_${VERSION}_${DEBARCH}.deb" \
              "Mintlayer_Node_linux_${VERSION}_${RPMARCH}.rpm" \
-             "Mintlayer_Node_linux_${VERSION}_${PKGARCH}.pkg.tar.zst" \
+             "Mintlayer_Node_linux_${VERSION}_${PKGARCH}.pkg.tar.zst"; do
         if [ -f "$DIST_DIR/$f" ]; then
             echo "ok:      $f"
         else

@@ -152,7 +152,7 @@ jobs:
         ARCH=${{ matrix.arch }}
         if [ "$ARCH" = "x86_64" ]; then DEBARCH=amd64; else DEBARCH=arm64; fi
         docker run --rm --platform linux/$ARCH -v "$PWD":/work -w /work debian:12 \
-          packaging/checks/smoke-deb.sh dist/Mintlayer_Node_linux_${VERSION}_${DEBARCH}.deb mintlayer-node node
+          packaging/checks/smoke-deb.sh dist/Mintlayer_Node_linux_${VERSION}_${DEBARCH}.deb mintlayer-node
 
     - name: Smoke test RPM packages
       env:
@@ -161,7 +161,7 @@ jobs:
         source packaging/images.env
         ARCH=${{ matrix.arch }}
         docker run --rm --platform linux/$ARCH -v "$PWD":/work -w /work $FEDORA_IMAGE \
-          packaging/checks/smoke-rpm.sh dist/Mintlayer_Node_linux_${VERSION}_${ARCH}.rpm mintlayer-node node
+          packaging/checks/smoke-rpm.sh dist/Mintlayer_Node_linux_${VERSION}_${ARCH}.rpm mintlayer-node
 
     # Arch images are amd64-only: the x86_64 leg is arch-matched (native
     # strip, ldd-based dependencies, help2man man pages), the arm64 leg
