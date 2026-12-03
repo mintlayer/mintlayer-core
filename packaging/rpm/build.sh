@@ -34,6 +34,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+case "$PACKAGE" in
+    node) ;;
+    *) echo "invalid --package: $PACKAGE" >&2; exit 2 ;;
+esac
+
 [ -n "$PACKAGE" ] && [ -n "$RPMARCH" ] && [ -n "$VERSION" ] && [ -n "$OUT_DIR" ] ||
     { echo "missing required args (package/rpmarch/version/out)" >&2; exit 2; }
 [ -n "$REPO_ROOT" ] || REPO_ROOT="$PKG_ROOT/.."

@@ -12,7 +12,7 @@ PKG_NAME="$2"
 KIND="$3"
 [ "$KIND" = node ] || { echo "invalid kind: $KIND (expected node)" >&2; exit 2; }
 
-dnf install -y -q systemd desktop-file-utils >/dev/null
+dnf install -y -q systemd >/dev/null
 dnf install -y -q "$RPM_FILE" >/dev/null
 
 echo "== rpm query =="

@@ -17,10 +17,6 @@ param (
     [string]$AppName,
 
     [Parameter(Mandatory = $true)]
-    [ValidateSet("node")]
-    [string]$Kind,
-
-    [Parameter(Mandatory = $true)]
     [string]$Version
 )
 
