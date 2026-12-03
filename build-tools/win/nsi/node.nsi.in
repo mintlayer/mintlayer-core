@@ -84,8 +84,9 @@ Function AddToPath
         WriteRegExpandStr HKLM "${ENV_KEY}" "Path" "$INSTDIR"
         SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
     ${Else}
-        ; Search with ';' sentinels so that e.g. "...\Mintlayer Node" does not
-        ; match "...\Mintlayer Node GUI". StrLoc yields an empty string (or
+        ; Search with ';' sentinels so that an exact directory name is not
+        ; confused with a longer one that shares the same prefix. StrLoc yields
+        ; an empty string (or
         ; "-1" on some NSIS versions) when the needle is not found.
         ${StrLoc} $R1 ";$R0;" ";$INSTDIR;" ">"
         ${If} $R1 == ""

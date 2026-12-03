@@ -230,7 +230,6 @@ ref-cast = "1.0"
 regex = "1.10"
 replace_with = "0.1"
 reqwest = "0.12"
-rfd = { version = "0.15", default-features = false }
 ripemd = "0.1"
 rlimit = "0.10"
 rpassword = "7.2"
@@ -316,12 +315,6 @@ git = "https://github.com/mintlayer/mintlayer-trezor-firmware"
 # The commit "Merge pull request #25 from mintlayer/merge_with_v2.11.0_from_upstream"
 rev = "0e6c4d46ff75a94164f07c9bf0bd95cdba81fea3"
 features = ["bitcoin", "mintlayer"]
-
-[workspace.metadata.dist.dependencies.apt]
-"libatk1.0-0" = "*"
-"libatk1.0-dev" = "*"
-"libgdk3.0-cil" = '*'
-"libgdk3.0-cil-dev" = "*"
 
 [profile.dev]
 panic = "abort" # prevent panic catching (mostly for the tokio runtime)

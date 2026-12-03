@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Local replica of the release packaging pipeline (.github/workflows/release_linux.yml).
 #
-# Builds (or reuses) the release binaries, then produces and validates all four
-# native packages exactly the way CI does: same container images, same scripts,
+# Builds (or reuses) the release binaries, then produces and validates the full
+# native package matrix exactly the way CI does: same container images, same scripts,
 # same gates. Run this before tagging a release — the tag build should be a
 # formality.
 #

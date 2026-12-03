@@ -60,7 +60,7 @@ jobs:
       with:
         toolchain: stable
 
-    - name: Build Mintlayer Node and GUI
+    - name: Build Mintlayer Node
       run: cargo build --release --locked --features trezor,ledger
 
     # Note: the version (and the workflow input) are passed through environment

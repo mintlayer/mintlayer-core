@@ -85,7 +85,7 @@ The script builds binaries with the exact CI flags
 4. runs lintian / rpmlint / namcap inside the same containers
 5. installs each package in a **fresh** container and verifies: system user,
    binaries run (`--help`), `systemd-analyze verify` on all units, preset,
-   conffiles, icons, desktop file (the Arch arm64 packages skip the
+   conffiles (the Arch arm64 packages skip the
    install step: pacman refuses foreign-architecture packages)
 6. checks the artifact names against the globs `release.yml` uploads
 
@@ -125,7 +125,6 @@ packaging/
   rpm/               spec templates, build.sh
   arch/              PKGBUILD templates, install scriptlet, build.sh
   checks/            smoke-deb.sh, smoke-rpm.sh, smoke-arch.sh, verify-artifacts.sh
-  make-icons.sh      hicolor icon set generator
   test-local.sh      full local replica of the release pipeline
   dist/              build output (gitignored)
 ```
