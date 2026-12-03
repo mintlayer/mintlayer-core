@@ -1506,26 +1506,7 @@ where
                 // PTX cannot put attacker-authored values onto the device: theft is already
                 // blocked on-chain by the sighash commitments, but a mismatch means the signed
                 // transaction is invalid regardless, so fail closed before signing.
-                for (input, input_utxo) in ptx.tx().inputs().iter().zip(ptx.input_utxos()) {
-                    // Account-command inputs carry no UTXO payload to cross-check.
-                    let Some(outpoint) = input.utxo_outpoint().cloned() else {
-                        continue;
-                    };
-                    let node_utxo = self
-                        .rpc_client
-                        .get_utxo(outpoint.clone())
-                        .await
-                        .map_err(ControllerError::NodeCallError)?
-                        .ok_or(ControllerError::WalletError(WalletError::CannotFindUtxo(
-                            outpoint.clone(),
-                        )))?;
-                    ensure!(
-                        input_utxo.as_ref() == Some(&node_utxo),
-                        ControllerError::WalletError(
-                            WalletError::PartiallySignedTransactionUtxoMismatch(outpoint)
-                        )
-                    );
-                }
+                cross_check_ptx_input_utxos(&self.rpc_client, &ptx).await?;
                 ptx
             }
             TransactionToSign::Tx(tx) => {
@@ -1756,4 +1737,33 @@ where
             id,
         ))
     }
+}
+
+/// Cross-checks the UTXO payloads a caller attached to a partially signed
+/// transaction against the node's view before the transaction is handed to the
+/// signer. Account-command inputs carry no UTXO payload and are skipped.
+pub(crate) async fn cross_check_ptx_input_utxos<N: NodeInterface>(
+    rpc_client: &N,
+    ptx: &PartiallySignedTransaction,
+) -> Result<(), ControllerError<N>> {
+    for (input, input_utxo) in ptx.tx().inputs().iter().zip(ptx.input_utxos()) {
+        // Account-command inputs carry no UTXO payload to cross-check.
+        let Some(outpoint) = input.utxo_outpoint().cloned() else {
+            continue;
+        };
+        let node_utxo = rpc_client
+            .get_utxo(outpoint.clone())
+            .await
+            .map_err(ControllerError::NodeCallError)?
+            .ok_or(ControllerError::WalletError(WalletError::CannotFindUtxo(
+                outpoint.clone(),
+            )))?;
+        ensure!(
+            input_utxo.as_ref() == Some(&node_utxo),
+            ControllerError::WalletError(WalletError::PartiallySignedTransactionUtxoMismatch(
+                outpoint
+            ))
+        );
+    }
+    Ok(())
 }

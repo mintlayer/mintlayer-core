@@ -202,6 +202,9 @@ struct MockNode {
     // When set, `get_last_common_ancestor` returns this value instead of the honest one,
     // imitating a misbehaving remote node.
     common_ancestor_override: CommonAncestorOverride,
+    // Per-outpoint UTXO payloads returned by `get_utxo`; an outpoint absent from
+    // the map is reported as unknown (None).
+    utxos: Arc<Mutex<BTreeMap<common::chain::UtxoOutPoint, Option<common::chain::TxOutput>>>>,
 }
 
 impl MockNode {
@@ -210,6 +213,7 @@ impl MockNode {
         Self {
             tf,
             common_ancestor_override: Arc::new(Mutex::new(None)),
+            utxos: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -380,9 +384,9 @@ impl NodeInterface for MockNode {
 
     async fn get_utxo(
         &self,
-        _outpoint: common::chain::UtxoOutPoint,
+        outpoint: common::chain::UtxoOutPoint,
     ) -> Result<Option<common::chain::TxOutput>, Self::Error> {
-        unreachable!()
+        Ok(self.utxos.lock().unwrap().get(&outpoint).cloned().flatten())
     }
 
     async fn generate_block(
@@ -830,4 +834,83 @@ async fn sync_across_a_gap_wider_than_the_fetch_cap_converges(#[case] seed: Seed
 
     run_sync(Arc::clone(&chain_config), node.clone(), wallet);
     wait_new_tip(&node, &mut new_tip_rx).await;
+}
+
+mod sign_raw_cross_check {
+    use super::*;
+    use common::chain::{
+        OutPointSourceId, TxInput, TxOutput, UtxoOutPoint,
+        output_value::OutputValue,
+        partially_signed_transaction::{
+            PartiallySignedTransaction, PartiallySignedTransactionConsistencyCheck,
+            TxAdditionalInfo,
+        },
+    };
+    use wallet::wallet::WalletError;
+
+    fn make_ptx(
+        outpoint_source_id: Id<GenBlock>,
+    ) -> (PartiallySignedTransaction, TxOutput, UtxoOutPoint) {
+        let source = OutPointSourceId::from(outpoint_source_id);
+        let outpoint = UtxoOutPoint::new(source.clone(), 0);
+        let output = TxOutput::Burn(OutputValue::Coin(Amount::from_atoms(1_000)));
+        let tx =
+            Transaction::new(0, vec![TxInput::from_utxo(source, 0)], vec![output.clone()]).unwrap();
+        let ptx = PartiallySignedTransaction::new(
+            tx,
+            vec![None],
+            vec![Some(output.clone())],
+            vec![None],
+            None,
+            TxAdditionalInfo::new(),
+            PartiallySignedTransactionConsistencyCheck::Basic,
+        )
+        .unwrap();
+        (ptx, output, outpoint)
+    }
+
+    #[tokio::test]
+    async fn cross_check_accepts_matching_node_utxos() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+        let node = MockNode::new(&mut rng);
+        let genesis_id = node.tf.lock().unwrap().chainstate.get_chain_config().genesis_block_id();
+        let (ptx, output, outpoint) = make_ptx(genesis_id);
+        node.utxos.lock().unwrap().insert(outpoint, Some(output));
+
+        crate::synced_controller::cross_check_ptx_input_utxos(&node, &ptx)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cross_check_fails_when_the_node_does_not_know_the_utxo() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+        let node = MockNode::new(&mut rng);
+        let genesis_id = node.tf.lock().unwrap().chainstate.get_chain_config().genesis_block_id();
+        let (ptx, _output, outpoint) = make_ptx(genesis_id);
+
+        assert!(matches!(
+            crate::synced_controller::cross_check_ptx_input_utxos(&node, &ptx).await,
+            Err(crate::ControllerError::WalletError(
+                WalletError::CannotFindUtxo(missing)
+            )) if missing == outpoint
+        ));
+    }
+
+    #[tokio::test]
+    async fn cross_check_fails_on_a_mismatching_node_utxo() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+        let node = MockNode::new(&mut rng);
+        let genesis_id = node.tf.lock().unwrap().chainstate.get_chain_config().genesis_block_id();
+        let (ptx, _output, outpoint) = make_ptx(genesis_id);
+        let different_output = TxOutput::Burn(OutputValue::Coin(Amount::from_atoms(2_000)));
+        node.utxos.lock().unwrap().insert(outpoint.clone(), Some(different_output));
+
+        assert!(matches!(
+            crate::synced_controller::cross_check_ptx_input_utxos(&node, &ptx).await,
+            Err(crate::ControllerError::WalletError(
+                WalletError::PartiallySignedTransactionUtxoMismatch(mismatched)
+            )) if mismatched == outpoint
+        ));
+    }
 }
