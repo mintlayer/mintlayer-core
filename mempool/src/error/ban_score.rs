@@ -290,7 +290,8 @@ impl MempoolBanScore for mintscript::translate::TranslationError {
             | Self::PoolNotFound(_)
             | Self::DelegationNotFound(_)
             | Self::TokenNotFound(_)
-            | Self::OrderNotFound(_) => 100,
+            | Self::OrderNotFound(_)
+            | Self::Unsupported => 100,
 
             Self::SignatureError(_) => 100,
             Self::PoSAccounting(e) => e.ban_score(),

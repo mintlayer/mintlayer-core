@@ -371,7 +371,8 @@ impl BlockProcessingErrorClassification for mintscript::translate::TranslationEr
             | Self::PoolNotFound(_)
             | Self::DelegationNotFound(_)
             | Self::TokenNotFound(_)
-            | Self::OrderNotFound(_) => BlockProcessingErrorClass::BadBlock,
+            | Self::OrderNotFound(_)
+            | Self::Unsupported => BlockProcessingErrorClass::BadBlock,
 
             Self::PoSAccounting(e) => e.classify(),
             Self::TokensAccounting(e) => e.classify(),
@@ -417,7 +418,9 @@ where
 impl BlockProcessingErrorClassification for mintscript::checker::HashlockError {
     fn classify(&self) -> BlockProcessingErrorClass {
         match self {
-            Self::IncorrectHashSize | Self::HashMismatch => BlockProcessingErrorClass::BadBlock,
+            Self::IncorrectHashSize | Self::HashMismatch | Self::UnsupportedHashType => {
+                BlockProcessingErrorClass::BadBlock
+            }
         }
     }
 }
