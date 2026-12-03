@@ -331,6 +331,23 @@ mod tests {
         assert_eq!(public_key, decoded);
     }
 
+    #[rstest]
+    #[trace]
+    #[case(Seed::from_entropy())]
+    fn non_contributory_peer_keys_are_rejected(#[case] seed: Seed) {
+        let mut rng = make_seedable_rng(seed);
+        let private_key = EndToEndPrivateKey::new_from_rng(&mut rng);
+
+        // The identity peer key maps every Diffie-Hellman computation to the
+        // all-zero output, i.e. the peer contributes nothing to the secret and
+        // the result must be refused instead of establishing a usable channel.
+        let identity_key = EndToEndPublicKey::decode(&mut [0u8; 32].as_slice()).unwrap();
+        assert_eq!(
+            private_key.shared_secret(&identity_key),
+            Err(error::Error::NonContributoryPeerKey)
+        );
+    }
+
     #[test]
     fn shared_secret_debug_hides_key_material() {
         let mut rng = make_true_rng();
