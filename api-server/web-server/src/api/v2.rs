@@ -1836,16 +1836,24 @@ pub struct TimeFilter {
     to: u64,
 }
 
+/// The time range of a pool block stats request is fully caller-chosen; unbounded, the
+/// COUNT in `get_pool_block_stats` would scan the pool's entire per-block history (one
+/// row per PoS block). Clamp the derived height span so a single request stays bounded.
+const POOL_BLOCK_STATS_MAX_RANGE: u64 = 100_000;
+
+fn clamp_pool_block_stats_range(
+    (from_height, to_height): (BlockHeight, BlockHeight),
+) -> (BlockHeight, BlockHeight) {
+    let clamped_to =
+        u64::from(to_height).min(u64::from(from_height).saturating_add(POOL_BLOCK_STATS_MAX_RANGE));
+    (from_height, BlockHeight::new(clamped_to))
+}
+
 pub async fn pool_block_stats<T: ApiServerStorage>(
     Path(pool_id): Path<String>,
     Query(params): Query<TimeFilter>,
     State(state): State<ApiServerWebServerState<Arc<T>, Arc<impl TxSubmitClient>>>,
 ) -> Result<impl IntoResponse, ApiServerWebServerError> {
-    // The time range is fully caller-chosen; unbounded, the COUNT in
-    // `get_pool_block_stats` would scan the pool's entire per-block history (one row per PoS
-    // block). Clamp the derived height span so a single request stays bounded.
-    const POOL_BLOCK_STATS_MAX_RANGE: u64 = 100_000;
-
     let pool_id = Address::from_string(&state.chain_config, &pool_id)
         .map_err(|_| {
             ApiServerWebServerError::ClientError(ApiServerWebServerClientError::InvalidPoolId)
@@ -1868,13 +1876,7 @@ pub async fn pool_block_stats<T: ApiServerStorage>(
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    // The time range is fully caller-chosen; unbounded, the COUNT in
-    // `get_pool_block_stats` would scan the pool's entire per-block history (one row per PoS
-    // block). Clamp the derived height span so a single request stays bounded.
-    let (from_height, to_height) = block_range;
-    let clamped_to =
-        u64::from(to_height).min(u64::from(from_height).saturating_add(POOL_BLOCK_STATS_MAX_RANGE));
-    let block_range = (from_height, BlockHeight::new(clamped_to));
+    let block_range = clamp_pool_block_stats_range(block_range);
 
     let pool_block_stats = tx
         .get_pool_block_stats(pool_id, block_range)
@@ -3244,6 +3246,37 @@ mod tests {
         let mut rows: Vec<usize> = (0..UNPAGINATED_LISTING_MAX_ROWS).collect();
         assert!(!cap_listing_rows(&mut rows));
         assert_eq!(rows.len(), UNPAGINATED_LISTING_MAX_ROWS);
+    }
+
+    /// The pool block stats height span is clamped to `POOL_BLOCK_STATS_MAX_RANGE` while
+    /// an in-range span passes through unchanged.
+    #[test]
+    fn pool_block_stats_range_is_clamped_to_the_max_span() {
+        let from = BlockHeight::new(1_000);
+
+        // A span past the cap is cut to `from + cap`.
+        assert_eq!(
+            clamp_pool_block_stats_range((
+                from,
+                BlockHeight::new(1_000 + POOL_BLOCK_STATS_MAX_RANGE + 500)
+            )),
+            (from, BlockHeight::new(1_000 + POOL_BLOCK_STATS_MAX_RANGE)),
+        );
+
+        // The cap boundary itself is kept intact.
+        assert_eq!(
+            clamp_pool_block_stats_range((
+                from,
+                BlockHeight::new(1_000 + POOL_BLOCK_STATS_MAX_RANGE)
+            )),
+            (from, BlockHeight::new(1_000 + POOL_BLOCK_STATS_MAX_RANGE)),
+        );
+
+        // A small span passes through unchanged.
+        assert_eq!(
+            clamp_pool_block_stats_range((from, BlockHeight::new(2_000))),
+            (from, BlockHeight::new(2_000)),
+        );
     }
 
     /// The capped array-shaped listings keep the plain array response in the common
