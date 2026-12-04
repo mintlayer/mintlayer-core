@@ -24,8 +24,8 @@ jobs:
         VERSION=${GITHUB_REF#refs/tags/}
         VERSION=${VERSION#v}
         # Validate the grammar up front, so a non-semver tag fails here with a clear
-        # message instead of reaching the signing step (the same grammar the Linux and
-        # Windows builders enforce).
+        # message instead of deep inside the packaging steps (the same grammar the
+        # Linux and Windows builders enforce).
         if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
           echo "derived version '$VERSION' is not X.Y.Z[-suffix]; tag a semver release" >&2
           exit 1

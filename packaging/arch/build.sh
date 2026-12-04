@@ -49,6 +49,10 @@ case "$ARCH" in
     x86_64|aarch64) ;;
     *) echo "invalid --arch: $ARCH (expected x86_64 or aarch64)" >&2; exit 2 ;;
 esac
+case "$PACKAGE" in
+    node) ;;
+    *) echo "invalid --package: $PACKAGE" >&2; exit 2 ;;
+esac
 
 # Sanitize version for Arch (pkgver allows only alphanumerics, dots and
 # underscores). Note: pre-release versions (with a '-' suffix) are rejected:
