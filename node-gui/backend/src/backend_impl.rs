@@ -1357,6 +1357,9 @@ impl Backend {
                 Ok(best_block) => (best_block.id, best_block.height),
                 Err(err) => {
                     log::error!("Wallet best block query failed: {err}");
+                    // Keep the refresh pending: clearing the flag only on success
+                    // lets a later loop iteration retry the query.
+                    wallet_data.updated = true;
                     continue;
                 }
             };
