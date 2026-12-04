@@ -3630,9 +3630,7 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                         // HTLC, not by any address — mirror the spend arm, which
                         // clears the owner when the contract is consumed.
                         if amount > &Amount::ZERO {
-                            db_tx
-                                .set_nft_token_owner(*token_id, block_height, None)
-                                .await?;
+                            db_tx.set_nft_token_owner(*token_id, block_height, None).await?;
                         }
                     }
                 }
