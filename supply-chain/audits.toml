@@ -90,13 +90,13 @@ end = "2026-10-15"
 
 [[trusted.async-broadcast]]
 criteria = "safe-to-deploy"
-user-id = 6423 # Zeeshan Ali Khan (zeenix)
+user-id = 6423
 start = "2021-05-07"
 end = "2026-10-15"
 
 [[trusted.async-channel]]
 criteria = "safe-to-deploy"
-user-id = 6423 # Zeeshan Ali Khan (zeenix)
+user-id = 6423
 start = "2024-02-08"
 end = "2026-10-15"
 
@@ -270,7 +270,7 @@ end = "2026-10-15"
 
 [[trusted.by_address]]
 criteria = "safe-to-deploy"
-user-id = 2017 # Matt Brubeck (mbrubeck)
+user-id = 2017
 start = "2019-04-22"
 end = "2026-10-15"
 
@@ -348,19 +348,19 @@ end = "2026-10-15"
 
 [[trusted.clipboard_macos]]
 criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
+user-id = 45266
 start = "2020-03-12"
 end = "2026-10-15"
 
 [[trusted.clipboard_wayland]]
 criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
+user-id = 45266
 start = "2020-03-12"
 end = "2026-10-15"
 
 [[trusted.clipboard_x11]]
 criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
+user-id = 45266
 start = "2020-03-12"
 end = "2026-10-15"
 
@@ -504,7 +504,7 @@ end = "2026-10-15"
 
 [[trusted.endi]]
 criteria = "safe-to-deploy"
-user-id = 6423 # Zeeshan Ali Khan (zeenix)
+user-id = 6423
 start = "2023-12-10"
 end = "2026-10-15"
 
@@ -522,7 +522,7 @@ end = "2026-10-15"
 
 [[trusted.event-listener]]
 criteria = "safe-to-deploy"
-user-id = 6423 # Zeeshan Ali Khan (zeenix)
+user-id = 6423
 start = "2024-02-05"
 end = "2026-10-15"
 
@@ -722,72 +722,6 @@ end = "2026-10-15"
 criteria = "safe-to-deploy"
 user-id = 359 # Sean McArthur (seanmonstar)
 start = "2022-01-15"
-end = "2026-10-15"
-
-[[trusted.iced]]
-criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
-start = "2019-05-29"
-end = "2026-10-15"
-
-[[trusted.iced_core]]
-criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
-start = "2019-09-20"
-end = "2026-10-15"
-
-[[trusted.iced_futures]]
-criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
-start = "2020-01-19"
-end = "2026-10-15"
-
-[[trusted.iced_glyphon]]
-criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
-start = "2024-09-18"
-end = "2026-10-15"
-
-[[trusted.iced_graphics]]
-criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
-start = "2020-05-21"
-end = "2026-10-15"
-
-[[trusted.iced_renderer]]
-criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
-start = "2023-02-24"
-end = "2026-10-15"
-
-[[trusted.iced_runtime]]
-criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
-start = "2023-03-05"
-end = "2026-10-15"
-
-[[trusted.iced_tiny_skia]]
-criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
-start = "2023-02-27"
-end = "2026-10-15"
-
-[[trusted.iced_wgpu]]
-criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
-start = "2019-08-26"
-end = "2026-10-15"
-
-[[trusted.iced_widget]]
-criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
-start = "2023-03-03"
-end = "2026-10-15"
-
-[[trusted.iced_winit]]
-criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
-start = "2019-10-05"
 end = "2026-10-15"
 
 [[trusted.id-arena]]
@@ -1062,7 +996,7 @@ end = "2026-10-16"
 
 [[trusted.ordered-stream]]
 criteria = "safe-to-deploy"
-user-id = 6423 # Zeeshan Ali Khan (zeenix)
+user-id = 6423
 start = "2023-01-02"
 end = "2026-10-15"
 
@@ -1128,7 +1062,7 @@ end = "2026-10-15"
 
 [[trusted.polling]]
 criteria = "safe-to-deploy"
-user-id = 6423 # Zeeshan Ali Khan (zeenix)
+user-id = 6423
 start = "2021-06-14"
 end = "2026-10-15"
 
@@ -1908,7 +1842,7 @@ end = "2026-10-15"
 
 [[trusted.window_clipboard]]
 criteria = "safe-to-deploy"
-user-id = 45266 # Héctor (hecrj)
+user-id = 45266
 start = "2019-12-18"
 end = "2026-10-15"
 
@@ -2052,7 +1986,7 @@ end = "2026-10-15"
 
 [[trusted.xdg-home]]
 criteria = "safe-to-deploy"
-user-id = 6423 # Zeeshan Ali Khan (zeenix)
+user-id = 6423
 start = "2023-03-28"
 end = "2026-10-15"
 
@@ -2064,19 +1998,19 @@ end = "2027-02-11"
 
 [[trusted.zbus]]
 criteria = "safe-to-deploy"
-user-id = 6423 # Zeeshan Ali Khan (zeenix)
+user-id = 6423
 start = "2020-07-19"
 end = "2026-10-15"
 
 [[trusted.zbus_macros]]
 criteria = "safe-to-deploy"
-user-id = 6423 # Zeeshan Ali Khan (zeenix)
+user-id = 6423
 start = "2020-07-19"
 end = "2026-10-15"
 
 [[trusted.zbus_names]]
 criteria = "safe-to-deploy"
-user-id = 6423 # Zeeshan Ali Khan (zeenix)
+user-id = 6423
 start = "2021-07-30"
 end = "2026-10-15"
 
@@ -2124,18 +2058,18 @@ end = "2027-02-11"
 
 [[trusted.zvariant]]
 criteria = "safe-to-deploy"
-user-id = 6423 # Zeeshan Ali Khan (zeenix)
+user-id = 6423
 start = "2019-12-30"
 end = "2026-10-15"
 
 [[trusted.zvariant_derive]]
 criteria = "safe-to-deploy"
-user-id = 6423 # Zeeshan Ali Khan (zeenix)
+user-id = 6423
 start = "2020-05-22"
 end = "2026-10-15"
 
 [[trusted.zvariant_utils]]
 criteria = "safe-to-deploy"
-user-id = 6423 # Zeeshan Ali Khan (zeenix)
+user-id = 6423
 start = "2023-03-07"
 end = "2026-10-15"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install-smoke test for a built .pkg.tar.zst. Runs INSIDE an archlinux:base
 # container with the repository mounted at /work.
-# Usage: smoke-arch.sh <path/to/pkg.pkg.tar.zst> <package-name> node|gui [pkg-arch]
+# Usage: smoke-arch.sh <path/to/pkg.pkg.tar.zst> <package-name> node [pkg-arch]
 #
 # The optional fourth argument is the architecture the package was built for
 # (defaults to the container architecture). Docker Hub publishes no arm64
@@ -14,8 +14,8 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 <path/to/pkg.pkg.tar.zst> <package-name> node|gui [pkg-arch]" >&2
-    echo "       $0 --chroot <pkg-file-in-chroot> <package-name> node|gui  (internal, called by the foreign-arch branch)" >&2
+    echo "Usage: $0 <path/to/pkg.pkg.tar.zst> <package-name> node [pkg-arch]" >&2
+    echo "       $0 --chroot <pkg-file-in-chroot> <package-name> node  (internal, called by the foreign-arch branch)" >&2
     exit 64
 }
 
@@ -34,7 +34,7 @@ esac
 # Fail fast on an invalid kind, before any (potentially foreign-arch) setup
 # work; main() repeats the check as defense in depth.
 case "${3:-}" in
-    node|gui) ;;
+    node) ;;
     *) usage ;;
 esac
 
@@ -73,9 +73,9 @@ pacman_cmd() {
 
 main() {
     case "$KIND" in
-        node|gui) ;;
+        node) ;;
         *)
-            echo "ERROR: kind must be 'node' or 'gui', got '$KIND'" >&2
+            echo "ERROR: kind must be 'node', got '$KIND'" >&2
             exit 64
             ;;
     esac
@@ -87,68 +87,47 @@ main() {
     echo "== pacman query =="
     pacman_cmd -Qi "$PKG_NAME"
 
-    if [ "$KIND" = node ]; then
-        echo "== system user =="
-        id mintlayer
+    echo "== system user =="
+    id mintlayer
 
-        echo "== binaries =="
-        for bin in "${NODE_BINARIES[@]}"; do
-            test -x "/usr/bin/mintlayer-$bin"
-            "/usr/bin/mintlayer-$bin" --help >/dev/null 2>&1
-            echo "  ok: mintlayer-$bin --help"
-        done
+    echo "== binaries =="
+    for bin in "${NODE_BINARIES[@]}"; do
+        test -x "/usr/bin/mintlayer-$bin"
+        "/usr/bin/mintlayer-$bin" --help >/dev/null 2>&1
+        echo "  ok: mintlayer-$bin --help"
+    done
 
-        echo "== systemd units =="
-        shopt -s nullglob
-        units=(/usr/lib/systemd/system/mintlayer-*.service)
-        shopt -u nullglob
-        [ ${#units[@]} -gt 0 ] || { echo "ERROR: no mintlayer units installed" >&2; exit 1; }
-        for unit in "${units[@]}"; do
-            systemd-analyze verify "$unit"
-            echo "  ok: $(basename "$unit")"
-        done
-        test -f /usr/lib/systemd/system-preset/90-mintlayer.preset
-        grep -q "enable mintlayer-node@mainnet.service" \
-            /usr/lib/systemd/system-preset/90-mintlayer.preset
-        test -f /usr/lib/sysusers.d/mintlayer.conf
-        test -f /usr/lib/udev/rules.d/51-mintlayer.rules
-        test -f /etc/mintlayer/mainnet/node.env
-        test -f /etc/mintlayer/testnet/node.env
-        echo "  ok: preset/sysusers/udev/conffiles present"
+    echo "== systemd units =="
+    shopt -s nullglob
+    units=(/usr/lib/systemd/system/mintlayer-*.service)
+    shopt -u nullglob
+    [ ${#units[@]} -gt 0 ] || { echo "ERROR: no mintlayer units installed" >&2; exit 1; }
+    for unit in "${units[@]}"; do
+        systemd-analyze verify "$unit"
+        echo "  ok: $(basename "$unit")"
+    done
+    test -f /usr/lib/systemd/system-preset/90-mintlayer.preset
+    grep -q "enable mintlayer-node@mainnet.service" \
+        /usr/lib/systemd/system-preset/90-mintlayer.preset
+    test -f /usr/lib/sysusers.d/mintlayer.conf
+    test -f /usr/lib/udev/rules.d/51-mintlayer.rules
+    test -f /etc/mintlayer/mainnet/node.env
+    test -f /etc/mintlayer/testnet/node.env
+    echo "  ok: preset/sysusers/udev/conffiles present"
 
-        echo "== man pages =="
-        # Capturing first avoids the pipefail SIGPIPE race: grep -q exits at the
-        # first match and can kill a still-writing pacman with SIGPIPE, which
-        # pipefail turns into a spurious script failure.
-        package_file_list="$(pacman_cmd -Ql "$PKG_NAME")"
-        grep -q "usr/share/man/man1/mintlayer-.*\.1\.gz$" <<<"$package_file_list"
-        echo "  ok"
-    else
-        echo "== gui files =="
-        test -x /usr/bin/mintlayer-node-gui
-        "/usr/bin/mintlayer-node-gui" --help >/dev/null 2>&1
-        echo "  ok: mintlayer-node-gui --help"
-
-        pacman_cmd -S --noconfirm --needed desktop-file-utils >/dev/null
-        desktop-file-validate /usr/share/applications/mintlayer-node-gui.desktop
-
-        echo "== icons =="
-        for size in 64x64 128x128 256x256 512x512; do
-            test -f "/usr/share/icons/hicolor/${size}/apps/mintlayer-node-gui.png"
-            echo "  ok: hicolor ${size}"
-        done
-
-        echo "== man pages =="
-        package_file_list="$(pacman_cmd -Ql "$PKG_NAME")"
-        grep -q "usr/share/man/man1/mintlayer-node-gui\.1\.gz$" <<<"$package_file_list"
-        echo "  ok"
-    fi
+    echo "== man pages =="
+    # Capturing first avoids the pipefail SIGPIPE race: grep -q exits at the
+    # first match and can kill a still-writing pacman with SIGPIPE, which
+    # pipefail turns into a spurious script failure.
+    package_file_list="$(pacman_cmd -Ql "$PKG_NAME")"
+    grep -q "usr/share/man/man1/mintlayer-.*\.1\.gz$" <<<"$package_file_list"
+    echo "  ok"
 
     echo "smoke test passed for $PKG_NAME"
 }
 
 # Re-entry mode: the foreign-arch branch below invokes this script inside the
-# ARM chroot with `--chroot <pkg-in-chroot> <package-name> node|gui`.
+# ARM chroot with `--chroot <pkg-in-chroot> <package-name> node`.
 if [ "$CHROOT_MODE" = 1 ]; then
     # Enforce the pacman >= 6.1 assumption the rootfs pin documents: fail fast
     # with a clear message instead of an opaque pacman usage error. A

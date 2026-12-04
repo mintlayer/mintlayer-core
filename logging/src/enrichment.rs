@@ -60,12 +60,12 @@ static ROOT_SPAN: OnceLock<Span> = OnceLock::new();
 /// allocation, since the span is entered once at startup.
 ///
 /// Note that an entered span only applies to the calling thread, which is the thread running
-/// the node setup: the main thread of node-daemon, or one of the executor threads of node-gui.
-/// The subsystem crate starts subsystem tasks and runs calls into them inside the span that
-/// is current at that point, so the events of the subsystems (emitted on the tokio worker
-/// threads) carry the enrichment only when the node manager itself runs inside the span. The
-/// node manager is therefore run under [`root_span`] explicitly, which does not depend on the
-/// thread; entering the same span again on a thread where it is already entered is harmless.
+/// the node setup. The subsystem crate starts subsystem tasks and runs calls into them inside
+/// the span that is current at that point, so the events of the subsystems (emitted on the
+/// tokio worker threads) carry the enrichment only when the node manager itself runs inside
+/// the span. The node manager is therefore run under [`root_span`] explicitly, which does not
+/// depend on the thread; entering the same span again on a thread where it is already entered
+/// is harmless.
 /// Only events on threads that are started outside of that instrumentation, such as a plain
 /// `tokio::spawn` or a blocking task, do not carry the span.
 pub fn enter_root_span(

@@ -55,6 +55,14 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
       subscribers that fall behind are closed by the node with an error notification (at most
       32 are served at a time).
 
+### Removed
+  - Node:
+    - the `node-gui` desktop application, its `node-gui-backend` support crate and
+      the `iced`-based GUI dependencies; desktop node management continues in the
+      Nexus wallet. The node daemon, wallet-cli, wallet-rpc-daemon and all other
+      executables are unaffected. GUI packages (deb/rpm/arch, Windows installer and
+      zip) are no longer built or released.
+
 ### Changed
   - dns-server: the crawler logs at most a couple of unsolicited address-list-response
     messages per peer (and demotes the rest to the debug level), so a hostile peer can

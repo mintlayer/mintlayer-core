@@ -14,11 +14,6 @@ on:
         type: string
         default: 'api-blockchain-scanner-daemon,api-web-server,dns-server,node-daemon,wallet-address-generator,wallet-cli,wallet-rpc-daemon'
 
-# Read-only: builds are local and artifacts are uploaded via the artifact API;
-# the token never needs write access to the repository.
-permissions:
-  contents: read
-
 jobs:
   build:
     runs-on: windows-latest
@@ -65,7 +60,7 @@ jobs:
       with:
         toolchain: stable
 
-    - name: Build Mintlayer Node and GUI
+    - name: Build Mintlayer Node
       run: cargo build --release --locked --features trezor,ledger
 
     # Note: the version (and the workflow input) are passed through environment
@@ -78,7 +73,7 @@ jobs:
       run: |
         $DEST = "Mintlayer_Node_win_$env:VERSION"
         New-Item -ItemType Directory -Path $DEST
-        $binary_list = $env:BINARY_LIST -split ',' | Where-Object { $_ -ne "node-gui" }
+        $binary_list = $env:BINARY_LIST -split ','
         foreach ($binary in $binary_list) {
           $binary = $binary.Trim()
         if (Test-Path "target\release\$binary.exe") {
@@ -100,28 +95,17 @@ jobs:
       run: .\build-tools\win\create-license.ps1
       shell: pwsh
 
-    - name: Create NSIS installers (node + GUI)
+    - name: Create NSIS installer
       env:
         VERSION: ${{ steps.get_version.outputs.VERSION }}
       run: .\build-tools\win\create-nsis-installers.ps1 -Version $env:VERSION
       shell: pwsh
 
-    - name: Smoke test installers (silent install/uninstall)
+    - name: Smoke test installer (silent install/uninstall)
       env:
         VERSION: ${{ steps.get_version.outputs.VERSION }}
       run: |
-        .\build-tools\win\smoke-install.ps1 -Installer "Mintlayer_Node_win_${env:VERSION}_Setup.exe" -AppName "Mintlayer Node" -Kind node -Version $env:VERSION
-        .\build-tools\win\smoke-install.ps1 -Installer "Mintlayer_Node_GUI_win_${env:VERSION}_Setup.exe" -AppName "Mintlayer Node GUI" -Kind gui -Version $env:VERSION
-      shell: pwsh
-
-    - name: Package Mintlayer Node GUI
-      env:
-        VERSION: ${{ steps.get_version.outputs.VERSION }}
-      run: |
-        $DEST = "Mintlayer_Node_GUI_win_$env:VERSION"
-        New-Item -ItemType Directory -Path $DEST
-        Copy-Item "target\release\node-gui.exe" -Destination $DEST
-        Compress-Archive -Path $DEST -DestinationPath "${DEST}.zip"
+        .\build-tools\win\smoke-install.ps1 -Installer "Mintlayer_Node_win_${env:VERSION}_Setup.exe" -AppName "Mintlayer Node" -Version $env:VERSION
       shell: pwsh
 
     - name: Upload Node ZIP Artifact
@@ -130,20 +114,8 @@ jobs:
         name: Mintlayer_Node_win_${{ steps.get_version.outputs.VERSION }}
         path: Mintlayer_Node_win_${{ steps.get_version.outputs.VERSION }}.zip
 
-    - name: Upload GUI ZIP Artifact
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-      with:
-        name: Mintlayer_Node_GUI_win_${{ steps.get_version.outputs.VERSION }}
-        path: Mintlayer_Node_GUI_win_${{ steps.get_version.outputs.VERSION }}.zip
-
     - name: Upload Node NSIS Installer Artifact
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: Mintlayer_Node_win_${{ steps.get_version.outputs.VERSION }}_Setup
         path: Mintlayer_Node_win_${{ steps.get_version.outputs.VERSION }}_Setup.exe
-
-    - name: Upload GUI NSIS Installer Artifact
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-      with:
-        name: Mintlayer_Node_GUI_win_${{ steps.get_version.outputs.VERSION }}_Setup
-        path: Mintlayer_Node_GUI_win_${{ steps.get_version.outputs.VERSION }}_Setup.exe

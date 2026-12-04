@@ -85,48 +85,6 @@ user-id = 6743
 user-login = "epage"
 user-name = "Ed Page"
 
-[[publisher.async-broadcast]]
-version = "0.7.2"
-when = "2024-12-23"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
-
-[[publisher.async-channel]]
-version = "2.5.0"
-when = "2025-07-06"
-user-id = 33035
-user-login = "taiki-e"
-user-name = "Taiki Endo"
-
-[[publisher.async-fs]]
-version = "2.2.0"
-when = "2025-09-14"
-user-id = 33035
-user-login = "taiki-e"
-user-name = "Taiki Endo"
-
-[[publisher.async-io]]
-version = "2.6.0"
-when = "2025-09-14"
-user-id = 33035
-user-login = "taiki-e"
-user-name = "Taiki Endo"
-
-[[publisher.async-process]]
-version = "2.5.0"
-when = "2025-09-14"
-user-id = 33035
-user-login = "taiki-e"
-user-name = "Taiki Endo"
-
-[[publisher.async-signal]]
-version = "0.2.13"
-when = "2025-09-14"
-user-id = 33035
-user-login = "taiki-e"
-user-name = "Taiki Endo"
-
 [[publisher.async-trait]]
 version = "0.1.89"
 when = "2025-08-14"
@@ -253,13 +211,6 @@ user-id = 5059
 user-login = "newpavlov"
 user-name = "Artyom Pavlov"
 
-[[publisher.blocking]]
-version = "1.6.2"
-when = "2025-07-06"
-user-id = 33035
-user-login = "taiki-e"
-user-name = "Taiki Endo"
-
 [[publisher.bstr]]
 version = "1.12.1"
 when = "2025-10-26"
@@ -273,13 +224,6 @@ when = "2025-12-16"
 user-id = 696
 user-login = "fitzgen"
 user-name = "Nick Fitzgerald"
-
-[[publisher.by_address]]
-version = "1.2.1"
-when = "2024-03-27"
-user-id = 2017
-user-login = "mbrubeck"
-user-name = "Matt Brubeck"
 
 [[publisher.bytes]]
 version = "1.11.1"
@@ -336,27 +280,6 @@ user-id = 6743
 user-login = "epage"
 user-name = "Ed Page"
 
-[[publisher.clipboard_macos]]
-version = "0.1.1"
-when = "2024-09-08"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
-[[publisher.clipboard_wayland]]
-version = "0.2.2"
-when = "2024-02-13"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
-[[publisher.clipboard_x11]]
-version = "0.4.3"
-when = "2025-12-12"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
 [[publisher.colorchoice]]
 version = "1.0.4"
 when = "2025-06-04"
@@ -384,13 +307,6 @@ when = "2022-02-07"
 user-id = 5946
 user-login = "jrmuizel"
 user-name = "Jeff Muizelaar"
-
-[[publisher.core-graphics-types]]
-version = "0.1.1"
-when = "2020-09-15"
-user-id = 2396
-user-login = "jdm"
-user-name = "Josh Bowman-Matthews"
 
 [[publisher.cpufeatures]]
 version = "0.2.17"
@@ -539,40 +455,12 @@ user-id = 4484
 user-login = "hsivonen"
 user-name = "Henri Sivonen"
 
-[[publisher.endi]]
-version = "1.1.1"
-when = "2025-11-26"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
-
 [[publisher.errno]]
 version = "0.3.14"
 when = "2025-09-09"
 user-id = 6825
 user-login = "sunfishcode"
 user-name = "Dan Gohman"
-
-[[publisher.etagere]]
-version = "0.2.15"
-when = "2025-01-21"
-user-id = 1281
-user-login = "nical"
-user-name = "Nicolas Silva"
-
-[[publisher.euclid]]
-version = "0.22.13"
-when = "2026-01-19"
-user-id = 1281
-user-login = "nical"
-user-name = "Nicolas Silva"
-
-[[publisher.event-listener-strategy]]
-version = "0.5.4"
-when = "2025-03-27"
-user-id = 33035
-user-login = "taiki-e"
-user-name = "Taiki Endo"
 
 [[publisher.fallible-iterator]]
 version = "0.2.0"
@@ -760,76 +648,6 @@ user-id = 359
 user-login = "seanmonstar"
 user-name = "Sean McArthur"
 
-[[publisher.iced]]
-version = "0.13.1"
-when = "2024-09-19"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
-[[publisher.iced_core]]
-version = "0.13.2"
-when = "2024-09-20"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
-[[publisher.iced_futures]]
-version = "0.13.2"
-when = "2024-09-19"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
-[[publisher.iced_graphics]]
-version = "0.13.0"
-when = "2024-09-18"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
-[[publisher.iced_renderer]]
-version = "0.13.0"
-when = "2024-09-18"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
-[[publisher.iced_runtime]]
-version = "0.13.2"
-when = "2024-09-19"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
-[[publisher.iced_tiny_skia]]
-version = "0.13.0"
-when = "2024-09-18"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
-[[publisher.iced_wgpu]]
-version = "0.13.5"
-when = "2024-09-24"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
-[[publisher.iced_widget]]
-version = "0.13.4"
-when = "2024-09-21"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
-[[publisher.iced_winit]]
-version = "0.13.0"
-when = "2024-09-18"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
 [[publisher.id-arena]]
 version = "2.3.0"
 when = "2026-01-14"
@@ -900,12 +718,6 @@ user-id = 3618
 user-login = "dtolnay"
 user-name = "David Tolnay"
 
-[[publisher.jobserver]]
-version = "0.1.34"
-when = "2025-08-23"
-user-id = 55123
-user-login = "rust-lang-owner"
-
 [[publisher.keccak]]
 version = "0.1.6"
 when = "2026-02-13"
@@ -942,13 +754,6 @@ user-name = "Lukas Kalbertodt"
 [[publisher.linux-raw-sys]]
 version = "0.4.15"
 when = "2025-01-08"
-user-id = 6825
-user-login = "sunfishcode"
-user-name = "Dan Gohman"
-
-[[publisher.linux-raw-sys]]
-version = "0.6.5"
-when = "2024-08-16"
 user-id = 6825
 user-login = "sunfishcode"
 user-name = "Dan Gohman"
@@ -1030,13 +835,6 @@ user-id = 15682
 user-login = "jhpratt"
 user-name = "Jacob Pratt"
 
-[[publisher.num_cpus]]
-version = "1.17.0"
-when = "2025-05-30"
-user-id = 359
-user-login = "seanmonstar"
-user-name = "Sean McArthur"
-
 [[publisher.once_cell]]
 version = "1.21.3"
 when = "2025-03-28"
@@ -1080,22 +878,8 @@ user-login = "alex"
 user-name = "Alex Gaynor"
 
 [[publisher.parking_lot]]
-version = "0.11.2"
-when = "2021-08-27"
-user-id = 2915
-user-login = "Amanieu"
-user-name = "Amanieu d'Antras"
-
-[[publisher.parking_lot]]
 version = "0.12.5"
 when = "2025-10-03"
-user-id = 2915
-user-login = "Amanieu"
-user-name = "Amanieu d'Antras"
-
-[[publisher.parking_lot_core]]
-version = "0.8.6"
-when = "2022-12-12"
 user-id = 2915
 user-login = "Amanieu"
 user-name = "Amanieu d'Antras"
@@ -1122,36 +906,8 @@ user-login = "dtolnay"
 user-name = "David Tolnay"
 
 [[publisher.phf]]
-version = "0.11.3"
-when = "2025-01-06"
-user-id = 51017
-user-login = "JohnTitor"
-user-name = "Yuki Okushi"
-
-[[publisher.phf]]
 version = "0.13.1"
 when = "2025-08-23"
-user-id = 51017
-user-login = "JohnTitor"
-user-name = "Yuki Okushi"
-
-[[publisher.phf_generator]]
-version = "0.11.3"
-when = "2025-01-06"
-user-id = 51017
-user-login = "JohnTitor"
-user-name = "Yuki Okushi"
-
-[[publisher.phf_macros]]
-version = "0.11.3"
-when = "2025-01-06"
-user-id = 51017
-user-login = "JohnTitor"
-user-name = "Yuki Okushi"
-
-[[publisher.phf_shared]]
-version = "0.11.3"
-when = "2025-01-06"
 user-id = 51017
 user-login = "JohnTitor"
 user-name = "Yuki Okushi"
@@ -1173,13 +929,6 @@ user-name = "Taiki Endo"
 [[publisher.pin-project-internal]]
 version = "1.1.10"
 when = "2025-03-03"
-user-id = 33035
-user-login = "taiki-e"
-user-name = "Taiki Endo"
-
-[[publisher.polling]]
-version = "3.11.0"
-when = "2025-09-14"
 user-id = 33035
 user-login = "taiki-e"
 user-name = "Taiki Endo"
@@ -1239,12 +988,6 @@ when = "2024-12-19"
 user-id = 6743
 user-login = "epage"
 user-name = "Ed Page"
-
-[[publisher.presser]]
-version = "0.3.1"
-when = "2022-10-16"
-user-id = 52553
-user-login = "embark-studios"
 
 [[publisher.prettyplease]]
 version = "0.2.37"
@@ -1519,13 +1262,6 @@ user-id = 3618
 user-login = "dtolnay"
 user-name = "David Tolnay"
 
-[[publisher.serde_repr]]
-version = "0.1.20"
-when = "2025-03-04"
-user-id = 3618
-user-login = "dtolnay"
-user-name = "David Tolnay"
-
 [[publisher.serde_spanned]]
 version = "0.6.9"
 when = "2025-06-06"
@@ -1602,13 +1338,6 @@ when = "2026-10-12"
 user-id = 3618
 user-login = "dtolnay"
 user-name = "David Tolnay"
-
-[[publisher.termcolor]]
-version = "1.4.1"
-when = "2024-01-10"
-user-id = 189
-user-login = "BurntSushi"
-user-name = "Andrew Gallant"
 
 [[publisher.termtree]]
 version = "0.5.1"
@@ -1700,13 +1429,6 @@ when = "2026-01-04"
 user-id = 6741
 user-login = "Darksonn"
 user-name = "Alice Ryhl"
-
-[[publisher.toml]]
-version = "0.5.7"
-when = "2020-10-11"
-user-id = 1
-user-login = "alexcrichton"
-user-name = "Alex Crichton"
 
 [[publisher.toml]]
 version = "0.8.23"
@@ -1848,13 +1570,6 @@ user-id = 1139
 user-login = "Manishearth"
 user-name = "Manish Goregaokar"
 
-[[publisher.unicode-script]]
-version = "0.5.8"
-when = "2025-12-03"
-user-id = 1139
-user-login = "Manishearth"
-user-name = "Manish Goregaokar"
-
 [[publisher.unicode-segmentation]]
 version = "1.12.0"
 when = "2024-09-13"
@@ -1975,20 +1690,6 @@ when = "2025-09-07"
 user-id = 189
 user-login = "BurntSushi"
 user-name = "Andrew Gallant"
-
-[[publisher.window_clipboard]]
-version = "0.4.1"
-when = "2024-02-13"
-user-id = 45266
-user-login = "hecrj"
-user-name = "Héctor"
-
-[[publisher.windows]]
-version = "0.52.0"
-when = "2023-11-15"
-user-id = 64539
-user-login = "kennykerr"
-user-name = "Kenny Kerr"
 
 [[publisher.windows]]
 version = "0.61.3"
@@ -2342,61 +2043,12 @@ version = "0.244.0"
 when = "2026-01-06"
 trusted-publisher = "github:bytecodealliance/wasm-tools"
 
-[[publisher.xdg-home]]
-version = "1.3.0"
-when = "2024-08-09"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
-
 [[publisher.yoke]]
 version = "0.8.1"
 when = "2025-10-28"
 user-id = 1139
 user-login = "Manishearth"
 user-name = "Manish Goregaokar"
-
-[[publisher.zbus]]
-version = "4.4.0"
-when = "2024-07-22"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
-
-[[publisher.zbus]]
-version = "5.13.2"
-when = "2026-01-19"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
-
-[[publisher.zbus_macros]]
-version = "4.4.0"
-when = "2024-07-22"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
-
-[[publisher.zbus_macros]]
-version = "5.13.2"
-when = "2026-01-19"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
-
-[[publisher.zbus_names]]
-version = "3.0.0"
-when = "2024-02-12"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
-
-[[publisher.zbus_names]]
-version = "4.3.1"
-when = "2026-01-09"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
 
 [[publisher.zerocopy]]
 version = "0.8.39"
@@ -2446,48 +2098,6 @@ when = "2026-02-08"
 user-id = 3618
 user-login = "dtolnay"
 user-name = "David Tolnay"
-
-[[publisher.zvariant]]
-version = "4.2.0"
-when = "2024-07-19"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
-
-[[publisher.zvariant]]
-version = "5.9.2"
-when = "2026-01-18"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
-
-[[publisher.zvariant_derive]]
-version = "4.2.0"
-when = "2024-07-19"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
-
-[[publisher.zvariant_derive]]
-version = "5.9.2"
-when = "2026-01-18"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
-
-[[publisher.zvariant_utils]]
-version = "2.1.0"
-when = "2024-07-19"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
-
-[[publisher.zvariant_utils]]
-version = "3.3.0"
-when = "2026-01-09"
-user-id = 6423
-user-login = "zeenix"
-user-name = "Zeeshan Ali Khan"
 
 [audits.actix.audits]
 
@@ -2634,12 +2244,6 @@ Unsafe code, but its logic looks good to me. Necessary given what it is
 doing. Well tested, has quickchecks.
 """
 
-[[audits.bytecode-alliance.audits.async-task]]
-who = "Chris Fallin <chris@cfallin.org>"
-criteria = "safe-to-deploy"
-version = "4.7.1"
-notes = "Fairly significant chunk of unsafe code in the async executor core, but seems isolated to well-understood patterns, e.g. a manual vtable and some manual layout code."
-
 [[audits.bytecode-alliance.audits.atomic-waker]]
 who = "Alex Crichton <alex@alexcrichton.com>"
 criteria = "safe-to-deploy"
@@ -2696,12 +2300,6 @@ who = "Andrew Brown <andrew.brown@intel.com>"
 criteria = "safe-to-deploy"
 version = "0.4.4"
 notes = "Most unsafe is hidden by `inout` dependency; only remaining unsafe is raw-splitting a slice and an unreachable hint. Older versions of this regularly reach ~150k daily downloads."
-
-[[audits.bytecode-alliance.audits.codespan-reporting]]
-who = "Jamey Sharp <jsharp@fastly.com>"
-criteria = "safe-to-deploy"
-version = "0.11.1"
-notes = "This library uses `forbid(unsafe_code)` and has no filesystem or network I/O."
 
 [[audits.bytecode-alliance.audits.fallible-iterator]]
 who = "Alex Crichton <alex@alexcrichton.com>"
@@ -2822,18 +2420,6 @@ crate is broadly used throughout the ecosystem and does not contain anything
 suspicious.
 """
 
-[[audits.bytecode-alliance.audits.instant]]
-who = "Chris Fallin <chris@cfallin.org>"
-criteria = "safe-to-deploy"
-version = "0.1.12"
-notes = "Small crate wrapping platform primitives for time that uses `unsafe` only for FFI."
-
-[[audits.bytecode-alliance.audits.instant]]
-who = "Alex Crichton <alex@alexcrichton.com>"
-criteria = "safe-to-deploy"
-delta = "0.1.12 -> 0.1.13"
-notes = "Nothing major changed in this update"
-
 [[audits.bytecode-alliance.audits.leb128fmt]]
 who = "Alex Crichton <alex@alexcrichton.com>"
 criteria = "safe-to-deploy"
@@ -2927,12 +2513,6 @@ notes = "As advertised: a numeric library. The only `unsafe` is from some float-
 who = "Pat Hickey <phickey@fastly.com>"
 criteria = "safe-to-deploy"
 version = "0.1.0"
-
-[[audits.bytecode-alliance.audits.parking]]
-who = "Chris Fallin <chris@cfallin.org>"
-criteria = "safe-to-deploy"
-version = "2.2.1"
-notes = "forbid-unsafe crate with straightforward imports."
 
 [[audits.bytecode-alliance.audits.percent-encoding]]
 who = "Alex Crichton <alex@alexcrichton.com>"
@@ -3140,19 +2720,6 @@ criteria = "safe-to-deploy"
 delta = "0.243.0 -> 0.244.0"
 notes = "The Bytecode Alliance is the author of this crate"
 
-[[audits.embark-studios.wildcard-audits.presser]]
-who = "Gray Olson <opensource@embark-studios.com>"
-criteria = "safe-to-deploy"
-user-id = 52553 # embark-studios
-start = "2021-01-01"
-end = "2024-05-23"
-notes = """
-Small crate with no dependencies and no ambient capabilities. The safe interface of the crate
-is gated behind unsafe implementation of a core trait, and care must be taken to ensure that
-the relevant invariants are guaranteed when doing so. Maintained by the Ark team at Embark
-and used in production.
-"""
-
 [[audits.embark-studios.audits.cfg_aliases]]
 who = "Johan Andersson <opensource@embark-studios.com>"
 criteria = "safe-to-deploy"
@@ -3220,12 +2787,6 @@ https://github.com/signalapp/libsignal/blob/main/rust/bridge/jni/Cargo.toml
   code may expose the JVM to invalid booleans with undefined behaviour
 """
 
-[[audits.embark-studios.audits.ndk-context]]
-who = "Johan Andersson <opensource@embark-studios.com>"
-criteria = "safe-to-deploy"
-version = "0.1.1"
-notes = "Tiny crate that initializes Android with FFI, looks sane. No other ambient capabilities"
-
 [[audits.embark-studios.audits.schemars]]
 who = "Johan Andersson <opensource@embark-studios.com>"
 criteria = "safe-to-deploy"
@@ -3264,13 +2825,6 @@ notes = "No unsafe usage or ambient capabilities, sane build script"
 
 [audits.fermyon.audits]
 
-[[audits.google.audits.android_system_properties]]
-who = "Manish Goregaokar <manishearth@google.com>"
-criteria = "safe-to-deploy"
-version = "0.1.5"
-notes = "Android system API FFI"
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
 [[audits.google.audits.arrayvec]]
 who = "Lukasz Anforowicz <lukasza@chromium.org>"
 criteria = "safe-to-deploy"
@@ -3283,13 +2837,6 @@ The crate has quite a few bits of `unsafe` Rust.  The audit comments can be
 found in https://chromium-review.googlesource.com/c/chromium/src/+/6187726/2
 '''
 aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.ash]]
-who = "David Koloski <dkoloski@google.com>"
-criteria = "safe-to-deploy"
-version = "0.37.0+1.3.209"
-notes = "Reviewed on https://fxrev.dev/694269"
-aggregated-from = "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/third_party/rust_crates/supply-chain/audits.toml?format=TEXT"
 
 [[audits.google.audits.autocfg]]
 who = "Manish Goregaokar <manishearth@google.com>"
@@ -3422,38 +2969,6 @@ that the RNG here is not cryptographically secure.
 """
 aggregated-from = "https://chromium.googlesource.com/chromiumos/third_party/rust_crates/+/refs/heads/main/cargo-vet/audits.toml?format=TEXT"
 
-[[audits.google.audits.fdeflate]]
-who = "Lukasz Anforowicz <lukasza@chromium.org>"
-criteria = "safe-to-deploy"
-version = "0.3.4"
-notes = '''
-Grepped for `-i cipher`, `-i crypto`, `'\bfs\b'`, `'\bnet\b'`, `'\bunsafe\b'`
-and there were no hits.
-
-Note that some additional, internal notes about an older version of this crate
-can be found at go/image-crate-chromium-security-review.
-'''
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.fdeflate]]
-who = "Lukasz Anforowicz <lukasza@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.3.4 -> 0.3.5"
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.fdeflate]]
-who = "Dustin J. Mitchell <djmitche@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.3.5 -> 0.3.6"
-notes = "No unsafe, no crypto, mysterious tables replaced with const expressions"
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.fdeflate]]
-who = "Lukasz Anforowicz <lukasza@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.3.6 -> 0.3.7"
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
 [[audits.google.audits.foldhash]]
 who = "Adrian Taylor <adetaylor@chromium.org>"
 criteria = "safe-to-deploy"
@@ -3466,74 +2981,6 @@ who = "Chris Palmer <palmer@google.com>"
 criteria = "safe-to-deploy"
 delta = "0.1.4 -> 0.1.5"
 notes = "No new `unsafe`."
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.font-types]]
-who = "Lukasz Anforowicz <lukasza@chromium.org>"
-criteria = "safe-to-deploy"
-version = "0.5.2"
-notes = """
-Grepped for "unsafe", "crypt", "cipher", "fs", "net" - there were no
-hits except for 3 `unsafe impl bytemuck::SomeTrait for ...`.  Each `impl` had a
-reasonable safety comment and there were no actual `unsafe` blocks, so I think
-this can be treated as `ub-risk-1`.  Additional `unsafe` review comments can be
-found in https://crrev.com/c/5445719.
-
-For overall `safe-to-deploy` and `does-not-implement-crypto` I am mostly
-relying on certification by the Chromium engineers who work on the library
-(mostly drott@chromium.org).
-"""
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.font-types]]
-who = "danakj <danakj@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.5.2 -> 0.5.3"
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.font-types]]
-who = "Lukasz Anforowicz <lukasza@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.5.3 -> 0.5.4"
-notes = """
-The delta just adds `impl From<GlyphId> for u32` - no impact on `unsafe impl`s
-elsewhere.
-"""
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.font-types]]
-who = "danakj@chromium.org"
-criteria = "safe-to-deploy"
-delta = "0.5.4 -> 0.5.5"
-notes = "No unsafe changes."
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.font-types]]
-who = "Dominik Röttsches <drott@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.5.5 -> 0.6.0"
-notes = "This change comprises changes to understand larger GlyphId and compatibility with older Mac TrueType fonts. No unsafe code is introduced."
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.font-types]]
-who = "Dominik Röttsches <drott@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.6.0 -> 0.7.1"
-notes = "No new unsafe, mostly changes about int24 as a new OpenType type, and moving Pen from Skrifa."
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.font-types]]
-who = "Dominik Röttsches <drott@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.7.1 -> 0.7.2"
-notes = "Explicit inlining of some type conversion. No new unsafe."
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.font-types]]
-who = "Dominik Röttsches <drott@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.7.2 -> 0.7.3"
-notes = "Wrapping math for Fixed type, no new unsafe."
 aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
 
 [[audits.google.audits.heck]]
@@ -3748,39 +3195,6 @@ delta = "0.2.9 -> 0.2.13"
 notes = "Audited at https://fxrev.dev/946396"
 aggregated-from = "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/third_party/rust_crates/supply-chain/audits.toml?format=TEXT"
 
-[[audits.google.audits.png]]
-who = "Lukasz Anforowicz <lukasza@chromium.org>"
-criteria = "safe-to-deploy"
-version = "0.17.13"
-notes = '''
-Grepped for `-i cipher`, `-i crypto`, `'\bfs\b'`, `'\bnet\b'`, `'\bunsafe\b'`
-and there were no hits except for reasonable, client-controlled usage of
-`std::fs::File` in tests in `src/encoder.rs`, tests in `src/decoder/stream.rs`,
-and in some example code.
-
-Note that some additional, internal notes about an older version of this crate
-can be found at go/image-crate-chromium-security-review.
-'''
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.png]]
-who = "Lukasz Anforowicz <lukasza@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.17.13 -> 0.17.14"
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.png]]
-who = "Lukasz Anforowicz <lukasza@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.17.14 -> 0.17.15"
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.png]]
-who = "Adrian Taylor <adetaylor@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.17.15 -> 0.17.16"
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
 [[audits.google.audits.rand]]
 who = "Lukasz Anforowicz <lukasza@chromium.org>"
 criteria = "safe-to-deploy"
@@ -3845,66 +3259,6 @@ version = "0.10.5"
 notes = "Reviewed on https://fxrev.dev/712371."
 aggregated-from = "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/third_party/rust_crates/supply-chain/audits.toml?format=TEXT"
 
-[[audits.google.audits.skrifa]]
-who = "Lukasz Anforowicz <lukasza@chromium.org>"
-criteria = "safe-to-deploy"
-version = "0.19.0"
-notes = """
-Grepped for "unsafe", "crypt", "cipher", "fs", "net" - there were no hits
-(except for benign "fs" hit in `skrifa-0.19.0/src/color/traversal_tests/mod.rs`).
-
-For overall `safe-to-deploy` and `does-not-implement-crypto` I am mostly
-relying on certification by the Chromium engineers who work on the library
-(mostly drott@chromium.org).
-"""
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.skrifa]]
-who = "Dustin J. Mitchell <djmitche@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.19.0 -> 0.19.1"
-notes = "Crate has `forbid_unsafe` and no unsafe code. Changes all appear font-related and safe."
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.skrifa]]
-who = "Lukasz Anforowicz <lukasza@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.19.1 -> 0.19.2"
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.skrifa]]
-who = "Adrian Taylor <adetaylor@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.19.2 -> 0.19.3"
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.skrifa]]
-who = "Dominik Röttsches <drott@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.19.3 -> 0.20.0"
-notes = "Contains mainly preparatory autohint changes and data tables."
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.skrifa]]
-who = "Dominik Röttsches <drott@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.20.0 -> 0.22.0"
-notes = "Changes for adding autohinting support. Crates forbids unsafe code."
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.skrifa]]
-who = "Lukasz Anforowicz <lukasza@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.22.0 -> 0.22.1"
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.skrifa]]
-who = "Dominik Röttsches <drott@chromium.org>"
-criteria = "safe-to-deploy"
-delta = "0.22.1 -> 0.22.3"
-notes = "Matching FreeType advances more closely, through usage of hdmx and other fixes. Path retrieval speedups."
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
 [[audits.google.audits.smallvec]]
 who = "Manish Goregaokar <manishearth@google.com>"
 criteria = "safe-to-deploy"
@@ -3968,27 +3322,6 @@ who = "Manish Goregaokar <manishearth@google.com>"
 criteria = "safe-to-deploy"
 version = "0.3.18"
 notes = "Contains one line of repr(transparent) unsafe"
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.unicode-linebreak]]
-who = "Lukasz Anforowicz <lukasza@chromium.org>"
-criteria = "safe-to-deploy"
-version = "0.1.5"
-notes = """
-Grepped for `-i cipher`, `-i crypto`, `'\bfs\b'``, `'\bnet\b'``, `'\bunsafe\b'``
-and there were no hits.
-
-Version `0.1.2` of this crate has been added to Chromium in
-https://source.chromium.org/chromium/chromium/src/+/591a0f30c5eac93b6a3d981c2714ffa4db28dbcb
-The CL description contains a link to a Google-internal document with audit details.
-"""
-aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
-
-[[audits.google.audits.windows-core]]
-who = "Manish Goregaokar <manishearth@google.com>"
-criteria = "safe-to-deploy"
-version = "0.52.0"
-notes = "Implements Windows system APIs"
 aggregated-from = "https://chromium.googlesource.com/chromium/src/+/main/third_party/rust/chromium_crates_io/supply-chain/audits.toml?format=TEXT"
 
 [[audits.google.audits.writeable]]
@@ -4336,16 +3669,6 @@ renew = false
 notes = "I've reviewed every source contribution that was neither authored nor reviewed by Mozilla."
 aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
-[[audits.mozilla.wildcard-audits.core-graphics-types]]
-who = "Bobby Holley <bobbyholley@gmail.com>"
-criteria = "safe-to-deploy"
-user-id = 2396 # Josh Bowman-Matthews (jdm)
-start = "2020-07-20"
-end = "2023-05-04"
-renew = false
-notes = "I've reviewed every source contribution that was neither authored nor reviewed by Mozilla."
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
 [[audits.mozilla.wildcard-audits.encoding_rs]]
 who = "Henri Sivonen <hsivonen@hsivonen.fi>"
 criteria = "safe-to-deploy"
@@ -4353,24 +3676,6 @@ user-id = 4484 # Henri Sivonen (hsivonen)
 start = "2019-02-26"
 end = "2027-09-07"
 notes = "I, Henri Sivonen, wrote encoding_rs for Gecko and have reviewed contributions by others."
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.wildcard-audits.etagere]]
-who = "Nicolas Silva <nical@fastmail.com>"
-criteria = "safe-to-deploy"
-user-id = 1281 # Nicolas Silva (nical)
-start = "2020-11-12"
-end = "2027-04-23"
-notes = "I am the author of this crate."
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.wildcard-audits.euclid]]
-who = "Nicolas Silva <nical@fastmail.com>"
-criteria = "safe-to-deploy"
-user-id = 1281 # Nicolas Silva (nical)
-start = "2019-03-14"
-end = "2027-01-15"
-notes = "I wrote most of the commits in the euclid reprository and review every change that is not produced by me."
 aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
 [[audits.mozilla.wildcard-audits.unicode-normalization]]
@@ -4428,28 +3733,6 @@ aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/mai
 who = "Mike Hommey <mh+mozilla@glandium.org>"
 criteria = "safe-to-deploy"
 delta = "0.2.20 -> 0.2.21"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.ash]]
-who = "Jim Blandy <jimb@red-bean.com>"
-criteria = "safe-to-deploy"
-delta = "0.37.0+1.3.209 -> 0.37.1+1.3.235"
-notes = """
-Nicolas Silva, Jim Blandy, and Teodor Tanasoaia audited ash master
-branch commits from e43e9c0c to 6bd82768 inclusive.
-"""
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.ash]]
-who = "Nicolas Silva <nical@fastmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.37.1+1.3.235 -> 0.37.2+1.3.238"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.ash]]
-who = "Teodor Tanasoaia <ttanasoaia@mozilla.com>"
-criteria = "safe-to-deploy"
-delta = "0.37.2+1.3.238 -> 0.37.3+1.3.251"
 aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
 [[audits.mozilla.audits.bit-set]]
@@ -4543,13 +3826,6 @@ criteria = "safe-to-deploy"
 delta = "0.10.2 -> 0.10.3"
 aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
-[[audits.mozilla.audits.block2]]
-who = "Andy Leiserson <aleiserson@mozilla.com>"
-criteria = "safe-to-deploy"
-version = "0.6.2"
-notes = "Contains unsafe code to interoperate with the ObjC runtime."
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
 [[audits.mozilla.audits.cfg_aliases]]
 who = "Alex Franchuk <afranchuk@mozilla.com>"
 criteria = "safe-to-deploy"
@@ -4567,19 +3843,6 @@ aggregated-from = "https://raw.githubusercontent.com/mozilla/cargo-vet/main/supp
 who = "Teodor Tanasoaia <ttanasoaia@mozilla.com>"
 criteria = "safe-to-deploy"
 delta = "0.9.3 -> 0.9.4"
-notes = "I've reviewed every source contribution that was neither authored nor reviewed by Mozilla."
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.core-graphics-types]]
-who = "Teodor Tanasoaia <ttanasoaia@mozilla.com>"
-criteria = "safe-to-deploy"
-delta = "0.1.1 -> 0.1.2"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.core-graphics-types]]
-who = "Teodor Tanasoaia <ttanasoaia@mozilla.com>"
-criteria = "safe-to-deploy"
-delta = "0.1.2 -> 0.1.3"
 notes = "I've reviewed every source contribution that was neither authored nor reviewed by Mozilla."
 aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
@@ -4631,42 +3894,6 @@ criteria = "safe-to-deploy"
 delta = "0.1.5 -> 0.2.0"
 aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
-[[audits.mozilla.audits.foreign-types]]
-who = "Teodor Tanasoaia <ttanasoaia@mozilla.com>"
-criteria = "safe-to-deploy"
-delta = "0.3.2 -> 0.5.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.foreign-types-macros]]
-who = "Teodor Tanasoaia <ttanasoaia@mozilla.com>"
-criteria = "safe-to-deploy"
-version = "0.2.3"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.foreign-types-shared]]
-who = "Teodor Tanasoaia <ttanasoaia@mozilla.com>"
-criteria = "safe-to-deploy"
-delta = "0.1.1 -> 0.3.1"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.form_urlencoded]]
-who = "Valentin Gosu <valentin.gosu@gmail.com>"
-criteria = "safe-to-deploy"
-version = "1.2.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.form_urlencoded]]
-who = "Valentin Gosu <valentin.gosu@gmail.com>"
-criteria = "safe-to-deploy"
-delta = "1.2.0 -> 1.2.1"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.form_urlencoded]]
-who = "edgul <ed.guloien@gmail.com>"
-criteria = "safe-to-deploy"
-delta = "1.2.1 -> 1.2.2"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
 [[audits.mozilla.audits.futures-sink]]
 who = "Mike Hommey <mh+mozilla@glandium.org>"
 criteria = "safe-to-deploy"
@@ -4685,12 +3912,6 @@ static/non-owning. Other changes also look reasonable too: some tweaks to
 inlining and a syscall-based linux back-end, whose relevant unsafe code looks
 reasonable.
 """
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.gpu-allocator]]
-who = "Erich Gubler <erichdongubler@gmail.com>"
-criteria = "safe-to-deploy"
-version = "0.25.0"
 aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
 [[audits.mozilla.audits.hashbrown]]
@@ -4840,105 +4061,6 @@ criteria = "safe-to-deploy"
 delta = "0.7.5 -> 0.8.0"
 aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
-[[audits.mozilla.audits.malloc_buf]]
-who = "Bobby Holley <bobbyholley@gmail.com>"
-criteria = "safe-to-deploy"
-version = "0.0.6"
-notes = """
-Very small crate for managing malloc-ed buffers, primarily for use in the objc crate.
-There is an edge-case condition that passes slice::from_raw_parts(0x1, 0) which I'm
-not entirely certain is technically sound, but in either case I am reasonably confident
-it's not exploitable.
-"""
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.metal]]
-who = "Jim Blandy <jimb@red-bean.com>"
-criteria = "safe-to-deploy"
-version = "0.23.1"
-notes = "This audit treats Dzmitry Malyshau (kvark) as a trusted reviewer."
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.metal]]
-who = "Jim Blandy <jimb@red-bean.com>"
-criteria = "safe-to-deploy"
-delta = "0.23.1 -> 0.24.0"
-notes = "This audit treats Dzmitry Malyshau (kvark) as a trusted reviewer."
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.metal]]
-who = "Teodor Tanasoaia <ttanasoaia@mozilla.com>"
-criteria = "safe-to-deploy"
-delta = "0.24.0 -> 0.25.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.metal]]
-who = "Erich Gubler <egubler@mozilla.com>"
-criteria = "safe-to-deploy"
-delta = "0.25.0 -> 0.26.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.metal]]
-who = "Nicolas Silva <nical@fastmail.com>, Jim Blandy <jimb@red-bean.com>"
-criteria = "safe-to-deploy"
-delta = "0.26.0 -> 0.27.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.naga]]
-who = "Dzmitry Malyshau <kvark@fastmail.com>"
-criteria = "safe-to-deploy"
-version = "0.8.0"
-notes = """
-This crate, up through the indicated version, was written or reviewed
-by Dzmitry Malyshau while he was a Mozilla employee. Dzmitry left
-Mozilla at the beginning of February 2022. This audit statement was
-collected by Jim Blandy, a Mozilla employee, over email in July 2022:
-Dzmitry was shown, and agreed to, the 'safe-to-deploy' text.
-"""
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.naga]]
-who = "Jim Blandy <jimb@red-bean.com>"
-criteria = "safe-to-deploy"
-delta = "0.8.0 -> 0.9.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.naga]]
-who = "Jim Blandy <jimb@red-bean.com>"
-criteria = "safe-to-deploy"
-delta = "0.9.0 -> 0.10.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.naga]]
-who = "Nicolas Silva <nical@fastmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.10.0 -> 0.11.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.naga]]
-who = "Nicolas Silva <nical@fastmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.11.0 -> 0.12.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.naga]]
-who = "Nicolas Silva <nical@fastmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.12.0 -> 0.13.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.naga]]
-who = "Nicolas Silva <nical@fastmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.13.0 -> 0.14.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.naga]]
-who = "Erich Gubler <erichdongubler@gmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.14.0 -> 0.19.2"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
 [[audits.mozilla.audits.num-derive]]
 who = "Josh Stone <jistone@redhat.com>"
 criteria = "safe-to-deploy"
@@ -4958,104 +4080,11 @@ criteria = "safe-to-deploy"
 delta = "0.4.0 -> 0.4.2"
 aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
-[[audits.mozilla.audits.objc2]]
-who = "Andy Leiserson <aleiserson@mozilla.com>"
-criteria = "safe-to-deploy"
-version = "0.6.3"
-notes = """
-Contains substantial unsafe code, as is typical for FFI.
-
-The (non-published) `header-translator` crate that produces generated bindings
-appearing in other `objc2-*` crates was also reviewed, in lieu of a full review
-of the generated bindings.
-"""
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.objc2-core-foundation]]
-who = "Andy Leiserson <aleiserson@mozilla.com>"
-criteria = "safe-to-deploy"
-version = "0.3.2"
-notes = """
-Contains substantial unsafe code, as is typical for FFI.
-
-The (non-published) `header-translator` crate that produces generated bindings
-in this crate was also reviewed, in lieu of a full review of the generated
-bindings.
-
-Users of this crate should be aware of the information in
-https://github.com/madsmtm/objc2/blob/main/crates/objc2/src/topics/frameworks_soundness.md.
-"""
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.objc2-core-graphics]]
-who = "Andy Leiserson <aleiserson@mozilla.com>"
-criteria = "safe-to-deploy"
-version = "0.3.2"
-notes = """
-Contains substantial unsafe code, as is typical for FFI.
-
-The (non-published) `header-translator` crate that produces generated bindings
-in this crate was also reviewed, in lieu of a full review of the generated
-bindings.
-
-Users of this crate should be aware of the information in
-https://github.com/madsmtm/objc2/blob/main/crates/objc2/src/topics/frameworks_soundness.md.
-"""
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
 [[audits.mozilla.audits.objc2-encode]]
 who = "Andy Leiserson <aleiserson@mozilla.com>"
 criteria = "safe-to-deploy"
 version = "4.1.0"
 notes = "Support library for objc2 with no unsafe code"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.objc2-foundation]]
-who = "Andy Leiserson <aleiserson@mozilla.com>"
-criteria = "safe-to-deploy"
-version = "0.3.2"
-notes = """
-Contains substantial unsafe code, as is typical for FFI.
-
-The (non-published) `header-translator` crate that produces generated bindings
-in this crate was also reviewed, in lieu of a full review of the generated
-bindings.
-
-Users of this crate should be aware of the information in
-https://github.com/madsmtm/objc2/blob/main/crates/objc2/src/topics/frameworks_soundness.md.
-"""
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.objc2-io-surface]]
-who = "Andy Leiserson <aleiserson@mozilla.com>"
-criteria = "safe-to-deploy"
-version = "0.3.2"
-notes = """
-Contains substantial unsafe code, as is typical for FFI.
-
-The (non-published) `header-translator` crate that produces generated bindings
-in this crate was also reviewed, in lieu of a full review of the generated
-bindings.
-
-Users of this crate should be aware of the information in
-https://github.com/madsmtm/objc2/blob/main/crates/objc2/src/topics/frameworks_soundness.md.
-"""
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.objc2-quartz-core]]
-who = "Andy Leiserson <aleiserson@mozilla.com>"
-criteria = "safe-to-deploy"
-version = "0.3.2"
-notes = """
-Contains substantial unsafe code, as is typical for FFI.
-
-The (non-published) `header-translator` crate that produces generated bindings
-in this crate was also reviewed, in lieu of a full review of the generated
-bindings.
-
-Users of this crate should be aware of the information in
-https://github.com/madsmtm/objc2/blob/main/crates/objc2/src/topics/frameworks_soundness.md.
-"""
 aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
 [[audits.mozilla.audits.oorandom]]
@@ -5130,31 +4159,6 @@ who = "Alex Franchuk <afranchuk@mozilla.com>"
 criteria = "safe-to-deploy"
 delta = "0.10.0 -> 0.10.1"
 aggregated-from = "https://raw.githubusercontent.com/mozilla/cargo-vet/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.raw-window-handle]]
-who = "Jim Blandy <jimb@red-bean.com>"
-criteria = "safe-to-deploy"
-version = "0.5.0"
-notes = "I looked through all the sources of the v0.5.0 crate."
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.raw-window-handle]]
-who = "Mike Hommey <mh+mozilla@glandium.org>"
-criteria = "safe-to-deploy"
-delta = "0.5.0 -> 0.5.2"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.raw-window-handle]]
-who = "Nicolas Silva <nical@fastmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.5.2 -> 0.6.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.raw-window-handle]]
-who = "Erich Gubler <erichdongubler@gmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.6.0 -> 0.6.2"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
 [[audits.mozilla.audits.rayon]]
 who = "Josh Stone <jistone@redhat.com>"
@@ -5300,24 +4304,6 @@ criteria = "safe-to-deploy"
 delta = "1.0.43 -> 1.0.69"
 aggregated-from = "https://raw.githubusercontent.com/mozilla/glean/main/supply-chain/audits.toml"
 
-[[audits.mozilla.audits.toml]]
-who = "Bobby Holley <bobbyholley@gmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.5.7 -> 0.5.9"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.toml]]
-who = "Mike Hommey <mh+mozilla@glandium.org>"
-criteria = "safe-to-deploy"
-delta = "0.5.9 -> 0.5.10"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.toml]]
-who = "Mike Hommey <mh+mozilla@glandium.org>"
-criteria = "safe-to-deploy"
-delta = "0.5.10 -> 0.5.11"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
 [[audits.mozilla.audits.toml_datetime]]
 who = "Jan-Erik Rediger <jrediger@mozilla.com>"
 criteria = "safe-to-deploy"
@@ -5337,69 +4323,6 @@ who = "Nika Layzell <nika@thelayzells.com>"
 criteria = "safe-to-deploy"
 delta = "0.2.1 -> 0.2.2"
 aggregated-from = "https://raw.githubusercontent.com/mozilla/cargo-vet/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.web-time]]
-who = "Alex Franchuk <afranchuk@mozilla.com>"
-criteria = "safe-to-deploy"
-version = "1.1.0"
-notes = "Reasonable dependencies, unsafe code denied. The only use of std is to forward std::time when used on non-wasm targets and to reuse a few std::time things that are still applicable."
-aggregated-from = "https://raw.githubusercontent.com/mozilla/cargo-vet/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.wgpu-types]]
-who = "Dzmitry Malyshau <kvark@fastmail.com>"
-criteria = "safe-to-deploy"
-version = "0.12.0"
-notes = """
-This crate, up through the indicated version, was written or reviewed
-by Dzmitry Malyshau while he was a Mozilla employee. Dzmitry left
-Mozilla at the beginning of February 2022. This audit statement was
-collected by Jim Blandy, a Mozilla employee, over email in July 2022:
-Dzmitry was shown, and agreed to, the 'safe-to-deploy' text.
-"""
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.wgpu-types]]
-who = "Jim Blandy <jimb@mozilla.com>"
-criteria = "safe-to-deploy"
-delta = "0.12.0 -> 0.13.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.wgpu-types]]
-who = "Jim Blandy <jimb@red-bean.com>"
-criteria = "safe-to-deploy"
-delta = "0.13.0 -> 0.14.0"
-notes = "Audit by Erich Gubler, Jim Blandy, Nicolas Silva, and Teodor Tanasoaia."
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.wgpu-types]]
-who = "Nicolas Silva <nical@fastmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.14.0 -> 0.15.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.wgpu-types]]
-who = "Nicolas Silva <nical@fastmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.15.0 -> 0.16.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.wgpu-types]]
-who = "Nicolas Silva <nical@fastmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.16.0 -> 0.17.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.wgpu-types]]
-who = "Nicolas Silva <nical@fastmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.17.0 -> 0.18.0"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.wgpu-types]]
-who = "Erich Gubler <erichdongubler@gmail.com>"
-criteria = "safe-to-deploy"
-delta = "0.18.0 -> 0.19.2"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
 [[audits.mozilla.audits.writeable]]
 who = "Makoto Kato <m_kato@ga2.so-net.ne.jp>"

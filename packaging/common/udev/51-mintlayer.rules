@@ -1,6 +1,6 @@
 # Mintlayer hardware wallet access rules (Ledger, Trezor).
 # Grants the active local session access to the device via systemd 'uaccess',
-# so node-gui / wallet-cli can talk to hardware wallets without root.
+# so wallet-cli and the other wallet tools can talk to hardware wallets without root.
 
 # Ledger (all devices, vendor id 2c97)
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2c97", MODE="0660", TAG+="uaccess"
