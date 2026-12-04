@@ -66,6 +66,7 @@ use wallet_types::{
     },
     signature_status::SignatureStatus,
     utxo_types::{UtxoState, UtxoType},
+    wallet_type::WalletControllerMode,
     with_locked::WithLocked,
 };
 
@@ -1506,7 +1507,12 @@ where
                 // PTX cannot put attacker-authored values onto the device: theft is already
                 // blocked on-chain by the sighash commitments, but a mismatch means the signed
                 // transaction is invalid regardless, so fail closed before signing.
-                cross_check_ptx_input_utxos(&self.rpc_client, &ptx).await?;
+                //
+                // A cold wallet has no node connection to verify against (its request file is
+                // the trust root), so the cross-check only applies to hot wallets.
+                if self.rpc_client.is_cold_wallet_node().await != WalletControllerMode::Cold {
+                    cross_check_ptx_input_utxos(&self.rpc_client, &ptx).await?;
+                }
                 ptx
             }
             TransactionToSign::Tx(tx) => {
@@ -1741,7 +1747,10 @@ where
 
 /// Cross-checks the UTXO payloads a caller attached to a partially signed
 /// transaction against the node's view before the transaction is handed to the
-/// signer. Account-command inputs carry no UTXO payload and are skipped.
+/// signer. Account-command inputs carry no UTXO payload and are skipped, as are
+/// inputs the node does not know: chained flows legitimately spend outputs of
+/// transactions that are not on-chain yet, and consensus rejects anything
+/// invalid at submission time.
 pub(crate) async fn cross_check_ptx_input_utxos<N: NodeInterface>(
     rpc_client: &N,
     ptx: &PartiallySignedTransaction,
@@ -1751,13 +1760,14 @@ pub(crate) async fn cross_check_ptx_input_utxos<N: NodeInterface>(
         let Some(outpoint) = input.utxo_outpoint().cloned() else {
             continue;
         };
-        let node_utxo = rpc_client
+        let Some(node_utxo) = rpc_client
             .get_utxo(outpoint.clone())
             .await
             .map_err(ControllerError::NodeCallError)?
-            .ok_or(ControllerError::WalletError(WalletError::CannotFindUtxo(
-                outpoint.clone(),
-            )))?;
+        else {
+            // Off-chain input: nothing on the node to compare against.
+            continue;
+        };
         ensure!(
             input_utxo.as_ref() == Some(&node_utxo),
             ControllerError::WalletError(WalletError::PartiallySignedTransactionUtxoMismatch(

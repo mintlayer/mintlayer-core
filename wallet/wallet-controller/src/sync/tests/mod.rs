@@ -883,18 +883,18 @@ mod sign_raw_cross_check {
     }
 
     #[tokio::test]
-    async fn cross_check_fails_when_the_node_does_not_know_the_utxo() {
+    async fn cross_check_ignores_inputs_unknown_to_the_node() {
         let mut rng = make_seedable_rng(Seed::from_entropy());
         let node = MockNode::new(&mut rng);
         let genesis_id = node.tf.lock().unwrap().chainstate.get_chain_config().genesis_block_id();
-        let (ptx, _output, outpoint) = make_ptx(genesis_id);
+        // The node knows no UTXOs: chained flows legitimately spend outputs of
+        // transactions that are not on-chain yet, so an unknown input must not
+        // block signing (consensus rejects anything invalid at submission).
+        let (ptx, _output, _outpoint) = make_ptx(genesis_id);
 
-        assert!(matches!(
-            crate::synced_controller::cross_check_ptx_input_utxos(&node, &ptx).await,
-            Err(crate::ControllerError::WalletError(
-                WalletError::CannotFindUtxo(missing)
-            )) if missing == outpoint
-        ));
+        crate::synced_controller::cross_check_ptx_input_utxos(&node, &ptx)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
