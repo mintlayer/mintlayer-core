@@ -535,8 +535,17 @@ mod tests {
             account_pubkey,
         );
         leaf_chain.usage_state.increment_up_to_last_issued(U31::from_u32(10).unwrap());
+        leaf_chain
+            .usage_state
+            .increment_up_to_last_used(U31::from_u32(20).unwrap());
 
         let new_idx = U31::from_u32(20).unwrap();
         leaf_chain.check_issued_lookahead(new_idx, u32::MAX).unwrap();
+
+        // Beyond last_used + lookahead the issuance check must fail.
+        assert!(matches!(
+            leaf_chain.check_issued_lookahead(U31::from_u32(25).unwrap(), 4),
+            Err(KeyChainError::LookAheadExceeded)
+        ));
     }
 }
