@@ -746,7 +746,12 @@ fn chain_total_supply(chain_config: &ChainConfig) -> Option<Amount> {
                     TxOutput::Transfer(value, _)
                     | TxOutput::LockThenTransfer(value, _, _)
                     | TxOutput::Htlc(value, _)
-                    | TxOutput::Burn(value) => value.coin_amount(),
+                    | TxOutput::Burn(value) => {
+                        // Token values carry no coin supply; treating them as
+                        // zero keeps a token-bearing genesis from aborting the
+                        // supply fold (IssueNft/IssueFungibleToken do the same).
+                        Some(value.coin_amount().unwrap_or(Amount::ZERO))
+                    }
                     TxOutput::CreateStakePool(_, pool_data) => Some(pool_data.pledge()),
                     TxOutput::DelegateStaking(amount, _) => Some(*amount),
                     TxOutput::ProduceBlockFromStake(_, _)
@@ -3621,6 +3626,14 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                             block_height,
                         )
                         .await?;
+                        // While the contract is open the tokens are held by the
+                        // HTLC, not by any address — mirror the spend arm, which
+                        // clears the owner when the contract is consumed.
+                        if amount > &Amount::ZERO {
+                            db_tx
+                                .set_nft_token_owner(*token_id, block_height, None)
+                                .await?;
+                        }
                     }
                 }
 
