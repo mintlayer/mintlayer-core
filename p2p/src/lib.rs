@@ -377,7 +377,9 @@ pub fn make_p2p<S: PeerDbStorage + 'static>(
     let max_stalling_tolerance = p2p_config
         .sync_stalling_timeout
         .checked_add(Duration::from_secs(1))
-        .unwrap_or(Duration::MAX);
+        .ok_or_else(|| {
+            P2pError::InvalidConfigurationValue("Sync stalling timeout overflow".to_owned())
+        })?;
     ensure!(
         effective_max_clock_diff <= max_stalling_tolerance,
         P2pError::InvalidConfigurationValue(

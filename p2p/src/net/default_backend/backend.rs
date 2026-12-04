@@ -758,9 +758,16 @@ where
         match ip {
             std::net::IpAddr::V4(v4) => Some(PendingLimitKey::V4(v4)),
             std::net::IpAddr::V6(v6) => {
-                let mut prefix = [0u8; 8];
-                prefix.copy_from_slice(&v6.octets()[..8]);
-                Some(PendingLimitKey::V6Prefix(prefix))
+                // IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) share the same first
+                // 8 bytes; unwrap them so dual-stack listeners key each IPv4 peer
+                // individually instead of collapsing all of them into one prefix.
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    Some(PendingLimitKey::V4(v4))
+                } else {
+                    let mut prefix = [0u8; 8];
+                    prefix.copy_from_slice(&v6.octets()[..8]);
+                    Some(PendingLimitKey::V6Prefix(prefix))
+                }
             }
         }
     }
