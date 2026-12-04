@@ -599,10 +599,23 @@ impl ApiServerInMemoryStorage {
         pool_id: PoolId,
         max_rows: u32,
     ) -> Result<BTreeMap<DelegationId, Delegation>, ApiServerStorageError> {
-        Ok(self
-            .get_pool_delegations_at_or_below_height(pool_id, None)?
+        // Match the postgres backend, which truncates in the bech32 text order of
+        // the delegation address: rank the candidates the same way before taking
+        // the first `max_rows`, so both backends return the same subset.
+        let mut ranked: Vec<(String, DelegationId, Delegation)> = Vec::new();
+        for (delegation_id, delegation) in
+            self.get_pool_delegations_at_or_below_height(pool_id, None)?
+        {
+            let address = Address::new(&self.chain_config, delegation_id)
+                .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
+            ranked.push((address.into_string(), delegation_id, delegation));
+        }
+        ranked.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
+
+        Ok(ranked
             .into_iter()
             .take(max_rows as usize)
+            .map(|(_, delegation_id, delegation)| (delegation_id, delegation))
             .collect())
     }
 
