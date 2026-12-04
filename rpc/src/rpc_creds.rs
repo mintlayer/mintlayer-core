@@ -64,7 +64,12 @@ fn write_file_atomically(path: &Path, data: &str) -> Result<(), std::io::Error> 
         return Err(e);
     }
 
-    std::fs::rename(path_tmp, path)
+    if let Err(e) = std::fs::rename(&path_tmp, path) {
+        let _ = std::fs::remove_file(&path_tmp);
+        return Err(e);
+    }
+
+    Ok(())
 }
 
 #[derive(thiserror::Error, Debug)]
