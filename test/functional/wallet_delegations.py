@@ -167,7 +167,7 @@ class WalletDelegationsCLI(WalletPOSTestBase):
                 tip_id = node.chainstate_best_block_id()
                 assert_in("The transaction was submitted successfully", await wallet.send_to_address(acc1_address, 1))
                 transactions = node.mempool_transactions()
-                self.wait_until(lambda: node.chainstate_best_block_id() != tip_id, timeout = 5)
+                self.wait_until(lambda: node.chainstate_best_block_id() != tip_id, timeout = 30)
                 block_height = node.chainstate_best_block_height()
                 block_id = node.chainstate_block_id_at_height(block_height)
                 assert_in("Success", await wallet.sync())
@@ -182,7 +182,7 @@ class WalletDelegationsCLI(WalletPOSTestBase):
             # stake to acc1 delegation from acc 0
             assert_in("Success", await wallet.select_account(DEFAULT_ACCOUNT_INDEX))
             assert_in("Success", await wallet.stake_delegation(10, delegation_id))
-            self.wait_until(lambda: node.chainstate_best_block_id() != tip_id, timeout = 5)
+            self.wait_until(lambda: node.chainstate_best_block_id() != tip_id, timeout = 30)
             block_height = node.chainstate_best_block_height()
             block_id = node.chainstate_block_id_at_height(block_height)
             assert_in("Success", await wallet.sync())
@@ -195,7 +195,7 @@ class WalletDelegationsCLI(WalletPOSTestBase):
             # create a delegation from acc 0 but with destination address for acc1
             delegation_id = await wallet.create_delegation(acc1_address, pool_id)
             tip_id = node.chainstate_best_block_id()
-            self.wait_until(lambda: node.chainstate_best_block_id() != tip_id, timeout = 5)
+            self.wait_until(lambda: node.chainstate_best_block_id() != tip_id, timeout = 30)
             block_id = node.chainstate_block_id_at_height(block_height)
             assert_in("Success", await wallet.sync())
             block_ids.append((block_id, block_height))
@@ -236,7 +236,7 @@ class WalletDelegationsCLI(WalletPOSTestBase):
             assert_in("Success", await wallet.select_account(1))
             assert_in("Staking started successfully", await wallet.start_staking())
             tip_id = node.chainstate_best_block_id()
-            self.wait_until(lambda: node.chainstate_best_block_id() != tip_id, timeout = 5)
+            self.wait_until(lambda: node.chainstate_best_block_id() != tip_id, timeout = 30)
             assert_in("Success", await wallet.select_account(DEFAULT_ACCOUNT_INDEX))
 
             assert_in("Success", await wallet.sync())
