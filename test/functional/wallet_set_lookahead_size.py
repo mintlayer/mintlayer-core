@@ -140,7 +140,13 @@ class WalletSubmitTransaction(BitcoinTestFramework):
             assert_in("Success", await wallet.sync())
             assert_in(f"Coins amount: {coins_to_send}", await wallet.get_balance())
 
-            assert_in("Lookahead size cannot be 0", await wallet.set_lookahead_size(0, False))
+            assert_in(
+                "Lookahead size must be between 1 and", await wallet.set_lookahead_size(0, False)
+            )
+            assert_in(
+                "Lookahead size must be between 1 and",
+                await wallet.set_lookahead_size(10_001, False),
+            )
 
 
 
