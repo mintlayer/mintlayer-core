@@ -142,7 +142,7 @@ impl EmissionScheduleTabular {
         for (end_block, new_subsidy) in &self.periods {
             let n_blocks = u64::from(*end_block)
                 .checked_sub(u64::from(start_block))
-                .ok_or(ParseEmissionTableError::SubsidyOverflow)?;
+                .ok_or(ParseEmissionTableError::NonMonotonicPeriods(*end_block))?;
             let cur_period = (prev_subsidy * u128::from(n_blocks))
                 .ok_or(ParseEmissionTableError::SubsidyOverflow)?;
             supply = (supply + cur_period).ok_or(ParseEmissionTableError::SubsidyOverflow)?;
@@ -219,6 +219,8 @@ pub enum ParseEmissionTableError {
     Subsidy(usize, <CoinUnit as FromStr>::Err),
     #[error("Block height for period {0} malformed: {1}")]
     BlockHeight(usize, <BlockHeight as FromStr>::Err),
+    #[error("Emission schedule periods are not monotonically increasing at height {0}")]
+    NonMonotonicPeriods(BlockHeight),
     #[error("Emission schedule subsidy overflow")]
     SubsidyOverflow,
 }

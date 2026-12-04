@@ -272,7 +272,13 @@ impl<M> Mempool<M> {
         max_count: usize,
     ) -> Result<Vec<SignedTransaction>, crate::rpc::MempoolRpcError> {
         match &self.0 {
-            MempoolState::InIbd(_) => Ok(Vec::new()),
+            // The pool is empty during IBD, so any supplied cursor is necessarily
+            // stale — report it per the documented contract instead of returning
+            // a silently empty page.
+            MempoolState::InIbd(_) => match after {
+                Some(tx_id) => Err(crate::rpc::MempoolRpcError::CursorExpired { tx_id: *tx_id }),
+                None => Ok(Vec::new()),
+            },
             MempoolState::AfterIbd(state) => state.tx_pool.get_in_insertion_order(after, max_count),
         }
     }

@@ -46,6 +46,12 @@ use utils::shallow_clone::ShallowClone;
 // are separately bounded by the RPC client request timeout.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(150);
 
+// SHUTDOWN_TIMEOUT must always exceed the signer's device operation timeout, or
+// shutdown cuts off in-flight hardware wallet work (see the comment above).
+const _: () = assert!(
+    SHUTDOWN_TIMEOUT.as_secs() > wallet::signer::trezor_signer::DEVICE_OPERATION_TIMEOUT.as_secs()
+);
+
 #[derive(thiserror::Error, Debug)]
 pub enum StartupError<N: NodeInterface> {
     #[error(transparent)]

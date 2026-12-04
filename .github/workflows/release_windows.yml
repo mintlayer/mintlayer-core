@@ -37,6 +37,7 @@ jobs:
       with:
         submodules: recursive
         fetch-depth: 0  # git describe needs history for the dispatch fallback version
+        persist-credentials: false
         persist-credentials: false  # the checkout is only built, never pushed
 
     - name: Extract version from tag

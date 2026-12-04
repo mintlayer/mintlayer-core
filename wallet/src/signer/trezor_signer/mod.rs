@@ -120,7 +120,7 @@ const REQUIRED_FIRMWARE_MAJOR_VERSION: u32 = 1;
 /// The longest wait for a device operation before it is abandoned with an error.
 /// Deliberately generous: an operation that requires user interaction with the
 /// device is slow even when everything works.
-const DEVICE_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEVICE_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FoundDevice {

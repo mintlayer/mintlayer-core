@@ -197,10 +197,17 @@ impl AuthorityImpl {
     }
 
     fn create_records(&self, rng: &mut impl Rng) -> Option<BTreeMap<RrKey, Arc<RecordSet>>> {
-        let new_serial = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as u32;
+        // A clock error would otherwise reset the serial to 0, which secondaries
+        // read as a zone rollback; keep serving the previous serial instead.
+        let new_serial = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(elapsed) => elapsed.as_secs() as u32,
+            Err(_) => {
+                log::warn!(
+                    "System clock is before the unix epoch; keeping the previous DNS serial"
+                );
+                return None;
+            }
+        };
         let old_serial = self.serial.swap(new_serial);
         if old_serial == new_serial {
             return None;

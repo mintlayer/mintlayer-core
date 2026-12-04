@@ -186,7 +186,7 @@ impl WillDisconnectMessage {
     /// purpose is to carry a short human-readable note (see `DisconnectionReason`, whose
     /// representations are all far shorter than this bound), so a longer reason is treated
     /// as a protocol abuse: it accrues a ban score (see
-    /// `PeerManager::handle_will_disconnect_messgae` and the outbound handshake handler in
+    /// `PeerManager::handle_will_disconnect_message` and the outbound handshake handler in
     /// `net/default_backend/peer/handshake_handler.rs`) and is truncated for logging.
     pub const REASON_MAX_CHARS: usize = 200;
 

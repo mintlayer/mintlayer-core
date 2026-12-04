@@ -29,6 +29,15 @@ use blockprod::rpc::BlockProductionRpcServer;
 use chainstate::{ChainstateError, InitializationError, rpc::ChainstateRpcServer};
 use chainstate_launcher::{ChainConfig, StorageBackendConfig};
 use common::chain::config::{ChainType, assert_no_ignore_consensus_in_chain_config};
+
+const RECKLESS_MODE_WARNING_BODY: &str = concat!(
+    "a system crash while the initial block download is in progress can ",
+    "corrupt the chainstate db (the corruption may not be detectable by the ",
+    "db engine), in which case the db must be deleted and the node re-synced; ",
+    "also note that the db stays unsynced for the whole duration of the ",
+    "initial block download, so a slow or attacker-delayed sync extends the ",
+    "at-risk window"
+);
 use logging::log;
 use mempool::{MempoolInit, rpc::MempoolRpcServer};
 use p2p::{error::P2pError, rpc::P2pRpcServer};
@@ -103,27 +112,16 @@ async fn initialize(
     let mut chainstate_config = node_config.chainstate.clone().unwrap_or_default();
     match chainstate_config.chainstate_config.enable_db_reckless_mode_in_ibd {
         None => {
-            log::warn!(concat!(
-                "db reckless mode is enabled by default during IBD (db sync disabled): ",
-                "a system crash while the initial block download is in progress can ",
-                "corrupt the chainstate db (the corruption may not be detectable by the ",
-                "db engine), in which case the db must be deleted and the node re-synced; ",
-                "also note that the db stays unsynced for the whole duration of the ",
-                "initial block download, so a slow or attacker-delayed sync extends the ",
-                "at-risk window; set --enable-db-reckless-mode-in-ibd=false to opt out"
-            ));
+            log::warn!(
+                "db reckless mode is enabled by default during IBD (db sync disabled): {RECKLESS_MODE_WARNING_BODY}; \
+                 set --enable-db-reckless-mode-in-ibd=false to opt out"
+            );
             chainstate_config.chainstate_config.enable_db_reckless_mode_in_ibd = Some(true);
         }
         Some(true) => {
-            log::warn!(concat!(
-                "db reckless mode is explicitly enabled during IBD (db sync disabled): ",
-                "a system crash while the initial block download is in progress can ",
-                "corrupt the chainstate db (the corruption may not be detectable by the ",
-                "db engine), in which case the db must be deleted and the node re-synced; ",
-                "also note that the db stays unsynced for the whole duration of the ",
-                "initial block download, so a slow or attacker-delayed sync extends the ",
-                "at-risk window"
-            ));
+            log::warn!(
+                "db reckless mode is explicitly enabled during IBD (db sync disabled): {RECKLESS_MODE_WARNING_BODY}"
+            );
         }
         Some(false) => {}
     }

@@ -96,11 +96,12 @@ impl OrphanBlocksPool {
     }
 
     pub fn add_block(&mut self, block: WithId<Block>) -> Result<(), Box<OrphanAddError>> {
+        let block_id = block.get_id();
         if self.max_orphans == 0 {
+            logging::log::debug!("Discarding orphan block {block_id}: orphan pool capacity is 0");
             return Ok(());
         }
         self.prune();
-        let block_id = block.get_id();
         if self.orphan_by_id.contains_key(&block_id) {
             return Err(Box::new(OrphanAddError::BlockAlreadyInOrphanList(
                 WithId::take(block),

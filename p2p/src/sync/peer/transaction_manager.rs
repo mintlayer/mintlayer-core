@@ -760,9 +760,8 @@ where
         self.check_tx_serving_budget_bucket(served_weight)?;
 
         if self.pending_tx_responses.len() >= MAX_PENDING_TX_RESPONSES
-            || (self.pending_tx_response_bytes > 0
-                && self.pending_tx_response_bytes.saturating_add(served_weight as usize)
-                    > MAX_PENDING_TX_RESPONSE_BYTES)
+            || self.pending_tx_response_bytes.saturating_add(served_weight as usize)
+                > MAX_PENDING_TX_RESPONSE_BYTES
         {
             return Err(P2pError::ProtocolError(ProtocolError::UnexpectedMessage(
                 "Too many pending transaction responses".to_owned(),

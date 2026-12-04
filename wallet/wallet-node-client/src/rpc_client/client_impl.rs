@@ -64,7 +64,7 @@ use super::{NodeRpcClient, NodeRpcError};
 fn is_cursor_expired_error(err: &RpcClientError) -> bool {
     match err {
         RpcClientError::Call(err_obj) => {
-            err_obj.message().contains(mempool::rpc::CURSOR_EXPIRED_ERROR_MSG)
+            err_obj.message().starts_with(mempool::rpc::CURSOR_EXPIRED_ERROR_MSG)
         }
         _ => false,
     }

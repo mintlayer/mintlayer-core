@@ -85,7 +85,14 @@ struct BrowserRequestPolicy {
 
 impl BrowserRequestPolicy {
     fn new(listener_addr: SocketAddr) -> Self {
-        let address_string = listener_addr.ip().to_string();
+        // Bracket IPv6 literals: a browser origin always brackets them, and an
+        // unbracketed string is not a valid origin authority.
+        let ip = listener_addr.ip();
+        let address_string = if ip.is_ipv6() {
+            format!("[{ip}]")
+        } else {
+            ip.to_string()
+        };
         let mut origins = vec![format!("http://{address_string}:{}", listener_addr.port())];
         // A loopback-bound server is reachable through the well-known loopback names
         // too, so those origins belong to this server as well.
@@ -134,6 +141,9 @@ impl BrowserRequestPolicy {
                 }
             }
             // In HTTP/2 the authority is carried by the URI instead of a Host header.
+            // If neither a Host header nor a URI authority is present the request
+            // passes; that path is only reachable for legacy HTTP/1.0 traffic,
+            // which relies on hyper requiring Host for HTTP/1.1.
             if !host_seen && let Some(uri_host) = uri_host {
                 let authority = match uri_port {
                     Some(port) => format!("{uri_host}:{port}"),
@@ -155,6 +165,9 @@ impl BrowserRequestPolicy {
                 }
             }
             // In HTTP/2 the authority is carried by the URI instead of a Host header.
+            // If neither a Host header nor a URI authority is present the request
+            // passes; that path is only reachable for legacy HTTP/1.0 traffic,
+            // which relies on hyper requiring Host for HTTP/1.1.
             if !host_seen && let Some(uri_host) = uri_host {
                 let authority = match uri_port {
                     Some(port) => format!("{uri_host}:{port}"),
@@ -182,7 +195,9 @@ impl BrowserRequestPolicy {
     }
 
     /// Whether the given `Host` header value (or URI authority) names this server:
-    /// a loopback host on the listening port.
+    /// a loopback host on the listening port. A portless Host (implying the default
+    /// port 80 rather than the listening port) is tolerated on purpose, for clients
+    /// that omit the port.
     fn host_allowed(&self, authority: &str) -> bool {
         match parse_authority(authority) {
             Some((host, port)) => {

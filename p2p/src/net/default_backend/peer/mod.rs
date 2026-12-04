@@ -322,9 +322,11 @@ where
                             .await
                             .is_err()
                         {
-                            // The writer task closes its command channel only after sending
-                            // its final event, so the event has already been buffered; handle
-                            // it just like the `writer_event_receiver` branch below does.
+                            // The writer task drops its command receiver before sending
+                            // its final event, so the event is not buffered yet; awaiting
+                            // it below blocks until it arrives (or yields `None` if the
+                            // writer panicked), just like the `writer_event_receiver`
+                            // branch below does.
                             log::debug!(
                                 "Socket writer task already closed when trying to send a message with tag {message_tag:?}"
                             );

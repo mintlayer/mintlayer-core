@@ -25,9 +25,9 @@ use thiserror::Error;
 pub enum CacheOperationError {
     #[error("Data cannot change on multiple levels of hierarchy")]
     DataChangedOnMultipleLevels,
-    #[error("read after data been modified")]
+    #[error("read after data has been modified")]
     ReadAfterModified,
-    #[error("read after data been erased")]
+    #[error("read after data has been erased")]
     ReadAfterErased,
 }
 

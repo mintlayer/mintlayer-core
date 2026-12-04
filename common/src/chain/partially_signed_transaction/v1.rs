@@ -268,6 +268,9 @@ impl PartiallySignedTransactionV1 {
     }
 
     pub fn into_signed_tx(self) -> Result<SignedTransaction, PartiallySignedTransactionError> {
+        // `all_signatures_available` already rejects `None` witnesses; the extra
+        // check keeps the invariant explicit so the flatten below can never
+        // silently shrink the witness list.
         if self.all_signatures_available() && !self.witnesses.iter().any(Option::is_none) {
             let witnesses = self.witnesses.into_iter().flatten().collect();
             Ok(SignedTransaction::new(self.tx, witnesses)

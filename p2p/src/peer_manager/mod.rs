@@ -1823,7 +1823,7 @@ where
                     self.handle_ping_response(peer_id, msg.nonce);
                 }
                 PeerManagerMessage::WillDisconnect(msg) => {
-                    self.handle_will_disconnect_messgae(peer_id, msg);
+                    self.handle_will_disconnect_message(peer_id, msg);
                 }
             },
             PeerManagerMessageExt::FirstSyncMessageReceived => {}
@@ -2018,7 +2018,7 @@ where
         }
     }
 
-    fn handle_will_disconnect_messgae(&mut self, peer_id: PeerId, msg: WillDisconnectMessage) {
+    fn handle_will_disconnect_message(&mut self, peer_id: PeerId, msg: WillDisconnectMessage) {
         // The reason is attacker-controlled and only bounded by the message size limit, so
         // a reason longer than the protocol bound is a protocol abuse that accrues a ban
         // score. This must happen while the peer is still connected, so that the score is

@@ -754,12 +754,18 @@ fn chain_total_supply(chain_config: &ChainConfig) -> Option<Amount> {
                     }
                     TxOutput::CreateStakePool(_, pool_data) => Some(pool_data.pledge()),
                     TxOutput::DelegateStaking(amount, _) => Some(*amount),
+                    // A created order mints its `give` amount into the order
+                    // account (takers pay the ask out of existing coins later),
+                    // so it counts toward the genesis coin supply.
+                    TxOutput::CreateOrder(order_data) => match order_data.give() {
+                        OutputValue::Coin(amount) => Some(*amount),
+                        OutputValue::TokenV0(_) | OutputValue::TokenV1(_, _) => Some(Amount::ZERO),
+                    },
                     TxOutput::ProduceBlockFromStake(_, _)
                     | TxOutput::CreateDelegationId(_, _)
                     | TxOutput::IssueFungibleToken(_)
                     | TxOutput::IssueNft(_, _, _)
-                    | TxOutput::DataDeposit(_)
-                    | TxOutput::CreateOrder(_) => Some(Amount::ZERO),
+                    | TxOutput::DataDeposit(_) => Some(Amount::ZERO),
                 };
                 sum + minted?
             })?;
@@ -979,11 +985,11 @@ impl BalanceAccumulator {
         db_tx: &mut T,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        // NFT ownership rows are keyed by (token_id, height) and last-write-wins, so within one
-        // block the winner would otherwise be whichever address the BTreeMap iteration reaches
-        // last. Apply spend-side (negative) deltas before receive-side (non-negative) deltas so
-        // a transfer ends on the receiver's balance write; a burn (decrease only) still ends on
-        // the zeroed row. Stable sort keeps the (address, token) order inside each pass.
+        // Apply spend-side (negative) deltas before receive-side (non-negative)
+        // deltas so the net per-address balance is applied once per pass; a burn
+        // (decrease only) still ends on the zeroed row. NFT ownership is not
+        // derived here — it is written explicitly in transaction-output order.
+        // Stable sort keeps the (address, token) order inside each pass.
         let mut address_deltas: Vec<_> =
             std::mem::take(&mut self.address_deltas).into_iter().collect();
         address_deltas.sort_by_key(|(_, delta)| *delta >= 0);
@@ -4748,10 +4754,9 @@ mod fee_alignment_tests {
             matches!(err, BlockchainStateError::TrustedBlockFeeOutOfRange { .. }),
             "unexpected error: {err:?}"
         );
-        // Note: the in-memory test backend persists the writes that happened
-        // before the rejection (its transactions have no drop-abort), unlike
-        // the postgres backend where dropping the transaction rolls the whole
-        // batch back; the rejection itself is what this test pins down.
+        // The batch was rolled back on both backends (the in-memory rw
+        // transaction aborts on drop, matching postgres); the rejection and the
+        // restored pre-batch state are what this test pins down.
     }
 
     /// A sane trusted fee is accepted and indexed exactly as supplied.
