@@ -61,6 +61,15 @@ pub trait NodeInterfaceError: std::fmt::Debug + std::fmt::Display + Send + Sync 
     fn is_node_rejection(&self) -> bool {
         false
     }
+
+    /// Return true if the error is the node's RPC rate limiter rejecting the
+    /// request *before* executing it (the JSON-RPC "server is busy" report).
+    /// Such calls are safe to retry: nothing was applied, and the wallet's
+    /// read-only sync traffic must tolerate a busy shared node instead of
+    /// failing the whole sync round.
+    fn is_server_busy(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, derive_more::Display)]

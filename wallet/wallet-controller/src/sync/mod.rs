@@ -23,7 +23,7 @@ use common::{
 };
 use crypto::key::hdkd::u31::U31;
 use logging::log;
-use node_comm::node_traits::NodeInterface;
+use node_comm::node_traits::{NodeInterface, NodeInterfaceError as _};
 use utils::{once_destructor::OnceDestructor, set_flag::SetFlag};
 use wallet::{
     Wallet, WalletResult, signer::SignerProvider, wallet::WalletSyncingState,
@@ -374,10 +374,14 @@ async fn fetch_next_blocks<T: NodeInterface>(
             .ok_or(FetchBlockError::BlockHeightOverflow(
                 current.common_block_height,
             ))?;
-    let blocks = rpc_client
-        .get_mainchain_blocks(next_height, block_to_fetch)
-        .await
-        .map_err(FetchBlockError::UnexpectedRpcError)?;
+    let blocks = with_busy_retry(|| async {
+        rpc_client
+            .get_mainchain_blocks(next_height, block_to_fetch)
+            .await
+            .map_err(FetchBlockError::UnexpectedRpcError)
+    })
+    .await?;
+
     match blocks.first() {
         Some(block) => utils::ensure!(
             *block.header().prev_block_id() == current.common_block_id,
@@ -471,10 +475,13 @@ async fn get_common_block_info<T: NodeInterface>(
         });
     }
 
-    let common_block_opt = rpc_client
-        .get_last_common_ancestor(wallet_block_id, node_block_id)
-        .await
-        .map_err(FetchBlockError::UnexpectedRpcError)?;
+    let common_block_opt = with_busy_retry(|| async {
+        rpc_client
+            .get_last_common_ancestor(wallet_block_id, node_block_id)
+            .await
+            .map_err(FetchBlockError::UnexpectedRpcError)
+    })
+    .await?;
 
     let (common_block_id, common_block_height) = match common_block_opt {
         // Common branch is found. The node-supplied ancestor must not be higher than the
@@ -510,3 +517,30 @@ async fn get_common_block_info<T: NodeInterface>(
 
 #[cfg(test)]
 mod tests;
+
+/// The node's RPC rate limiter rejects requests with the JSON-RPC "server is busy"
+/// error (-32009) *before* executing them, so a retry cannot double-apply anything.
+/// The reads here are idempotent; retry with a growing delay instead of failing the
+/// whole sync round on a transient bucket exhaustion (e.g. a slow runner bursting
+/// wallet-sync and test traffic through the same node).
+async fn with_busy_retry<T: NodeInterface, R, Fut, F>(mut fetch: F) -> Result<R, FetchBlockError<T>>
+where
+    Fut: std::future::Future<Output = Result<R, FetchBlockError<T>>>,
+    F: FnMut() -> Fut,
+{
+    const MAX_ATTEMPTS: u32 = 5;
+    let mut delay = std::time::Duration::from_millis(300);
+    for attempt in 1..=MAX_ATTEMPTS {
+        match fetch().await {
+            Err(FetchBlockError::UnexpectedRpcError(err)) if err.is_server_busy() => {
+                if attempt == MAX_ATTEMPTS {
+                    return Err(FetchBlockError::UnexpectedRpcError(err));
+                }
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+            other => return other,
+        }
+    }
+    unreachable!("the final attempt returns in the loop")
+}

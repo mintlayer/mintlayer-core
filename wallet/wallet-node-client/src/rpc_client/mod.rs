@@ -25,6 +25,10 @@ use rpc::{ClientError, ClientErrorExt as _, RpcAuthData, RpcWsClient, new_ws_cli
 
 use crate::node_traits::{NodeInterface, NodeInterfaceError};
 
+/// jsonrpsee's `ServerIsBusy` (-32009): the node's RPC rate limiter rejects
+/// over-limit requests with this code before executing them.
+const SERVER_IS_BUSY_CODE: i32 = -32009;
+
 /// jsonrpsee's `CALL_EXECUTION_FAILED_CODE` (-32000): the code the mintlayer
 /// RPC server reports for every application-level error (see
 /// `rpc::handle_result` in the rpc crate).
@@ -224,6 +228,17 @@ impl NodeInterfaceError for NodeRpcError {
             | NodeRpcError::ClientCreationError(_)
             | NodeRpcError::AddressError(_)
             | NodeRpcError::PerThousandParseError(_) => false,
+        }
+    }
+
+    fn is_server_busy(&self) -> bool {
+        // jsonrpsee's `ErrorCode::ServerIsBusy` (-32009), answered by the node's
+        // RPC rate limiter before the method executes.
+        match self {
+            NodeRpcError::ResponseError(rpc::ClientError::Call(err)) => {
+                err.code() == SERVER_IS_BUSY_CODE
+            }
+            _ => false,
         }
     }
 
