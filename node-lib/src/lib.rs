@@ -38,7 +38,7 @@ pub use options::{
     CLEAN_DATA_OPTION_LONG_NAME, Command, IMPORT_BOOTSTRAP_FILE_OPTION_LONG_NAME, Options,
     OptionsWithResolvedCommand, Redacted, RunOptions, TopLevelOptions,
 };
-pub use runner::{NodeSetupResult, NodeType, setup};
+pub use runner::{NodeSetupResult, setup};
 
 pub fn default_rpc_config(chain_config: &ChainConfig) -> RpcConfigFile {
     RpcConfigFile::with_run_options(

@@ -24,8 +24,7 @@ To run a mainnet or testnet node, you have the option to use pre-built binaries 
 
 You can see the full list of mintlayer executables by running `cargo run --bin`, assuming you have rust installed. Rust will list all the possible executables. The following are the most important:
 
-- `node-daemon`: The node software as a command line tool. This is the software that manages the blocks, p2p communication, and all the other important functions of the blockchain network. The `node-daemon` is at the center of all other executables, except for the GUI, which has an instance of the node included in it for simplicity.
-- `node-gui`: The graphical user interface of the node for people who are not as tech-savvy and just want to run a node using the simplest means possible. The GUI is almost always behind in development compared to other tools, but it contains what is necessary to run a node, stake, delegate, and do other important tasks. The GUI also contains the machinery to run a wallet and create one. You can open multiple wallets with the GUI.
+- `node-daemon`: The node software as a command line tool. This is the software that manages the blocks, p2p communication, and all the other important functions of the blockchain network. The `node-daemon` is at the center of all other executables.
 - `wallet-rpc-daemon`: A wallet that can be controlled remotely using RPC. This can be run as a service.
 - `wallet-cli`: A command line interface for the wallet. All the newest features and functionalities of the wallet are available in this wallet. The `wallet-cli` is extremely ubiquitous and can be run in many modes, including a self-contained wallet, a controller of an RPC wallet, as an RPC wallet itself, and also as a cold wallet for air-gapped storage of coins and assets.
 
@@ -37,7 +36,6 @@ You can:
 
 - Run node-daemon + wallet-cli to manage your coins, where wallet-cli owns your wallet file and manages your coins. wallet-cli itself can optionally act as an RPC server
 - Run node-daemon + wallet-rpc-daemon + wallet-cli, where both daemons will be services in your system, wallet-rpc-daemon will own your wallet (and start staking automatically for you), and wallet-cli will just be an easy interface for communicating with your wallet
-- Run only node-gui, where the GUI contains both the node and the wallet. This is a good option for non-techy users
 - Run node-daemon with the API server components ([see this readme](api-server/README.md)) without a wallet, to manage your application
 
 ### Preparations for compiling the source code
@@ -60,8 +58,8 @@ Additionally, independent of what is printed to the console, node's logs may als
 by default, on Linux they will appear inside `~/.mintlayer/mainnet/logs/` and `~/.mintlayer/testnet/logs/`
 and on Windows in `C:\Users\Username\AppData\Roaming\Mintlayer\mainnet\logs` and `C:\Users\Username\AppData\Roaming\Mintlayer\testnet\logs`
 (for mainnet and testnet respectively).
-This is controlled by the `--log-to-file` option (e.g. `--log-to-file true`), which is accepted by both node-daemon and node-gui.
-By default, its value is false for node-daemon and true for node-gui. The log files are rotated based on size, so older logs
+This is controlled by the `--log-to-file` option (e.g. `--log-to-file true`), which is accepted by node-daemon.
+By default, its value is false. The log files are rotated based on size, so older logs
 will be automatically deleted eventually. Also note that the log level used in this case is always `info`, regardless of the value of `RUST_LOG`.
 The location and format of the log file (`text` or `json`), the rotation limits and the extra fields added to every line can be
 configured with further options or in the `[logging]` section of `config.toml`; see the [node-daemon logging documentation](node-daemon/docs/README.md#logging).
@@ -103,10 +101,6 @@ Note: spaces don't matter, so these are aligned for readability
     ```sh
     cargo run --release --bin wallet-rpc-daemon -- testnet 2>&1 | tee ../wallet-cli.log
     ```
-- GUI:
-    ```sh
-    cargo run --release --bin node-gui          -- testnet 2>&1 | tee ../node-gui.log
-    ```
 
 For heavy debugging operation
 - Node daemon:
@@ -120,10 +114,6 @@ For heavy debugging operation
 - RPC Wallet:
     ```sh
     RUST_LOG=debug cargo run --bin wallet-rpc-daemon -- testnet 2>&1 | tee ../wallet-cli.log
-    ```
-- GUI:
-    ```sh
-    RUST_LOG=debug cargo run --bin node-gui          -- testnet 2>&1 | tee ../node-gui.log
     ```
 
 More complex log filtering is possible, e.g. you can filter out log lines produced by a certain crate or module, but this is out of scope of this document.

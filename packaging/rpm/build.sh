@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the mintlayer-node / mintlayer-node-gui RPM packages.
+# Build the mintlayer-node RPM package.
 #
 # Intended to run inside the pinned $FEDORA_IMAGE container (any host arch for x86_64;
 # for the aarch64 target no emulation is needed: rpmbuild only repackages the
@@ -8,8 +8,6 @@
 # Usage:
 #   build.sh --package node --rpmarch x86_64|aarch64 --version X.Y.Z \
 #            --binaries-dir DIR --out DIR
-#   build.sh --package gui --rpmarch x86_64|aarch64 --version X.Y.Z \
-#            --gui-binary PATH --repo-root DIR --out DIR
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,7 +19,6 @@ PACKAGE=""
 RPMARCH=""
 VERSION=""
 BINARIES_DIR=""
-GUI_BINARY=""
 OUT_DIR=""
 REPO_ROOT=""
 
@@ -31,12 +28,16 @@ while [ $# -gt 0 ]; do
         --rpmarch) RPMARCH="$2"; shift 2 ;;
         --version) VERSION="$2"; shift 2 ;;
         --binaries-dir) BINARIES_DIR="$2"; shift 2 ;;
-        --gui-binary) GUI_BINARY="$2"; shift 2 ;;
         --repo-root) REPO_ROOT="$2"; shift 2 ;;
         --out) OUT_DIR="$2"; shift 2 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
 done
+
+case "$PACKAGE" in
+    node) ;;
+    *) echo "invalid --package: $PACKAGE" >&2; exit 2 ;;
+esac
 
 [ -n "$PACKAGE" ] && [ -n "$RPMARCH" ] && [ -n "$VERSION" ] && [ -n "$OUT_DIR" ] ||
     { echo "missing required args (package/rpmarch/version/out)" >&2; exit 2; }
@@ -69,56 +70,40 @@ mkdir -p "$OUT_DIR"
 TOPDIR="$OUT_DIR/rpmbuild-$PACKAGE"
 rm -rf "$TOPDIR"
 mkdir -p "$TOPDIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS,BUILDROOT}
-mkdir -p "$TOPDIR/BUILDROOT/mintlayer-node-gui"
+mkdir -p "$TOPDIR/BUILDROOT/mintlayer-node"
 
 # ---------------------------------------------------------------------------
 # Assemble the payload (buildroot layout)
 # ---------------------------------------------------------------------------
-BR="$TOPDIR/BUILDROOT/mintlayer-node-gui"
+BR="$TOPDIR/BUILDROOT/mintlayer-node"
 mkdir -p "$BR/usr/bin"
 
-if [ "$PACKAGE" = node ]; then
-    [ -n "$BINARIES_DIR" ] || { echo "--binaries-dir required for node" >&2; exit 2; }
-    for bin in "${NODE_BINARIES[@]}"; do
-        install -m 0755 "$BINARIES_DIR/$bin" "$BR/usr/bin/mintlayer-$bin"
+[ -n "$BINARIES_DIR" ] || { echo "--binaries-dir required" >&2; exit 2; }
+for bin in "${NODE_BINARIES[@]}"; do
+    install -m 0755 "$BINARIES_DIR/$bin" "$BR/usr/bin/mintlayer-$bin"
+done
+
+mkdir -p "$BR/usr/lib/systemd/system"
+for unit in "$PKG_ROOT/common/systemd/"*.service; do
+    install -m 0644 "$unit" "$BR/usr/lib/systemd/system/"
+done
+install -D -m 0644 "$PKG_ROOT/common/sysusers/mintlayer.conf" \
+    "$BR/usr/lib/sysusers.d/mintlayer.conf"
+install -D -m 0644 "$PKG_ROOT/common/preset/90-mintlayer.preset" \
+    "$BR/usr/lib/systemd/system-preset/90-mintlayer.preset"
+install -D -m 0644 "$PKG_ROOT/common/udev/51-mintlayer.rules" \
+    "$BR/usr/lib/udev/rules.d/51-mintlayer.rules"
+
+for chain in mainnet testnet; do
+    for env in node.env wallet-rpc.env api-web-server.env \
+               api-blockchain-scanner.env dns-server.env; do
+        install -D -m 0644 "$PKG_ROOT/common/env/$env" \
+            "$BR/etc/mintlayer/$chain/$env"
     done
+done
 
-    mkdir -p "$BR/usr/lib/systemd/system"
-    for unit in "$PKG_ROOT/common/systemd/"*.service; do
-        install -m 0644 "$unit" "$BR/usr/lib/systemd/system/"
-    done
-    install -D -m 0644 "$PKG_ROOT/common/sysusers/mintlayer.conf" \
-        "$BR/usr/lib/sysusers.d/mintlayer.conf"
-    install -D -m 0644 "$PKG_ROOT/common/preset/90-mintlayer.preset" \
-        "$BR/usr/lib/systemd/system-preset/90-mintlayer.preset"
-    install -D -m 0644 "$PKG_ROOT/common/udev/51-mintlayer.rules" \
-        "$BR/usr/lib/udev/rules.d/51-mintlayer.rules"
-
-    for chain in mainnet testnet; do
-        for env in node.env wallet-rpc.env api-web-server.env \
-                   api-blockchain-scanner.env dns-server.env; do
-            install -D -m 0644 "$PKG_ROOT/common/env/$env" \
-                "$BR/etc/mintlayer/$chain/$env"
-        done
-    done
-
-    ARTIFACT="Mintlayer_Node_linux_${VERSION}_${RPMARCH}.rpm"
-    SPEC_IN="mintlayer-node.spec.in"
-else
-    [ -n "$GUI_BINARY" ] || { echo "--gui-binary required for gui" >&2; exit 2; }
-    install -m 0755 "$GUI_BINARY" "$BR/usr/bin/mintlayer-node-gui"
-    if [ -d "$OUT_DIR/assets/icons/usr" ]; then
-        # Pre-generated hicolor icon set (shared with the deb builder)
-        cp -r "$OUT_DIR/assets/icons/usr" "$BR/"
-    else
-        "$PKG_ROOT/make-icons.sh" "$REPO_ROOT/build-tools/assets/node-gui-icon_512.png" "$BR"
-    fi
-    install -D -m 0644 "$PKG_ROOT/common/applications/mintlayer-node-gui.desktop" \
-        "$BR/usr/share/applications/mintlayer-node-gui.desktop"
-
-    ARTIFACT="Mintlayer_Node_GUI_linux_${VERSION}_${RPMARCH}.rpm"
-    SPEC_IN="mintlayer-node-gui.spec.in"
-fi
+ARTIFACT="Mintlayer_Node_linux_${VERSION}_${RPMARCH}.rpm"
+SPEC_IN="mintlayer-node.spec.in"
 SPEC_NAME="${SPEC_IN%.spec.in}.spec"
 
 # ---------------------------------------------------------------------------
@@ -149,11 +134,7 @@ RUNNABLE=0
 gen_man "$BR" "$VERSION" "$RUNNABLE"
 
 # License file consumed by the %files %license entry
-if [ "$PACKAGE" = node ]; then
-    install -D -m 0644 "$REPO_ROOT/LICENSE" "$BR/usr/share/licenses/mintlayer-node/LICENSE"
-else
-    install -D -m 0644 "$REPO_ROOT/LICENSE" "$BR/usr/share/licenses/mintlayer-node-gui/LICENSE"
-fi
+install -D -m 0644 "$REPO_ROOT/LICENSE" "$BR/usr/share/licenses/mintlayer-node/LICENSE"
 
 # ---------------------------------------------------------------------------
 # Spec + sources into the rpmbuild layout

@@ -48,11 +48,6 @@ use crate::{
 const LOCK_FILE_NAME: &str = ".lock";
 const DEFAULT_LOG_FILE_NAME: &str = "mintlayer.log";
 
-pub enum NodeType {
-    NodeDaemon,
-    NodeGui,
-}
-
 pub enum NodeSetupResult {
     RunNode(Node),
     Bootstrap(Node, PathBuf),
@@ -70,7 +65,7 @@ impl Node {
         // The subsystems inherit the span that is current when the manager starts them, so the
         // manager itself has to run inside the enrichment root span. Entering the span on the
         // thread running the setup is not enough: this future may be polled on another thread,
-        // as it is in node-gui, where the setup runs on an executor thread.
+        // depending on how the executable drives the setup future.
         self.manager.main().instrument(logging::root_span()).await;
         drop(self.lock_file);
     }
@@ -375,7 +370,7 @@ fn collect_log_permission_fix_errors(
 ///
 /// `default_log_filter` is the stderr filter that applies when `RUST_LOG` is not set;
 /// `default_log_to_file` is whether the node logs to a file when neither the command line
-/// nor the config file says (node-gui passes `true`).
+/// nor the config file says.
 pub async fn setup(
     options: OptionsWithResolvedCommand,
     default_log_filter: &str,

@@ -2,7 +2,7 @@
 
 In order to use a Trezor device with Mintlayer, you'll have to:
 - Flash the device with custom firmware provided by Mintlayer.
-- Use one of the Mintlayer Core wallets - node-gui or wallet-cli. I.e. Trezor Suite won't be able to see your ML coins. Also, at this moment Mojito wallet doesn't support Trezor either, though there are plans to add the support in the future.
+- Use one of the Mintlayer Core wallets - wallet-cli. I.e. Trezor Suite won't be able to see your ML coins. Also, at this moment Mojito wallet doesn't support Trezor either, though there are plans to add the support in the future.
 
 Note: Core wallets still require you to create a wallet file on your computer. In this case though only public keys will be kept in the wallet file (unless you explicitly add a standalone private key to it). Also note that you have to create a separate wallet file for each device/passphrase combination.
 
@@ -221,7 +221,7 @@ there are two ways to enable them:
 * via Trezor Suite: go to "Settings" -> "Device" -> "Passphrase" and turn the "Use Passphrase wallets" switch on;
 * via `trezorctl`: run `nix-shell --run "uv run trezorctl set passphrase on"` in the firmware source directory.
 
-When passphrase wallets are enabled on the device, `node-gui` and `wallet-cli` will ask you for the passphrase
+When passphrase wallets are enabled on the device, `wallet-cli` will ask you for the passphrase
 whenever you create a new wallet or open/recover an existing one.
 
 [^1]: If you instead decide to build the firmware from source using the `Nix` approach,

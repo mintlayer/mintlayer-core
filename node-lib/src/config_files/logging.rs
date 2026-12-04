@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 pub struct LoggingConfigFile {
     /// Whether to log to a file.
     ///
-    /// By default, this is enabled for node-gui and disabled for node-daemon.
+    /// By default, this is disabled.
     pub log_to_file: Option<bool>,
 
     /// Path of the log file used when logging to a file is enabled.

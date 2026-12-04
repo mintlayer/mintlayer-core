@@ -1,10 +1,10 @@
 ## Mintlayer wallets
 
-The mintlayer wallet is a separate entity from the node. Even though the GUI (node-gui, the Graphical User Interface) program comes embedded with the wallet, this is done through programming abstractions, where programmatically, the node and wallet are completely separate entities. Due to this separation, the design is extremely flexible, to the point where it warrants an explanation on what modes it can be used with.
+The mintlayer wallet is a separate entity from the node. Even though some executables combine both, this is done through programming abstractions, where programmatically, the node and wallet are completely separate entities. Due to this separation, the design is extremely flexible, to the point where it warrants an explanation on what modes it can be used with.
 
 ### Assumptions
 
-We assume here that you already have a mintlayer node running as a daemon. If you're using the GUI, all the information about that is included in the GUI itself. There is no need to get into this. This tutorial is more for those who would like to automate services or deal with CLI (Command Line Interface) design for rented VPS and root servers, or maybe on a Raspberry Pi in their basement.
+We assume here that you already have a mintlayer node running as a daemon. Desktop node management continues in the Nexus wallet; this tutorial is more for those who would like to automate services or deal with CLI (Command Line Interface) design for rented VPS and root servers, or maybe on a Raspberry Pi in their basement.
 
 ### How are wallets stored?
 

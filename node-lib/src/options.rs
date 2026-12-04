@@ -44,7 +44,6 @@ use utils::{
 use utils_networking::IpOrSocketAddress;
 
 use crate::{
-    NodeType,
     checkpoints_from_file::read_checkpoints_from_csv_file,
     config_files::{NodeTypeConfigFile, StorageBackendConfigFile},
 };
@@ -58,8 +57,6 @@ pub const IMPORT_BOOTSTRAP_FILE_OPTION_LONG_NAME: &str = "import-bootstrap-file"
 pub const IMPORT_BOOTSTRAP_FILE_OPTION_ID: &str = "import_bootstrap_file";
 
 /// Mintlayer node executable
-// Note: this struct is shared between different node executables, namely, node-daemon and node-gui,
-// so the env vars for both of them will use the same infix; this is intended.
 #[derive(Parser, Debug, Clone)]
 #[clap(mut_args(clap_utils::env_adder("NODE")))]
 #[clap(author, version(app_version_with_git_info!().to_pretty_string()), about)]
@@ -73,21 +70,8 @@ pub struct Options {
 
 impl Options {
     /// Constructs an instance by parsing the given arguments.
-    pub fn from_args<A: Into<OsString> + Clone>(
-        args: impl IntoIterator<Item = A>,
-        node_type: NodeType,
-    ) -> Self {
-        // Here we do the same that `Parser::parse_from` does, but also hide the bootstrapping
-        // option for node-gui.
-
+    pub fn from_args<A: Into<OsString> + Clone>(args: impl IntoIterator<Item = A>) -> Self {
         let mut cmd = <Self as CommandFactory>::command();
-
-        match node_type {
-            NodeType::NodeDaemon => {}
-            NodeType::NodeGui => {
-                cmd = cmd.mut_arg(IMPORT_BOOTSTRAP_FILE_OPTION_ID, |arg| arg.hide(true));
-            }
-        }
 
         let mut matches = cmd.try_get_matches_from_mut(args).unwrap_or_else(|err| err.exit());
 
@@ -140,7 +124,7 @@ pub struct TopLevelOptions {
     /// The file will be rotated based on size.
     /// The log level used in this case doesn't depend on the RUST_LOG env variable and is always INFO.
     ///
-    /// By default, the option is enabled for node-gui and disabled for node-daemon.
+    /// By default, the option is disabled.
     ///
     /// Config file equivalent: `[logging] log_to_file`.
     #[clap(long, value_name = "true|false", action = clap::ArgAction::Set)]

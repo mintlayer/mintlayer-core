@@ -13,12 +13,8 @@ param (
     [string]$Installer,
 
     [Parameter(Mandatory = $true)]
-    [ValidateSet("Mintlayer Node", "Mintlayer Node GUI")]
+    [ValidateSet("Mintlayer Node")]
     [string]$AppName,
-
-    [Parameter(Mandatory = $true)]
-    [ValidateSet("node", "gui")]
-    [string]$Kind,
 
     [Parameter(Mandatory = $true)]
     [string]$Version
@@ -36,15 +32,11 @@ if (-not [Environment]::Is64BitProcess) {
 $InstallDir = Join-Path $env:ProgramFiles (Join-Path "Mintlayer" $AppName)
 $UninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Mintlayer $AppName"
 
-$Binaries = if ($Kind -eq "node") {
-    @(
-        "node-daemon", "wallet-rpc-daemon", "api-web-server",
-        "api-blockchain-scanner-daemon", "dns-server", "wallet-cli",
-        "wallet-address-generator"
-    )
-} else {
-    @("node-gui")
-}
+$Binaries = @(
+    "node-daemon", "wallet-rpc-daemon", "api-web-server",
+    "api-blockchain-scanner-daemon", "dns-server", "wallet-cli",
+    "wallet-address-generator"
+)
 
 function Assert-PathEntry {
     param ([bool]$ShouldExist)
@@ -96,11 +88,9 @@ if ($reg.DisplayVersion -ne $Version) {
 }
 Write-Host "  ok: files + registry (DisplayVersion $Version)"
 
-if ($Kind -eq "node") {
-    Write-Host "== machine PATH"
-    Assert-PathEntry -ShouldExist $true
-    Write-Host "  ok: PATH contains $InstallDir"
-}
+Write-Host "== machine PATH"
+Assert-PathEntry -ShouldExist $true
+Write-Host "  ok: PATH contains $InstallDir"
 
 Write-Host "== binaries answer --help"
 foreach ($bin in $Binaries) {
@@ -144,11 +134,7 @@ foreach ($bin in $Binaries) {
 if (Get-ItemProperty -Path $UninstKey -ErrorAction SilentlyContinue) {
     throw "uninstall registry key still present: $UninstKey"
 }
-if ($Kind -eq "node") {
-    Assert-PathEntry -ShouldExist $false
-    Write-Host "  ok: binaries, registry and PATH cleaned up"
-} else {
-    Write-Host "  ok: binaries and registry cleaned up"
-}
+Assert-PathEntry -ShouldExist $false
+Write-Host "  ok: binaries, registry and PATH cleaned up"
 
 Write-Host "smoke test passed for $AppName"

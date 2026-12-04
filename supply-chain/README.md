@@ -92,7 +92,6 @@ will be automatically removed by `cargo vet`, while `cargo vet --locked` will co
     | Alex Kladov | matklad | Former main developer of Rust Analyzer. Maintainer of `once_cell`. |
     | Zeeshan Ali Khan | zeenix | Long-time GNOME developer, maintainer of the `zbus` crate. |
     | Benjamin Fry | bluejekyll | Maintainer of `hickory-dns`. |
-    | Héctor Ramón Jiménez | hecrj | Maintainer of `iced`. |
     | Jack Wrenn | jswrenn | Maintains the `itertools` crate. One of the owners of the `zerocopy` crate. |
     | ? | gwenn | Maintainer of the widely-used `rusqlite` crate. |
     | Ashley Mannix | KodrAus | Maintains the `uuid` crate and some official rust-lang crates. Former member of Rust library team. |
