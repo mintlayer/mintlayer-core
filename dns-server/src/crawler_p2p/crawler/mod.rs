@@ -582,6 +582,16 @@ impl Crawler {
         let mut novel = Vec::new();
         let mut seen = BTreeSet::new();
         for address in incoming {
+            // Peer-supplied addresses are untrusted: drop private, loopback and
+            // other non-global-unicast targets before they can enter the table
+            // (the crawler would otherwise dial bogons fed by a hostile peer).
+            let globally_reachable = match address.as_peer_address() {
+                PeerAddress::Ip4(addr) => Ipv4Addr::from(addr.ip).is_global_unicast_ip(),
+                PeerAddress::Ip6(addr) => Ipv6Addr::from(addr.ip).is_global_unicast_ip(),
+            };
+            if !globally_reachable {
+                continue;
+            }
             if !self.addresses.contains_key(&address) && seen.insert(address) {
                 novel.push(address);
             }
