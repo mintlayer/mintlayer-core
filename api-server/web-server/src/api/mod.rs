@@ -237,9 +237,13 @@ fn parse_authority(value: &str) -> Option<(String, Option<u16>)> {
 }
 
 /// The loopback hosts a browser can use to reach an API bound to the loopback
-/// interface, compared without the port.
+/// interface, compared without the port: the `localhost` name plus every loopback
+/// IP literal (a server bound to `127.5.5.5` must still accept that exact Host).
 fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host == "localhost",
+    }
 }
 
 /// Rejects browser requests from origins the [`BrowserRequestPolicy`] does not allow.
