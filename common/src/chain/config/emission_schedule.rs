@@ -129,7 +129,12 @@ impl EmissionScheduleTabular {
         (tail_subsidy == CoinUnit::ZERO).then(|| self.schedule().amount_at(tail_block))
     }
 
-    /// Validate that computing the cumulative subsidy schedule across defined periods does not overflow.
+    /// Validate that the cumulative subsidy across the defined periods (plus one
+    /// block of the final-period tail) does not overflow.
+    ///
+    /// Note: this only bounds the tabulated periods. A nonzero tail subsidy keeps
+    /// issuance going indefinitely, so `final_supply()` can still return `None` at
+    /// extreme heights.
     pub fn validate(&self) -> Result<(), ParseEmissionTableError> {
         let mut supply = self.initial_supply;
         let mut prev_subsidy = self.initial_subsidy;

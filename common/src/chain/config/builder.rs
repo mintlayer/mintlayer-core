@@ -608,6 +608,9 @@ impl Builder {
 
     /// Initialize an emission schedule using a table
     pub fn emission_schedule_tabular(mut self, es: EmissionScheduleTabular) -> Self {
+        // Validate here so every construction path gets the same overflow and
+        // monotonicity guarantees as the chain-file parsing path.
+        es.validate().expect("invalid emission schedule table");
         self.emission_schedule = EmissionScheduleInit::Table(es);
         self
     }
