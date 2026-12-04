@@ -125,9 +125,6 @@ if [ "$PACKAGE" = node ]; then
     ARTIFACT="Mintlayer_Node_linux_${VERSION}_${ARCH}.pkg.tar.zst"
     PKG_NAME="mintlayer-node"
     PKGBUILD_IN="PKGBUILD-node.in"
-else
-    echo "invalid --package: $PACKAGE" >&2
-    exit 2
 fi
 
 # ---------------------------------------------------------------------------
