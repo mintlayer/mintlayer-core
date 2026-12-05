@@ -375,6 +375,7 @@ pub fn setup() -> TxPool<StoreMemoryUsageEstimator> {
         Default::default(),
         StoreMemoryUsageEstimator,
     )
+    .unwrap()
 }
 
 pub fn setup_with_min_tx_relay_fee_rate(fee_rate: FeeRate) -> TxPool<StoreMemoryUsageEstimator> {
@@ -392,6 +393,7 @@ pub fn setup_with_min_tx_relay_fee_rate(fee_rate: FeeRate) -> TxPool<StoreMemory
         Default::default(),
         StoreMemoryUsageEstimator,
     )
+    .unwrap()
 }
 
 pub fn setup_with_chainstate(
@@ -414,6 +416,7 @@ pub fn setup_with_chainstate_generic(
         clock,
         StoreMemoryUsageEstimator,
     )
+    .unwrap()
 }
 
 pub fn start_chainstate(chainstate: Box<dyn ChainstateInterface>) -> chainstate::ChainstateHandle {

@@ -2379,6 +2379,9 @@ pub enum WalletCommand {
 
     /// For each block height in the specified range, find timestamps where staking is/was possible
     /// for the given pool.
+    ///
+    /// The length of the height range, its distance from the chain tip and
+    /// `seconds_to_check_for_height` are capped; the call fails if the caps are exceeded.
     #[clap(name = "node-find-timestamps-for-staking")]
     #[clap(hide = true)]
     FindTimestampsForStaking {

@@ -102,9 +102,20 @@ impl SignatureHashableElement for SignatureHashableInputs<'_> {
 
         match mode.inputs_mode() {
             sighashtype::InputsMode::CommitWhoPays => {
+                let inputs_len = u32::try_from(self.inputs.len()).map_err(|_| {
+                    DestinationSigError::InvalidInputIndex(u32::MAX as usize, self.inputs.len())
+                })?;
+                let commitments_len =
+                    u32::try_from(self.input_commitments.len()).map_err(|_| {
+                        DestinationSigError::InvalidInputCommitmentsCountVsInputs(
+                            self.input_commitments.len(),
+                            self.inputs.len(),
+                        )
+                    })?;
+
                 {
                     // Commit inputs
-                    hash_encoded_to(&(self.inputs.len() as u32), stream);
+                    hash_encoded_to(&inputs_len, stream);
                     for input in self.inputs {
                         hash_encoded_to(&input, stream);
                     }
@@ -112,7 +123,7 @@ impl SignatureHashableElement for SignatureHashableInputs<'_> {
 
                 {
                     // Commit the extra commitments
-                    hash_encoded_to(&(self.input_commitments.len() as u32), stream);
+                    hash_encoded_to(&commitments_len, stream);
                     for input_commitment in self.input_commitments {
                         hash_encoded_to(&input_commitment, stream);
                     }

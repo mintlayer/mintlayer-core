@@ -33,8 +33,8 @@ impl<B: storage::SharedBackend> StoreTxRo<'_, B> {
     pub fn read_utxo_set(&self) -> crate::Result<BTreeMap<UtxoOutPoint, Utxo>> {
         self.0
             .get::<db::DBUtxo, _>()
-            .prefix_iter_decoded(&())
-            .map(Iterator::collect)
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()
             .map_err(crate::Error::from)
     }
 
@@ -44,32 +44,32 @@ impl<B: storage::SharedBackend> StoreTxRo<'_, B> {
         let pool_data = self
             .0
             .get::<db::DBAccountingPoolDataTip, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         let pool_balances = self
             .0
             .get::<db::DBAccountingPoolBalancesTip, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         let delegation_data = self
             .0
             .get::<db::DBAccountingDelegationDataTip, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         let delegation_balances = self
             .0
             .get::<db::DBAccountingDelegationBalancesTip, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         let pool_delegation_shares = self
             .0
             .get::<db::DBAccountingPoolDelegationSharesTip, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         Ok(pos_accounting::PoSAccountingData {
             pool_data,
@@ -88,32 +88,32 @@ impl<B: storage::SharedBackend> StoreTxRo<'_, B> {
         let pool_data = self
             .0
             .get::<db::DBAccountingPoolDataSealed, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         let pool_balances = self
             .0
             .get::<db::DBAccountingPoolBalancesSealed, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         let delegation_data = self
             .0
             .get::<db::DBAccountingDelegationDataSealed, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         let delegation_balances = self
             .0
             .get::<db::DBAccountingDelegationBalancesSealed, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         let pool_delegation_shares = self
             .0
             .get::<db::DBAccountingPoolDelegationSharesSealed, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         Ok(pos_accounting::PoSAccountingData {
             pool_data,
@@ -131,14 +131,14 @@ impl<B: storage::SharedBackend> StoreTxRo<'_, B> {
         let token_data = self
             .0
             .get::<db::DBTokensData, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         let circulating_supply = self
             .0
             .get::<db::DBTokensCirculatingSupply, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         Ok(tokens_accounting::TokensAccountingData {
             token_data,
@@ -153,20 +153,20 @@ impl<B: storage::SharedBackend> StoreTxRo<'_, B> {
         let order_data = self
             .0
             .get::<db::DBOrdersData, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         let ask_balances = self
             .0
             .get::<db::DBOrdersAskBalances, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         let give_balances = self
             .0
             .get::<db::DBOrdersGiveBalances, _>()
-            .prefix_iter_decoded(&())?
-            .collect::<BTreeMap<_, _>>();
+            .try_prefix_iter_decoded(&())?
+            .collect::<storage::Result<BTreeMap<_, _>>>()?;
 
         Ok(orders_accounting::OrdersAccountingData {
             order_data,

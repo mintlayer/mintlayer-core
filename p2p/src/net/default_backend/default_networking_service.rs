@@ -41,6 +41,17 @@ use super::{ConnectivityHandle, MessagingHandle, SyncingEventReceiver, backend::
 // not depend on its value.
 const PREFERRED_PROTOCOL_VERSION: SupportedProtocolVersion = SupportedProtocolVersion::V3;
 
+/// The capacity of the channel through which the frontends (the peer manager and the sync
+/// managers) send commands to the backend.
+///
+/// Together with the per-peer channels in `backend.rs` and `peer/mod.rs`, this bounds the
+/// amount of memory that can be consumed by the messages waiting to be sent to peers.
+/// The backend consumes commands continuously (its command handling never blocks), so the
+/// channel only absorbs short bursts of commands; the value is far above any realistic such
+/// burst, so hitting the limit effectively means the backend is malfunctioning and the
+/// senders report an error.
+const BACKEND_CMD_CHAN_BUF_SIZE: usize = 4096;
+
 // Some tests do need this value though in order to check the correct version selection.
 // So we make it available for them via a function with a test-specific name and under cfg(test).
 #[cfg(test)]
@@ -72,7 +83,7 @@ impl<T: TransportSocket> DefaultNetworkingService<T> {
         <Self as NetworkingService>::SyncingEventReceiver,
         JoinHandle<()>,
     )> {
-        let (cmd_sender, cmd_receiver) = mpsc::unbounded_channel();
+        let (cmd_sender, cmd_receiver) = mpsc::channel(BACKEND_CMD_CHAN_BUF_SIZE);
         let (conn_event_sender, conn_event_receiver) = mpsc::unbounded_channel();
         let (syncing_event_sender, syncing_event_receiver) = mpsc::unbounded_channel();
         let local_addresses = socket

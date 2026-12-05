@@ -96,7 +96,8 @@ impl<B: storage::SharedBackend> DnsServerStorageRead for DnsServerStoreTxRo<'_, 
 
     fn get_addresses(&self) -> crate::Result<Vec<(SocketAddress, AddressInfo)>> {
         let map = self.storage().get::<DBAddresses, _>();
-        let iter = map.prefix_iter_decoded(&())?.map(|(addr_str, info)| {
+        let iter = map.try_prefix_iter_decoded(&())?.map(|item| {
+            let (addr_str, info) = item?;
             let addr = addr_str.parse::<SocketAddress>().map_err(|err| {
                 DnsServerError::InvalidStorageState(format!(
                     "Error parsing address from {addr_str:?}: {err}"
@@ -109,13 +110,14 @@ impl<B: storage::SharedBackend> DnsServerStorageRead for DnsServerStoreTxRo<'_, 
 
     fn get_banned_addresses(&self) -> crate::Result<Vec<(BannableAddress, Time)>> {
         let map = self.storage().get::<DBBannedAddresses, _>();
-        let iter = map.prefix_iter_decoded(&())?.map(|(addr_str, dur)| {
+        let iter = map.try_prefix_iter_decoded(&())?.map(|item| {
+            let (addr_str, dur) = item?;
             let addr = addr_str.parse::<BannableAddress>().map_err(|err| {
                 DnsServerError::InvalidStorageState(format!(
                     "Error parsing address from {addr_str:?}: {err}"
                 ))
             })?;
-            Ok((addr, Time::from_duration_since_epoch(dur)))
+            crate::Result::Ok((addr, Time::from_duration_since_epoch(dur)))
         });
         itertools::process_results(iter, |iter| iter.collect::<Vec<_>>())
     }

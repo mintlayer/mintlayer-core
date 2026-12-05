@@ -150,6 +150,14 @@ impl std::str::FromStr for DecimalAmount {
         ensure!(chars.all(|c| c.is_ascii_digit()), ParseError::IllegalChar);
         ensure!(int_str.len() + frac_str.len() > 0, ParseError::NoDigits);
 
+        // The length check above budgets its extra two bytes for a "0."-style prefix, so a
+        // string that starts with the decimal point can carry a fractional part that does not
+        // fit into the u8 `decimals` field. Reject it explicitly instead of overflowing.
+        ensure!(
+            frac_str.len() <= u8::MAX as usize,
+            ParseError::StringTooLong
+        );
+
         let int: UnsignedIntType = empty_to_zero(int_str).parse()?;
         let frac: UnsignedIntType = empty_to_zero(frac_str).parse()?;
 
@@ -373,9 +381,24 @@ mod test {
     )]
     // 1 digit longer than the longest possible string.
     #[case(&("0.".to_owned() + &"0".repeat(255) + "1"), ParseError::StringTooLong)]
+    // A string that starts with the decimal point spends only one byte of the length
+    // budget on it, so a 256-digit fractional part fits the overall length gate but does
+    // not fit into the u8 decimals field. It must be rejected, not panic.
+    #[case(&(".".to_owned() + &"0".repeat(256)), ParseError::StringTooLong)]
+    #[case(&(".".to_owned() + &"1".repeat(256)), ParseError::StringTooLong)]
     fn parse_err(#[case] s: &str, #[case] expected_err: ParseError) {
         let err = s.parse::<DecimalAmount>().expect_err("parsing succeeded");
         assert_eq!(err, expected_err);
+    }
+
+    #[rstest::rstest]
+    // Boundary fractional lengths for strings that start with the decimal point: 255
+    // fractional digits (the longest that fits into u8) must parse, 256 must not (covered
+    // by the parse_err cases above).
+    #[case(&(".".to_owned() + &"0".repeat(254) + "1"), DecimalAmount::from_uint_decimal(1, 255))]
+    #[case(&(".".to_owned() + &"0".repeat(255)), DecimalAmount::from_uint_decimal(0, 255))]
+    fn parse_ok_leading_decimal_point(#[case] s: &str, #[case] amt: DecimalAmount) {
+        assert!(amt.is_same(&s.parse().expect("parsing failed")));
     }
 
     #[test]

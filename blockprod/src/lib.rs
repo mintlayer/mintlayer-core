@@ -41,7 +41,9 @@ use mempool::{MempoolHandle, tx_accumulator::TxAccumulatorError};
 use p2p::P2pHandle;
 use subsystem::error::CallError;
 
-pub use detail::timestamp_searcher::{TimestampSearchData, find_timestamps_for_staking};
+pub use detail::timestamp_searcher::{
+    TimestampSearchData, find_timestamps_for_staking, validate_timestamp_search_data,
+};
 
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum BlockProductionError {
@@ -87,6 +89,9 @@ pub enum BlockProductionError {
     #[error("Failed to decrypt generate-block input data: {0}")]
     E2eError(#[from] ephemeral_e2e::error::Error),
 
+    #[error("End-to-end encryption public key must not be the node's own public key")]
+    InvalidE2EPublicKey,
+
     #[error("Overflowed when calculating a block timestamp: {0} + {1}")]
     TimestampOverflow(BlockTimestamp, u64),
 
@@ -95,6 +100,15 @@ pub enum BlockProductionError {
 
     #[error("Wrong height range: {0}, {1}")]
     WrongHeightRange(BlockHeight, BlockHeight),
+
+    #[error("Timestamp search height range is too large: {0}..={1}")]
+    HeightRangeTooLarge(BlockHeight, BlockHeight),
+
+    #[error("Too many seconds to check for height: {0}")]
+    SecondsToCheckTooLarge(u64),
+
+    #[error("Unexpected height: {0}")]
+    UnexpectedHeight(BlockHeight),
 
     #[error("Block at height {0} doesn't exist")]
     NoBlockForHeight(BlockHeight),
@@ -130,6 +144,20 @@ pub enum BlockProductionError {
 
     #[error("Task exited prematurely")]
     TaskExitedPrematurely,
+
+    #[error("Data for sealed epoch {0} is missing")]
+    SealedEpochDataMissing(u64),
+
+    #[error(
+        "Timestamp of the block at height {0} ({2}) is not greater than the timestamp of the previous block ({1})"
+    )]
+    BlockTimestampNotAfterPrevious(BlockHeight, BlockTimestamp, BlockTimestamp),
+
+    #[error("Too many heights in the timestamp search data: {0}")]
+    TimestampSearchDataTooManyHeights(usize),
+
+    #[error("Timestamp search data covers too many seconds in total: {0}")]
+    TimestampSearchDataTooManySeconds(u64),
 }
 
 pub const RECOVERABLE_MEMPOOL_ERROR_MSG: &str = "Blockprod recoverable mempool error";

@@ -36,12 +36,20 @@ use utxo::UtxosView;
 
 // TODO: replace with trait_alias when stabilized
 pub trait TransactionVerifierMakerFn<C, S, U, A, T, O>:
-    Fn(S, C) -> TransactionVerifier<C, S, U, A, T, O>
+    Fn(S, C) -> Result<TransactionVerifier<C, S, U, A, T, O>, <S as utxo::UtxosStorageRead>::Error>
+where
+    S: utxo::UtxosStorageRead,
 {
 }
 
-impl<C, S, U, A, T, O, F> TransactionVerifierMakerFn<C, S, U, A, T, O> for F where
-    F: Fn(S, C) -> TransactionVerifier<C, S, U, A, T, O>
+impl<C, S, U, A, T, O, F> TransactionVerifierMakerFn<C, S, U, A, T, O> for F
+where
+    S: utxo::UtxosStorageRead,
+    F: Fn(
+        S,
+        C,
+    )
+        -> Result<TransactionVerifier<C, S, U, A, T, O>, <S as utxo::UtxosStorageRead>::Error>,
 {
 }
 
@@ -80,6 +88,7 @@ pub trait TransactionVerificationStrategy: Sized + Send {
         T: TokensAccountingView,
         O: OrdersAccountingView,
         M: TransactionVerifierMakerFn<C, S, U, A, T, O>,
+        ConnectTransactionError: From<<S as utxo::UtxosStorageRead>::Error>,
         <S as utxo::UtxosStorageRead>::Error: From<U::Error>;
 
     /// Disconnect the transactions given by block and block_index,
@@ -103,5 +112,6 @@ pub trait TransactionVerificationStrategy: Sized + Send {
         T: TokensAccountingView,
         O: OrdersAccountingView,
         M: TransactionVerifierMakerFn<C, S, U, A, T, O>,
+        ConnectTransactionError: From<<S as utxo::UtxosStorageRead>::Error>,
         <S as utxo::UtxosStorageRead>::Error: From<U::Error>;
 }

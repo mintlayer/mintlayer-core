@@ -13,11 +13,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub use storage::error::Fatal;
+
 /// Blockchain storage error
 #[derive(Debug, Ord, PartialOrd, PartialEq, Eq, Clone, thiserror::Error)]
 pub enum Error {
     #[error("Storage error: {0}")]
     Storage(storage::error::Recoverable),
+    #[error("Fatal storage error: {0}")]
+    Fatal(Fatal),
 }
 
 impl Error {
@@ -28,13 +32,17 @@ impl Error {
                 E::TransactionFailed | E::TemporarilyUnavailable | E::MemMapFull => true,
                 E::DbInit | E::Io(_, _) => false,
             },
+            Error::Fatal(_) => false,
         }
     }
 }
 
 impl From<storage::Error> for Error {
     fn from(e: storage::Error) -> Self {
-        Error::Storage(e.recoverable())
+        match e {
+            storage::Error::Recoverable(err) => Error::Storage(err),
+            storage::Error::Fatal(err) => Error::Fatal(err),
+        }
     }
 }
 
@@ -46,3 +54,14 @@ impl From<std::convert::Infallible> for Error {
 
 /// Possibly failing result of blockchain storage query
 pub type Result<T> = core::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_fatal_storage_error_preserves_fatal_without_panicking() {
+        let err = Error::from(storage::Error::Fatal(Fatal::DatabaseCorrupted));
+        assert_eq!(err, Error::Fatal(Fatal::DatabaseCorrupted));
+    }
+}

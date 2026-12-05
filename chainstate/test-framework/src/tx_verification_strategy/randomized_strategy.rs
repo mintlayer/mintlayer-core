@@ -99,6 +99,7 @@ impl TransactionVerificationStrategy for RandomizedTransactionVerificationStrate
         T: TokensAccountingView,
         O: OrdersAccountingView,
         M: TransactionVerifierMakerFn<C, S, U, A, T, O>,
+        ConnectTransactionError: From<<S as utxo::UtxosStorageRead>::Error>,
         <S as utxo::UtxosStorageRead>::Error: From<U::Error>,
     {
         let (mut tx_verifier, dex_trades) = self
@@ -132,6 +133,7 @@ impl TransactionVerificationStrategy for RandomizedTransactionVerificationStrate
         T: TokensAccountingView,
         O: OrdersAccountingView,
         M: TransactionVerifierMakerFn<C, S, U, A, T, O>,
+        ConnectTransactionError: From<<S as utxo::UtxosStorageRead>::Error>,
         <S as utxo::UtxosStorageRead>::Error: From<U::Error>,
     {
         let mut tx_verifier =
@@ -162,9 +164,10 @@ impl RandomizedTransactionVerificationStrategy {
         T: TokensAccountingView,
         O: OrdersAccountingView,
         M: TransactionVerifierMakerFn<C, S, U, A, T, O>,
+        ConnectTransactionError: From<<S as utxo::UtxosStorageRead>::Error>,
         <S as utxo::UtxosStorageRead>::Error: From<U::Error>,
     {
-        let mut tx_verifier = tx_verifier_maker(storage_backend, chain_config.shallow_clone());
+        let mut tx_verifier = tx_verifier_maker(storage_backend, chain_config.shallow_clone())?;
 
         let mut total_fees = AccumulatedFee::new();
         let mut dex_trades = Vec::new();
@@ -186,7 +189,7 @@ impl RandomizedTransactionVerificationStrategy {
                 dex_trades.extend(derived.dex_trades);
 
                 flush_to_storage(&mut tx_verifier, derived.consumed)
-                    .map_err(ConnectTransactionError::from)?;
+                    .map_err(ConnectTransactionError::TransactionVerifierError)?;
                 tx_num = derived.next_tx_index;
             } else {
                 // connect transactable using current verifier
@@ -309,9 +312,10 @@ impl RandomizedTransactionVerificationStrategy {
         T: TokensAccountingView,
         O: OrdersAccountingView,
         M: TransactionVerifierMakerFn<C, S, U, A, T, O>,
+        ConnectTransactionError: From<<S as utxo::UtxosStorageRead>::Error>,
         <S as utxo::UtxosStorageRead>::Error: From<U::Error>,
     {
-        let mut tx_verifier = tx_verifier_maker(storage_backend, chain_config);
+        let mut tx_verifier = tx_verifier_maker(storage_backend, chain_config)?;
 
         tx_verifier.disconnect_block_reward(block).log_err()?;
 
@@ -323,7 +327,7 @@ impl RandomizedTransactionVerificationStrategy {
                     self.disconnect_with_derived(&tx_verifier, block, tx_num)?;
 
                 flush_to_storage(&mut tx_verifier, consumed_cache)
-                    .map_err(ConnectTransactionError::from)?;
+                    .map_err(ConnectTransactionError::TransactionVerifierError)?;
                 tx_num = new_tx_index;
             } else {
                 // disconnect transactable using current verifier

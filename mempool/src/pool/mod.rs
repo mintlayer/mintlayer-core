@@ -38,8 +38,8 @@ use crate::{
         make_tx_rejected_event,
     },
     tx_accumulator::{PackingStrategy, TransactionAccumulator},
-    tx_options::{TxOptions, TxTrustPolicy},
-    tx_origin::{RemoteTxOrigin, TxOrigin},
+    tx_options::{TrustedTrustPolicyUnsupported, TxOptions, TxTrustPolicy},
+    tx_origin::TxOrigin,
 };
 
 use p2p_types::peer_id::PeerId;
@@ -49,7 +49,7 @@ use self::{
     fee::Fee,
     memory_usage_estimator::MemoryUsageEstimator,
     orphans::{OrphanType, TxOrphanPool},
-    tx_pool::{TxAdditionOutcome, TxPool},
+    tx_pool::{ReorgTxOutcome, TxAdditionOutcome, TxPool},
 };
 
 pub use self::{
@@ -173,7 +173,7 @@ impl<M: MemoryUsageEstimator + ShallowClone> Mempool<M> {
                     chainstate_handle,
                     clock.clone(),
                     memory_usage_estimator,
-                );
+                )?;
                 tx_pool.set_max_size(*max_size)?;
 
                 *self = Self(MempoolState::AfterIbd(MempoolStateAfterIbd {
@@ -250,7 +250,7 @@ impl<M> Mempool<M> {
         match &mut self.0 {
             MempoolState::InIbd(_) => {}
             MempoolState::AfterIbd(state) => {
-                state.orphans.remove_by_origin(RemoteTxOrigin::new(peer_id));
+                state.orphans.remove_by_peer_id(peer_id);
                 state.work_queue.remove_peer(peer_id);
             }
         }
@@ -260,6 +260,26 @@ impl<M> Mempool<M> {
         match &self.0 {
             MempoolState::InIbd(_) => Vec::new(),
             MempoolState::AfterIbd(state) => state.tx_pool.get_all_in_insertion_order(),
+        }
+    }
+
+    /// Return up to `max_count` transactions in the insertion order, starting strictly
+    /// after `after` (from the beginning when `after` is `None`); see the
+    /// tx-pool method for the page and the cursor semantics.
+    pub fn get_in_insertion_order(
+        &self,
+        after: Option<&Id<Transaction>>,
+        max_count: usize,
+    ) -> Result<Vec<SignedTransaction>, crate::rpc::MempoolRpcError> {
+        match &self.0 {
+            // The pool is empty during IBD, so any supplied cursor is necessarily
+            // stale — report it per the documented contract instead of returning
+            // a silently empty page.
+            MempoolState::InIbd(_) => match after {
+                Some(tx_id) => Err(crate::rpc::MempoolRpcError::CursorExpired { tx_id: *tx_id }),
+                None => Ok(Vec::new()),
+            },
+            MempoolState::AfterIbd(state) => state.tx_pool.get_in_insertion_order(after, max_count),
         }
     }
 
@@ -339,10 +359,10 @@ impl<M: MemoryUsageEstimator> MempoolStateAfterIbd<M> {
     pub fn add_transaction(&mut self, transaction: TxEntry) -> Result<TxStatus, Error> {
         match transaction.options().trust_policy() {
             TxTrustPolicy::Trusted => {
-                log::warn!(concat!(
-                    "Trusted mempool processing policy not yet implemented, ",
-                    "transaction will go through all the standard checks",
-                ))
+                // The policy-check bypass this value describes was never implemented; reject
+                // it instead of silently applying the standard checks (which would hide the
+                // mismatch between the documented and the actual behavior).
+                return Err(TrustedTrustPolicyUnsupported.into());
             }
             TxTrustPolicy::Untrusted => (),
         }
@@ -540,11 +560,11 @@ impl<M: MemoryUsageEstimator + ShallowClone> Mempool<M> {
             }
             MempoolState::AfterIbd(state) => {
                 // The rebuild below may enqueue orphans for reprocessing (e.g. parked
-                // local-origin transactions whose parents have just been re-added from
-                // blocks). Pump a bounded number of work units afterwards so they don't
-                // have to wait for an external trigger, while keeping per-event
-                // processing latency bounded; the rest stays in the work queue for the
-                // round-based scheduler.
+                // orphans whose missing parents have just been mined into connected blocks
+                // or re-added from disconnected ones). Pump a bounded number of work units
+                // afterwards so they don't have to wait for an external trigger, while
+                // keeping per-event processing latency bounded; the rest stays in the work
+                // queue for the round-based scheduler.
                 const MAX_WORK_UNITS_PER_TIP: usize = 64;
 
                 log::debug!("New tip {block_id:x} at height {height} (AfterIbd)");
@@ -557,10 +577,22 @@ impl<M: MemoryUsageEstimator + ShallowClone> Mempool<M> {
                 );
 
                 state.tx_pool.reorg(block_id, height, |outcome, tx_pool| {
-                    match finalizer.finalize_tx(tx_pool, outcome) {
-                        Ok(status) => log::debug!("Transaction status after reorg: {status}"),
-                        Err(error) => {
-                            log::debug!("Transaction no longer validates after reorg: {error}")
+                    match outcome {
+                        ReorgTxOutcome::Addition(outcome) => {
+                            match finalizer.finalize_tx(tx_pool, outcome) {
+                                Ok(status) => {
+                                    log::debug!("Transaction status after reorg: {status}")
+                                }
+                                Err(error) => {
+                                    log::debug!(
+                                        "Transaction no longer validates after reorg: {error}"
+                                    )
+                                }
+                            }
+                        }
+                        ReorgTxOutcome::ConnectedTransaction(tx) => {
+                            // The children of mined transactions may have become promotable.
+                            finalizer.enqueue_children(&tx);
                         }
                     }
                 })?;
@@ -783,7 +815,9 @@ impl<'a> TxFinalizer<'a> {
         }
 
         // Keep any single remote peer from filling the shared orphan pool and starving other
-        // peers' orphans out of it. Outbound (node-selected) peers get a larger share. Same as
+        // peers' orphans out of it. Inbound connections from one IP address count as one peer
+        // here (their origins share one key), so opening fresh connections cannot multiply a
+        // peer's share of the pool. Outbound (node-selected) peers get a larger share. Same as
         // the local check above, resubmissions of already-parked transactions bypass the
         // capacity check so that they keep yielding the idempotent `InOrphanPoolDuplicate`
         // status instead of an error.

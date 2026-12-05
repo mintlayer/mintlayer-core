@@ -1,3 +1,11 @@
+# Caps the docker json-file log driver: the daemons write to stderr without bound,
+# so without these options the container logs grow until they fill the disk.
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 x-common: &ml-common
   volumes:
     - ./mintlayer-data:/home/mintlayer
@@ -11,6 +19,8 @@ services:
   node-daemon:
     <<: *ml-common
     image: $ML_DOCKERHUB_USERNAME/node-daemon:$ML_DOCKER_IMAGE_TAG
+    restart: unless-stopped
+    logging: *default-logging
     command: node-daemon mainnet
     environment:
       <<: *ml-common-env
@@ -43,6 +53,7 @@ services:
   api-postgres-db:
     image: postgres:$API_SERVER_POSTGRES_DOCKER_IMAGE_TAG
     restart: always
+    logging: *default-logging
     environment:
       POSTGRES_USER: $API_SERVER_POSTGRES_USER
       POSTGRES_PASSWORD: $API_SERVER_POSTGRES_PASSWORD
@@ -59,6 +70,8 @@ services:
   api-blockchain-scanner-daemon:
     <<: *ml-common
     image: $ML_DOCKERHUB_USERNAME/api-blockchain-scanner-daemon:$ML_DOCKER_IMAGE_TAG
+    restart: unless-stopped
+    logging: *default-logging
     command: api-blockchain-scanner-daemon
     depends_on:
       - api-postgres-db
@@ -77,6 +90,8 @@ services:
   api-web-server:
     <<: *ml-common
     image: $ML_DOCKERHUB_USERNAME/api-web-server:$ML_DOCKER_IMAGE_TAG
+    restart: unless-stopped
+    logging: *default-logging
     command: api-web-server
     depends_on:
       - api-postgres-db
@@ -100,6 +115,8 @@ services:
   wallet-rpc-daemon:
     <<: *ml-common
     image: $ML_DOCKERHUB_USERNAME/wallet-rpc-daemon:$ML_DOCKER_IMAGE_TAG
+    restart: unless-stopped
+    logging: *default-logging
     command: wallet-rpc-daemon mainnet
     depends_on:
       - node-daemon
@@ -121,6 +138,7 @@ services:
   wallet-cli:
     <<: *ml-common
     image: $ML_DOCKERHUB_USERNAME/wallet-cli:$ML_DOCKER_IMAGE_TAG
+    logging: *default-logging
     command: wallet-cli
     depends_on:
       - node-daemon

@@ -15,7 +15,7 @@
 
 pub mod error;
 
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use randomness::{CryptoRng, adapters::Rng08Adapter};
 use serialization::{Decode, DecodeAll, Encode};
@@ -58,15 +58,24 @@ impl EndToEndPrivateKey {
         }
     }
 
-    pub fn shared_secret(&self, other_public_key: &EndToEndPublicKey) -> SharedSecret {
-        assert!(
-            self.public_key() != *other_public_key,
-            "You can't share a secret with yourself. If you don't understand the implications, then please let someone else do this. You're not ready."
-        );
-
-        SharedSecret {
-            secret: self.key.diffie_hellman(&other_public_key.key).to_bytes(),
+    pub fn shared_secret(
+        &self,
+        other_public_key: &EndToEndPublicKey,
+    ) -> Result<SharedSecret, error::Error> {
+        if self.public_key() == *other_public_key {
+            return Err(error::Error::SelfSharedSecret);
         }
+
+        let shared_secret = self.key.diffie_hellman(&other_public_key.key);
+        // A low-order or identity peer key yields a known-constant shared secret; refuse
+        // non-contributory results so a degenerate key can never establish a usable channel.
+        if !shared_secret.was_contributory() {
+            return Err(error::Error::NonContributoryPeerKey);
+        }
+
+        Ok(SharedSecret {
+            secret: shared_secret.to_bytes(),
+        })
     }
 }
 
@@ -99,9 +108,17 @@ impl Decode for EndToEndPublicKey {
     }
 }
 
-#[derive(Zeroize, Clone, PartialEq, Eq, Debug)]
+#[derive(Zeroize, ZeroizeOnDrop, Clone, PartialEq, Eq)]
 pub struct SharedSecret {
     secret: [u8; 32],
+}
+
+impl std::fmt::Debug for SharedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep the key material out of the formatted output; this type can end up in
+        // log lines through derived Debug impls of larger structures.
+        f.write_str("SharedSecret(<redacted>)")
+    }
 }
 
 impl SharedSecret {
@@ -155,7 +172,7 @@ impl SharedSecret {
 mod tests {
     use rstest::rstest;
 
-    use randomness::RngExt as _;
+    use randomness::{RngExt as _, make_true_rng};
     use test_utils::random::{Seed, make_seedable_rng};
 
     use super::*;
@@ -170,8 +187,8 @@ mod tests {
         let private_key2 = EndToEndPrivateKey::new_from_rng(&mut rng);
         let public_key2 = private_key2.public_key();
 
-        let shared_secret1 = private_key1.shared_secret(&public_key2);
-        let shared_secret2 = private_key2.shared_secret(&public_key1);
+        let shared_secret1 = private_key1.shared_secret(&public_key2).unwrap();
+        let shared_secret2 = private_key2.shared_secret(&public_key1).unwrap();
         assert_eq!(shared_secret1, shared_secret2);
 
         // One can decrypt their own cipher texts
@@ -248,8 +265,8 @@ mod tests {
         let private_key2 = EndToEndPrivateKey::new_from_rng(&mut rng);
         let public_key2 = private_key2.public_key();
 
-        let shared_secret1 = private_key1.shared_secret(&public_key2);
-        let shared_secret2 = private_key2.shared_secret(&public_key1);
+        let shared_secret1 = private_key1.shared_secret(&public_key2).unwrap();
+        let shared_secret2 = private_key2.shared_secret(&public_key1).unwrap();
         assert_eq!(shared_secret1, shared_secret2);
 
         // One cannot decrypt others' tampered cipher texts
@@ -312,5 +329,45 @@ mod tests {
         let encoded = public_key.encode();
         let decoded = EndToEndPublicKey::decode(&mut encoded.as_slice()).unwrap();
         assert_eq!(public_key, decoded);
+    }
+
+    #[rstest]
+    #[trace]
+    #[case(Seed::from_entropy())]
+    fn non_contributory_peer_keys_are_rejected(#[case] seed: Seed) {
+        let mut rng = make_seedable_rng(seed);
+        let private_key = EndToEndPrivateKey::new_from_rng(&mut rng);
+
+        // The identity peer key maps every Diffie-Hellman computation to the
+        // all-zero output, i.e. the peer contributes nothing to the secret and
+        // the result must be refused instead of establishing a usable channel.
+        let identity_key = EndToEndPublicKey::decode(&mut [0u8; 32].as_slice()).unwrap();
+        assert_eq!(
+            private_key.shared_secret(&identity_key),
+            Err(error::Error::NonContributoryPeerKey)
+        );
+    }
+
+    #[test]
+    fn shared_secret_debug_hides_key_material() {
+        let mut rng = make_true_rng();
+        let private_key1 = EndToEndPrivateKey::new_from_rng(&mut rng);
+        let private_key2 = EndToEndPrivateKey::new_from_rng(&mut rng);
+
+        let shared_secret = private_key1.shared_secret(&private_key2.public_key()).unwrap();
+
+        assert_eq!(format!("{shared_secret:?}"), "SharedSecret(<redacted>)");
+    }
+
+    #[test]
+    fn shared_secret_with_self_returns_error() {
+        let mut rng = make_true_rng();
+        let private_key = EndToEndPrivateKey::new_from_rng(&mut rng);
+        let public_key = private_key.public_key();
+
+        assert_eq!(
+            private_key.shared_secret(&public_key),
+            Err(error::Error::SelfSharedSecret)
+        );
     }
 }

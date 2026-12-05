@@ -247,7 +247,8 @@ where
 {
     let mut rewrites = Vec::new();
     let mut drops = Vec::new();
-    for (key, encoded) in map.prefix_iter(&())? {
+    for entry in map.try_prefix_iter(&())? {
+        let (key, encoded) = entry?;
         match key_action(&key) {
             LegacyKeyAction::Keep => {}
             LegacyKeyAction::Drop => drops.push(key),
@@ -323,7 +324,8 @@ impl<B: storage::SharedBackend> PeerDbStorageRead for PeerDbStoreTxRo<'_, B> {
 
     fn get_known_addresses(&self) -> crate::Result<Vec<(SocketAddress, KnownAddressState)>> {
         let map = self.storage().get::<DBKnownAddresses, _>();
-        let iter = map.prefix_iter_decoded(&())?.map(|(addr_str, state)| {
+        let iter = map.try_prefix_iter_decoded(&())?.map(|item| {
+            let (addr_str, state) = item?;
             let addr = addr_str.parse::<SocketAddress>().map_err(|err| {
                 P2pError::InvalidStorageState(format!(
                     "Error parsing address from {addr_str:?}: {err}"
@@ -336,33 +338,36 @@ impl<B: storage::SharedBackend> PeerDbStorageRead for PeerDbStoreTxRo<'_, B> {
 
     fn get_banned_addresses(&self) -> crate::Result<Vec<(BannableAddress, Time)>> {
         let map = self.storage().get::<DBBannedAddresses, _>();
-        let iter = map.prefix_iter_decoded(&())?.map(|(addr_str, dur)| {
+        let iter = map.try_prefix_iter_decoded(&())?.map(|item| {
+            let (addr_str, dur) = item?;
             let addr = addr_str.parse::<BannableAddress>().map_err(|err| {
                 P2pError::InvalidStorageState(format!(
                     "Error parsing address from {addr_str:?}: {err}"
                 ))
             })?;
-            Ok((addr, Time::from_duration_since_epoch(dur)))
+            crate::Result::Ok((addr, Time::from_duration_since_epoch(dur)))
         });
         itertools::process_results(iter, |iter| iter.collect::<Vec<_>>())
     }
 
     fn get_discouraged_addresses(&self) -> crate::Result<Vec<(BannableAddress, Time)>> {
         let map = self.storage().get::<DBDiscouragedAddresses, _>();
-        let iter = map.prefix_iter_decoded(&())?.map(|(addr_str, dur)| {
+        let iter = map.try_prefix_iter_decoded(&())?.map(|item| {
+            let (addr_str, dur) = item?;
             let addr = addr_str.parse::<BannableAddress>().map_err(|err| {
                 P2pError::InvalidStorageState(format!(
                     "Error parsing address from {addr_str:?}: {err}"
                 ))
             })?;
-            Ok((addr, Time::from_duration_since_epoch(dur)))
+            crate::Result::Ok((addr, Time::from_duration_since_epoch(dur)))
         });
         itertools::process_results(iter, |iter| iter.collect::<Vec<_>>())
     }
 
     fn get_anchor_addresses(&self) -> crate::Result<Vec<SocketAddress>> {
         let map = self.storage().get::<DBAnchorAddresses, _>();
-        let iter = map.prefix_iter_decoded(&())?.map(|(addr_str, _)| {
+        let iter = map.try_prefix_iter_decoded(&())?.map(|item| {
+            let (addr_str, _) = item?;
             addr_str.parse::<SocketAddress>().map_err(|err| {
                 P2pError::InvalidStorageState(format!(
                     "Error parsing address from {addr_str:?}: {err}"

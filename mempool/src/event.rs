@@ -136,6 +136,10 @@ impl NewTipEvent {
 }
 
 /// Events emitted by mempool
+// The transaction event carries the mempool error enum by value (consumers match on the
+// failure cause to punish peers); boxing it just to shrink one variant would push an
+// allocation onto every relayed transaction for no benefit at the current sizes.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum MempoolEvent {
     NewTip(NewTipEvent),

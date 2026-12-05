@@ -243,11 +243,8 @@ impl PartiallySignedTransactionV1 {
     // I.e. it doesn't check whether a multisig input has all required signatures.
     // TODO: rename it at least or make private.
     pub fn all_signatures_available(&self) -> bool {
-        self.witnesses
-            .iter()
-            .enumerate()
-            .zip(&self.destinations)
-            .all(|((_, witness), dest)| {
+        self.witnesses.len() == self.destinations.len()
+            && self.witnesses.iter().zip(&self.destinations).all(|(witness, dest)| {
                 let dest_needs_signature = match dest {
                     Some(dest) => match dest {
                         Destination::AnyoneCanSpend => false,
@@ -271,8 +268,11 @@ impl PartiallySignedTransactionV1 {
     }
 
     pub fn into_signed_tx(self) -> Result<SignedTransaction, PartiallySignedTransactionError> {
-        if self.all_signatures_available() {
-            let witnesses = self.witnesses.into_iter().map(|w| w.expect("cannot fail")).collect();
+        // `all_signatures_available` already rejects `None` witnesses; the extra
+        // check keeps the invariant explicit so the flatten below can never
+        // silently shrink the witness list.
+        if self.all_signatures_available() && !self.witnesses.iter().any(Option::is_none) {
+            let witnesses = self.witnesses.into_iter().flatten().collect();
             Ok(SignedTransaction::new(self.tx, witnesses)
                 .map_err(PartiallySignedTransactionError::TxCreationError)?)
         } else {

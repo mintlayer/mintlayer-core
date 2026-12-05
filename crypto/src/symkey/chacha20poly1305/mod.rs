@@ -21,9 +21,17 @@ use serialization::{Decode, Encode};
 use zeroize::ZeroizeOnDrop;
 
 #[must_use]
-#[derive(Debug, PartialEq, Eq, Clone, ZeroizeOnDrop)]
+#[derive(PartialEq, Eq, Clone, ZeroizeOnDrop)]
 pub struct Chacha20poly1305Key {
     key_data: chacha20poly1305::Key,
+}
+
+impl std::fmt::Debug for Chacha20poly1305Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep the key material out of the formatted output; this type can end up in
+        // log lines through derived Debug impls of larger structures.
+        f.write_str("Chacha20poly1305Key(<redacted>)")
+    }
 }
 
 impl Chacha20poly1305Key {
@@ -156,6 +164,14 @@ mod test {
         let encoded = key.encode();
         let decoded = Chacha20poly1305Key::decode_all(&mut encoded.as_slice()).unwrap();
         assert_eq!(key, decoded);
+    }
+
+    #[test]
+    fn key_debug_hides_key_material() {
+        let mut rng = make_true_rng();
+        let key = Chacha20poly1305Key::new_from_rng(&mut rng);
+
+        assert_eq!(format!("{key:?}"), "Chacha20poly1305Key(<redacted>)");
     }
 
     #[test]

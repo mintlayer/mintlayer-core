@@ -63,3 +63,49 @@ async fn test_make_blockproduction() {
 
     manager.main().await;
 }
+
+// The node's own e2e public key (handed out by the `e2e_public_key` RPC) must
+// produce a typed error, not reach the self-key assert of `shared_secret`,
+// which would abort the process in release builds. A different key proceeds
+// past the check and fails later, when the input data cannot be decrypted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generate_block_e2e_rejects_own_public_key() {
+    use crypto::ephemeral_e2e::EndToEndPrivateKey;
+    use mempool::tx_accumulator::PackingStrategy;
+
+    use test_utils::random::{Seed, make_seedable_rng};
+
+    use crate::{BlockProductionError, interface::blockprod_interface::BlockProductionInterface};
+
+    let (test_setup, _manager) = BlockprodTestSetupBuilder::new().build();
+    let mut blockprod = test_setup.make_blockprod_builder().build();
+
+    let own_public_key = blockprod.e2e_public_key().await;
+    assert!(matches!(
+        blockprod
+            .generate_block_e2e(
+                Vec::new(),
+                own_public_key,
+                Vec::new(),
+                Vec::new(),
+                PackingStrategy::LeaveEmptySpace,
+            )
+            .await,
+        Err(BlockProductionError::InvalidE2EPublicKey)
+    ));
+
+    let mut rng = make_seedable_rng(Seed::from_entropy());
+    let other_public_key = EndToEndPrivateKey::new_from_rng(&mut rng).public_key();
+    assert!(matches!(
+        blockprod
+            .generate_block_e2e(
+                Vec::new(),
+                other_public_key,
+                Vec::new(),
+                Vec::new(),
+                PackingStrategy::LeaveEmptySpace,
+            )
+            .await,
+        Err(BlockProductionError::E2eError(_))
+    ));
+}

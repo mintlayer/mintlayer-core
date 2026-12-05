@@ -165,8 +165,11 @@ pub fn verify_tx_signature<T: Transactable + SignatureOnlyVerifiable>(
         TxInput::AccountCommand(_, command) => InputInfo::AccountCommand { command },
         TxInput::OrderAccountCommand(command) => InputInfo::OrderAccountCommand { command },
     };
-    let input_witness = tx.signatures()[input_num]
-        .clone()
+    let input_witness = tx
+        .signatures()
+        .get(input_num)
+        .and_then(|sig| sig.as_ref())
+        .cloned()
         .ok_or(DestinationSigError::SignatureNotFound)
         .map_err(map_sig_err)?;
 
@@ -185,4 +188,82 @@ pub fn verify_tx_signature<T: Transactable + SignatureOnlyVerifiable>(
     script.verify(&mut checker).map_err(|e| InputCheckError::new(input_num, e))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::{
+        chain::{
+            OutPointSourceId, Transaction, UtxoOutPoint, config::create_unit_test_config,
+            output_value::OutputValue, signature::Signable,
+        },
+        primitives::{Amount, H256, Id},
+    };
+
+    struct ShortWitnessesTx(Transaction);
+
+    impl Signable for ShortWitnessesTx {
+        fn inputs(&self) -> Option<&[TxInput]> {
+            Some(self.0.inputs())
+        }
+
+        fn outputs(&self) -> Option<&[TxOutput]> {
+            Some(self.0.outputs())
+        }
+
+        fn version_byte(&self) -> Option<u8> {
+            Some(self.0.version_byte())
+        }
+
+        fn flags(&self) -> Option<u128> {
+            Some(self.0.flags())
+        }
+    }
+
+    impl Transactable for ShortWitnessesTx {
+        fn signatures(&self) -> Vec<Option<InputWitness>> {
+            Vec::new()
+        }
+    }
+
+    impl SignatureOnlyVerifiable for ShortWitnessesTx {}
+
+    #[test]
+    fn verify_tx_signature_returns_error_on_short_witnesses() {
+        let chain_config = create_unit_test_config();
+        let tx = ShortWitnessesTx(
+            Transaction::new(
+                0,
+                vec![TxInput::Utxo(UtxoOutPoint::new(
+                    OutPointSourceId::Transaction(Id::<Transaction>::new(H256::zero())),
+                    0,
+                ))],
+                vec![TxOutput::Burn(OutputValue::Coin(Amount::from_atoms(10)))],
+            )
+            .unwrap(),
+        );
+
+        let err = verify_tx_signature(
+            &chain_config,
+            &Destination::AnyoneCanSpend,
+            &tx,
+            &[SighashInputCommitment::None],
+            0,
+            Some(TxOutput::Transfer(
+                OutputValue::Coin(Amount::from_atoms(10)),
+                Destination::AnyoneCanSpend,
+            )),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            InputCheckError::new(
+                0,
+                ScriptError::<DestinationSigError, Infallible, Infallible>::Signature(
+                    DestinationSigError::SignatureNotFound,
+                ),
+            ),
+        );
+    }
 }

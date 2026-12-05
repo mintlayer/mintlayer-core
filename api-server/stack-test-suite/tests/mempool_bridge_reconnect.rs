@@ -24,7 +24,7 @@
 #[path = "common/mod.rs"]
 mod test_common;
 
-use std::{sync::Arc, time::Duration};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use api_web_server::{
     StreamEventsHandle,
@@ -168,7 +168,8 @@ async fn mempool_bridge_reconnects_after_node_disconnection() {
     let handle = StreamEventsHandle::default();
     // Note: the stream subscription is created before the bridge is started, so that it sees
     // every event in order (the broadcast channel only carries events sent after subscribing).
-    let mut events = handle.try_subscribe().expect("Subscribing failed");
+    let mut events =
+        handle.try_subscribe(IpAddr::from([127, 0, 0, 1])).expect("Subscribing failed");
     let connection = MempoolBridgeConnection::new(
         Arc::new(create_unit_test_config()),
         proxy.addr().to_string(),

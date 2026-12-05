@@ -1,7 +1,6 @@
-# Renders the NSIS installer scripts from the templates in .\nsi\ and builds
-# them with makensis. Produces:
+# Renders the NSIS installer script from the template in .\nsi\ and builds
+# it with makensis. Produces:
 #  - Mintlayer_Node_win_<Version>_Setup.exe       (CLI daemons and tools)
-#  - Mintlayer_Node_GUI_win_<Version>_Setup.exe   (GUI)
 #
 # Requires: NSIS 3 on PATH (or in the default install location); LICENSE.txt
 # (as produced by create-license.ps1) and the release binaries under
@@ -44,7 +43,7 @@ Write-Host "Using makensis at: $makensisPath"
 $requiredBinaries = @(
     "node-daemon.exe", "wallet-rpc-daemon.exe", "api-web-server.exe",
     "api-blockchain-scanner-daemon.exe", "dns-server.exe", "wallet-cli.exe",
-    "wallet-address-generator.exe", "node-gui.exe"
+    "wallet-address-generator.exe"
 )
 foreach ($exe in $requiredBinaries) {
     $path = Join-Path "target\release" $exe
@@ -83,11 +82,9 @@ function Build-Installer {
 }
 
 Build-Installer -TemplateName "node.nsi.in" -ScriptName "installer-node.nsi"
-Build-Installer -TemplateName "gui.nsi.in" -ScriptName "installer-gui.nsi"
 
 $nodeOut = "Mintlayer_Node_win_${Version}_Setup.exe"
-$guiOut = "Mintlayer_Node_GUI_win_${Version}_Setup.exe"
-foreach ($out in @($nodeOut, $guiOut)) {
+foreach ($out in @($nodeOut)) {
     if (-not (Test-Path $out)) {
         throw "installer was not produced: $out"
     }

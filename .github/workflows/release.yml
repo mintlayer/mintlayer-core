@@ -13,19 +13,23 @@ jobs:
     uses: ./.github/workflows/release_macos.yml
     with:
       binary_list: api-blockchain-scanner-daemon,api-web-server,dns-server,node-daemon,wallet-address-generator,wallet-cli,wallet-rpc-daemon
-    secrets: inherit
+    secrets:
+      MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      MACOS_CERTIFICATE_NAME: ${{ secrets.MACOS_CERTIFICATE_NAME }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
 
   build-linux:
     uses: ./.github/workflows/release_linux.yml
     with:
       binary_list: api-blockchain-scanner-daemon,api-web-server,dns-server,node-daemon,wallet-address-generator,wallet-cli,wallet-rpc-daemon
-    secrets: inherit
 
   build-windows:
     uses: ./.github/workflows/release_windows.yml
     with:
       binary_list: api-blockchain-scanner-daemon,api-web-server,dns-server,node-daemon,wallet-address-generator,wallet-cli,wallet-rpc-daemon
-    secrets: inherit
 
   # Docker images still build only after the OS binaries built (a red OS
   # build aborts before any image is pushed). The two per-arch builds run on
@@ -50,7 +54,9 @@ jobs:
   build-docker-amd64:
     needs: [build-macos, build-linux, build-windows]
     uses: ./.github/workflows/release_docker.yml
-    secrets: inherit
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   build-docker-arm64:
     needs: [build-macos, build-linux, build-windows]
@@ -59,7 +65,9 @@ jobs:
       platform: arm64
       tag_suffix: arm64
       runner: ubuntu-24.04-arm
-    secrets: inherit
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   assemble-docker:
     needs: [build-docker-amd64, build-docker-arm64]
@@ -70,14 +78,17 @@ jobs:
       # leading 'v' before validating it.
       version: ${{ github.ref_name }}
       assemble_manifests: 'true'
-    secrets: inherit
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   create-release:
     needs: [build-macos, build-linux, build-windows, build-docker-amd64]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: startsWith(github.ref, 'refs/tags/')
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
     - name: Extract version from tag
       id: get_version
@@ -93,7 +104,7 @@ jobs:
         echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
 
     - name: Download Artifacts
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
 
     - name: Generate Hashes
       id: generate_hashes
@@ -131,7 +142,7 @@ jobs:
         echo "EOF" >> $GITHUB_OUTPUT
 
     - name: Create Release
-      uses: ncipollo/release-action@v1
+      uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1
       with:
         allowUpdates: true
         artifacts: "Mintlayer*/*"

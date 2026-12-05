@@ -444,6 +444,63 @@ fn output_lock_for_block_count_attempted_overflow(#[case] seed: Seed) {
     });
 }
 
+/// A block count that fits into i64 passes the decode-side conversion and overflows only in
+/// `BlockHeight + BlockDistance`; the check must surface that as a typed error, not a panic.
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+fn output_lock_for_block_count_i64_boundary_overflows(#[case] seed: Seed) {
+    utils::concurrency::model(move || {
+        let mut rng = make_seedable_rng(seed);
+        let mut tf = TestFramework::builder(&mut rng).build();
+
+        let block_count_that_unlocks = i64::MAX as u64;
+
+        // create the first block, with a locked output
+
+        let tx = TransactionBuilder::new()
+            .add_input(
+                TxInput::from_utxo(
+                    OutPointSourceId::BlockReward(<Id<GenBlock>>::from(tf.genesis().get_id())),
+                    0,
+                ),
+                InputWitness::NoSignature(None),
+            )
+            .add_anyone_can_spend_output(10000)
+            .add_output(TxOutput::LockThenTransfer(
+                OutputValue::Coin(Amount::from_atoms(100000)),
+                anyonecanspend_address(),
+                OutputTimeLock::ForBlockCount(block_count_that_unlocks),
+            ))
+            .build();
+        let tx_id = tx.transaction().get_id();
+        tf.make_block_builder().add_transaction(tx).build_and_process(&mut rng).unwrap();
+
+        // try to spend locked output
+        let result = tf
+            .make_block_builder()
+            .add_transaction(
+                TransactionBuilder::new()
+                    .add_input(
+                        TxInput::from_utxo(tx_id.into(), 1),
+                        InputWitness::NoSignature(None),
+                    )
+                    .build(),
+            )
+            .build_and_process(&mut rng);
+
+        assert_eq!(
+            result.unwrap_err(),
+            ChainstateError::ProcessBlockError(BlockError::StateUpdateFailed(
+                ConnectTransactionError::InputCheck(InputCheckError::new(
+                    0,
+                    ScriptError::Timelock(TimelockError::HeightArith)
+                )),
+            ))
+        );
+    });
+}
+
 #[rstest]
 #[trace]
 #[case(Seed::from_entropy())]

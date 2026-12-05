@@ -12,13 +12,13 @@ To use the commands mentioned above, we provide simple examples on how to do it 
 
 ### Logging
 
-The node logs to stderr and, when `--log-to-file true` is given (the default for node-gui, off for node-daemon), also to a file.
+The node logs to stderr and, when `--log-to-file true` is given (off by default), also to a file.
 
 Every logging option can be given on the command line, set with an environment variable (`ML_NODE_` followed by the option name in upper case with underscores) or written in the `[logging]` section of the `config.toml` file in the data directory. A command line value wins over the environment variable, which wins over the config file, which wins over the default.
 
 | Option | Config file key | Default | Meaning |
 |---|---|---|---|
-| `--log-to-file <true\|false>` | `log_to_file` | `false` (`true` for node-gui) | also write the logs to a file |
+| `--log-to-file <true\|false>` | `log_to_file` | `false` | also write the logs to a file |
 | `--log-file-path <PATH>` | `log_file_path` | `<data dir>/logs/<executable name>.log` | location of the log file; a relative path is resolved against the data directory |
 | `--log-file-format <text\|json>` | `log_file_format` | `text` | format of the log file |
 | `--log-format <text\|json>` | `log_format` | unset | format of the stderr output; when unset, the `ML_LOG_STYLE` env variable applies as before |
@@ -54,7 +54,7 @@ Each line is a complete json object, so the file can be consumed line by line by
 2026-11-25T12:00:00.123456Z  INFO node{version="1.5.0" chain="mainnet" pid=12345 role="seed"}: chainstate: Block processed
 ```
 
-The fields come from a span that the node enters on the thread running its startup and that the node manager, which runs the subsystems, is run under explicitly. In node-daemon the lines emitted during the startup carry the fields as well; in node-gui the startup runs on an executor thread, so only the lines of the node manager and its subsystems are guaranteed to carry them. Lines emitted from threads started outside the node, such as blocking tasks, do not carry the fields either way. To leave the prefix out of the stderr output, disable the target of the enrichment span with `RUST_LOG=logging::enrichment=off`; the file sink cannot be configured this way.
+The fields come from a span that the node enters on the thread running its startup and that the node manager, which runs the subsystems, is run under explicitly. The lines emitted during the startup carry the fields as well. Lines emitted from threads started outside the node, such as blocking tasks, do not carry the fields either way. To leave the prefix out of the stderr output, disable the target of the enrichment span with `RUST_LOG=logging::enrichment=off`; the file sink cannot be configured this way.
 
 #### `config.toml` example
 

@@ -19,14 +19,14 @@ use chainstate::{BootstrapError, ChainstateError, import_bootstrap_file};
 use utils::{shallow_clone::ShallowClone as _, tokio_spawn};
 
 use crate::{
-    CLEAN_DATA_OPTION_LONG_NAME, IMPORT_BOOTSTRAP_FILE_OPTION_LONG_NAME, NodeSetupResult, NodeType,
-    Options, setup,
+    CLEAN_DATA_OPTION_LONG_NAME, IMPORT_BOOTSTRAP_FILE_OPTION_LONG_NAME, NodeSetupResult, Options,
+    setup,
 };
 
 pub struct ExitCode(pub i32);
 
 pub async fn run_node_daemon() -> anyhow::Result<ExitCode> {
-    let opts = Options::from_args(std::env::args_os(), NodeType::NodeDaemon);
+    let opts = Options::from_args(std::env::args_os());
     let setup_result = setup(
         opts.with_resolved_command(),
         logging::SIMPLE_INIT_DEFAULT_FILTER,

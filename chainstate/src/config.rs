@@ -16,6 +16,7 @@
 use std::time::Duration;
 
 use common::chain::{ChainConfig, config::ChainType};
+use logging::log;
 use utils::make_config_setting;
 
 make_config_setting!(MaxDbCommitAttempts, usize, 10);
@@ -47,10 +48,15 @@ pub struct ChainstateConfig {
     pub enable_heavy_checks: Option<bool>,
 
     /// If true, blocks and block headers will not be rejected if checkpoints mismatch is detected.
+    ///
+    /// This setting affects which blocks the node accepts; a startup warning is logged when
+    /// it is enabled (see [warn_on_consensus_affecting_overrides]).
     pub allow_checkpoints_mismatch: Option<bool>,
 
     /// If true, the seals (stake pool id + VRF output) of the processed PoS blocks will be
     /// indexed and the evidence of a seal seen on more than one block will be recorded.
+    /// Disabling it weakens duplicate-seal detection and is warned about at startup (see
+    /// [warn_on_consensus_affecting_overrides]).
     pub pos_seal_duplication_tracking: PosSealDuplicationTracking,
 
     /// If true, a chain whose newly activated segment consists entirely of blocks whose
@@ -62,6 +68,13 @@ pub struct ChainstateConfig {
     /// gate classifies against (enabling the gate without the tracking is rejected at
     /// chainstate initialization). `None` means the default for the chain type applies:
     /// enabled on the testnet, disabled elsewhere.
+    ///
+    /// Note: nodes that differ in the effective value of this setting can follow
+    /// different best chains while a refused branch carries no block with a fresh
+    /// seal: the refused chain stays stored and relayable, and the divergence heals
+    /// as soon as the branch gains such a block, whose activation re-runs the
+    /// classification on every node. Keep the setting uniform across the nodes of a
+    /// network unless the divergence is understood and wanted.
     pub pos_seal_activation_gate: Option<bool>,
 }
 
@@ -124,6 +137,46 @@ impl ChainstateConfig {
     }
 }
 
+/// Log a warning when consensus-affecting chainstate settings deviate from the defaults for
+/// the chain type ("seal-gate style" switches).
+///
+/// These settings can make a node accept blocks or follow best chains that nodes running
+/// the defaults do not (or vice versa), so a misconfigured minority can silently fork off
+/// the network. The defaults themselves are left untouched; this is a configuration
+/// hygiene guardrail only.
+pub fn warn_on_consensus_affecting_overrides(
+    chain_config: &ChainConfig,
+    chainstate_config: &ChainstateConfig,
+) {
+    let chain_type = chain_config.chain_type();
+
+    // The PoS seal activation gate is consensus-affecting: nodes that differ in its
+    // effective value can follow different best chains (see the field documentation).
+    let gate_default = match chain_type {
+        ChainType::Testnet => true,
+        ChainType::Mainnet | ChainType::Signet | ChainType::Regtest => false,
+    };
+    if let Some(gate) = chainstate_config.pos_seal_activation_gate
+        && gate != gate_default
+    {
+        log::warn!(
+            "pos_seal_activation_gate is explicitly set to {gate}, deviating from the default ({gate_default}) for chain type {chain_type:?}. Nodes with different effective values of this setting can follow different best chains; keep it uniform across the nodes of a network"
+        );
+    }
+
+    if chainstate_config.allow_checkpoints_mismatch == Some(true) {
+        log::warn!(
+            "allow_checkpoints_mismatch is enabled: blocks and headers that mismatch the configured checkpoints will be accepted where default nodes reject them"
+        );
+    }
+
+    if !chainstate_config.pos_seal_duplication_tracking_enabled() {
+        log::warn!(
+            "pos_seal_duplication_tracking is disabled: duplicate PoS seal evidence will not be recorded, weakening duplicate-seal detection"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +216,27 @@ mod tests {
             ..Default::default()
         };
         assert!(!disabled.pos_seal_activation_gate_enabled(&chain_config_for(ChainType::Testnet)));
+    }
+
+    #[test]
+    fn consensus_affecting_override_warning_is_lossless() {
+        // The warning helper must not mutate anything and must accept default and
+        // overridden configurations for every chain type.
+        for chain_type in
+            [ChainType::Mainnet, ChainType::Testnet, ChainType::Signet, ChainType::Regtest]
+        {
+            let chain_config = chain_config_for(chain_type);
+            warn_on_consensus_affecting_overrides(&chain_config, &ChainstateConfig::default());
+
+            warn_on_consensus_affecting_overrides(
+                &chain_config,
+                &ChainstateConfig {
+                    pos_seal_activation_gate: Some(true),
+                    allow_checkpoints_mismatch: Some(true),
+                    pos_seal_duplication_tracking: PosSealDuplicationTracking::new(false),
+                    ..Default::default()
+                },
+            );
+        }
     }
 }

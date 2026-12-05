@@ -20,7 +20,11 @@ use serde::{Deserialize, Serialize};
 use chainstate::ChainstateConfig;
 
 /// The chainstate subsystem configuration.
+///
+/// Unknown keys are rejected so that a typo in the config file fails loudly
+/// instead of silently leaving the setting at its default.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ChainstateConfigFile {
     /// The number of maximum attempts to process a block.
     pub max_db_commit_attempts: Option<usize>,
@@ -29,6 +33,12 @@ pub struct ChainstateConfigFile {
     ///
     /// In "reckless" mode the db contents is not synced to disk on each commit, which increases
     /// performance at the cost of a potential db corruption if the system crashes.
+    ///
+    /// Note: the risk window is the whole duration of the initial block download, because the db
+    /// stays unsynced until it completes, and the download can be slowed down or stalled by the
+    /// peers it downloads from, extending the window from the outside. If the system crashes
+    /// while the mode is active, the db may get corrupted in a way that is not detectable by
+    /// the db engine, in which case it must be deleted and the node re-synced.
     pub enable_db_reckless_mode_in_ibd: Option<bool>,
 
     /// The maximum capacity of the orphan blocks pool.

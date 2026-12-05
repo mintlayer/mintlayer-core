@@ -324,3 +324,39 @@ fn encode_serialize_consistency_v1() {
     // Note: PartiallySignedTransaction is not deserializable, so can't do the same sanity check
     // here.
 }
+
+#[test]
+fn into_signed_tx_rejects_mismatched_witnesses_and_destinations() {
+    use serialization::{DecodeAll, Encode};
+
+    let tx_id = Id::<Transaction>::new(H256::repeat_byte(1));
+    let dest = Destination::PublicKeyHash(PublicKeyHash::repeat_byte(2));
+    let witness = InputWitness::Standard(StandardInputSignature::new(
+        SigHashType::all(),
+        vec![1, 2, 3],
+    ));
+
+    let tx = Transaction::new(
+        0,
+        vec![TxInput::Utxo(UtxoOutPoint::new(tx_id.into(), 0))],
+        vec![TxOutput::Burn(OutputValue::Coin(Amount::from_atoms(100)))],
+    )
+    .unwrap();
+
+    // Decode a PTX with an extra trailing `None` witness past `destinations.len()`.
+    let encoded = (
+        tx,
+        vec![Some(witness), None],
+        vec![None::<TxOutput>],
+        vec![Some(dest)],
+        vec![None::<HtlcSecret>],
+        TxAdditionalInfo::new(),
+    )
+        .encode();
+
+    let v1 = PartiallySignedTransactionV1::decode_all(&mut encoded.as_slice()).unwrap();
+    let ptx = PartiallySignedTransaction::V1(v1);
+
+    assert!(!ptx.all_signatures_available());
+    assert!(ptx.into_signed_tx().is_err());
+}

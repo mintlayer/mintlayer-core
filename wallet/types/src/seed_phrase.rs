@@ -51,12 +51,20 @@ impl SeedPhraseLanguage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, PartialEq, Eq, Encode, Decode)]
 pub enum SerializableSeedPhrase {
     #[codec(index = 0)]
     V0(SeedPhraseLanguage, SeedPhrase),
     #[codec(index = 1)]
     V1(SeedPhraseLanguage, SeedPhrase, PassPhrase),
+}
+
+impl std::fmt::Debug for SerializableSeedPhrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep the seed words and the passphrase out of the formatted output; this type can
+        // end up in log lines through derived Debug impls of larger structures.
+        f.write_str("SerializableSeedPhrase(<redacted>)")
+    }
 }
 
 impl SerializableSeedPhrase {
@@ -81,9 +89,17 @@ impl SerializableSeedPhrase {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PassPhrase {
     passphrase: zeroize::Zeroizing<Option<String>>,
+}
+
+impl std::fmt::Debug for PassPhrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep the passphrase out of the formatted output; this type can end up in
+        // log lines through derived Debug impls of larger structures.
+        f.write_str("PassPhrase(<redacted>)")
+    }
 }
 
 impl PassPhrase {
@@ -110,9 +126,17 @@ impl Decode for PassPhrase {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SeedPhrase {
     mnemonic: zeroize::Zeroizing<Vec<String>>,
+}
+
+impl std::fmt::Debug for SeedPhrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep the seed words out of the formatted output; this type can end up in
+        // log lines through derived Debug impls of larger structures.
+        f.write_str("SeedPhrase(<redacted>)")
+    }
 }
 
 impl SeedPhrase {
@@ -195,5 +219,61 @@ mod tests {
 
         assert_eq!(decoded_seed_phrase, expected_seed_phrase);
         assert_eq!(decoded_seed_phrase.mnemonic, decoded_seed_phrase.mnemonic);
+    }
+
+    fn make_seed_phrase() -> (SeedPhrase, PassPhrase) {
+        let mnemonic_vec = [
+            "awake", "number", "grace", "carpet", "cluster", "clutch", "forget", "math", "what",
+            "immune", "that", "brown", "deposit", "goat", "suffer", "usual", "appear", "tongue",
+            "relief", "dizzy", "cushion", "exact", "shine", "copper",
+        ];
+        let seed_phrase = SeedPhrase::new(zeroize::Zeroizing::new(
+            bip39::Mnemonic::parse_normalized(&mnemonic_vec.join(" ")).unwrap(),
+        ));
+        let passphrase = PassPhrase::new(zeroize::Zeroizing::new(Some("passphrase".to_string())));
+        (seed_phrase, passphrase)
+    }
+
+    /// The seed words must not leak through the Debug output.
+    #[test]
+    fn seed_phrase_debug_hides_the_mnemonic() {
+        let (seed_phrase, _) = make_seed_phrase();
+
+        let debug = format!("{seed_phrase:?}");
+
+        assert_eq!(debug, "SeedPhrase(<redacted>)");
+        for word in seed_phrase.mnemonic() {
+            assert!(!debug.contains(word));
+        }
+    }
+
+    /// The passphrase must not leak through the Debug output.
+    #[test]
+    fn pass_phrase_debug_hides_the_passphrase() {
+        let (_, passphrase) = make_seed_phrase();
+
+        let debug = format!("{passphrase:?}");
+
+        assert_eq!(debug, "PassPhrase(<redacted>)");
+        assert!(!debug.contains("passphrase"));
+    }
+
+    /// Neither the seed words nor the passphrase must leak through the Debug output of
+    /// the serializable form.
+    #[test]
+    fn serializable_seed_phrase_debug_hides_the_secrets() {
+        let (seed_phrase, passphrase) = make_seed_phrase();
+        let serializable = SerializableSeedPhrase::V1(
+            SeedPhraseLanguage::English,
+            seed_phrase.clone(),
+            passphrase,
+        );
+
+        let debug = format!("{serializable:?}");
+
+        assert_eq!(debug, "SerializableSeedPhrase(<redacted>)");
+        for word in seed_phrase.mnemonic() {
+            assert!(!debug.contains(word));
+        }
     }
 }

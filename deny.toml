@@ -1,3 +1,9 @@
+[graph]
+# Lint the dependency graph of the release builds too: the release feature set
+# (trezor, ledger) pulls in git-sourced hardware-wallet dependencies that the
+# default-feature graph never sees.
+all-features = true
+
 [sources]
 # Temporary overlays (RUSTSEC-2026-0543 chrono removal) — narrow, exact-URL allows
 # instead of an org-wide expansion; remove when upstream releases land
@@ -58,11 +64,14 @@ ignore = [
     # "paste" is no longer maintained.
     "RUSTSEC-2024-0436",
 
-    # Bundled root certificates include distrusted emSign intermediates. The
-    # 1.x copy of `webpki-root-certs` was updated past the affected versions;
-    # the 0.26.x line (pulled in via `rustls-platform-verifier`) has no
-    # release with the root removed yet.
-    "RUSTSEC-2026-0383",
+    # The AVX-512 backend of `curve25519-dalek` could produce wrong scalar
+    # multiplications on attacker-chosen points. Versions in our range are
+    # only affected when compiled on nightly with the `unstable_avx512`
+    # backend cfg; our builds use the stable toolchain without that cfg or
+    # avx512 target features, so the vulnerable backend is never compiled.
+    # Patched in 5.1.0, which `schnorrkel` (0.11, pinning dalek 4.x) cannot
+    # take yet; revisit when a schnorrkel release supports dalek 5.x.
+    "RUSTSEC-2026-0620",
 
     # "pin-utils" is unmaintained: the upstream repository was archived in
     # October 2026 (shortly after releasing 0.1.1) and the advisory covers

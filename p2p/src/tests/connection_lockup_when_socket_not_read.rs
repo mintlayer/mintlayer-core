@@ -438,6 +438,17 @@ async fn timeout_when_socket_not_read(
         .unwrap_err();
 
         // But eventually the disconnection should happen when the socket write timeout expires.
+        // Note: the socket write timeout carries a non-zero ban score, so in this case a ban
+        // score adjustment notification arrives before the connection is closed.
+        if matches!(test_type, TimeoutTestType::SocketWrite) {
+            log::debug!("Expecting PeerManagerNotification::BanScoreAdjustment");
+            let peer_mgr_notif = test_node.peer_mgr_notification_receiver().recv().await.unwrap();
+            assert_matches!(
+                peer_mgr_notif,
+                PeerManagerNotification::BanScoreAdjustment { .. }
+            );
+        }
+
         log::debug!("Expecting PeerManagerNotification::ConnectionClosed");
         let peer_mgr_notif = test_node.peer_mgr_notification_receiver().recv().await.unwrap();
         assert_matches!(

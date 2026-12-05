@@ -17,6 +17,8 @@
 //! [Ethereum pubsub spec](https://geth.ethereum.org/docs/interacting-with-geth/rpc/pubsub).
 
 use jsonrpsee::{PendingSubscriptionAcceptError, SubscriptionMessage};
+
+use logging::log;
 use tokio::sync::mpsc;
 
 use utils_networking::broadcaster;
@@ -26,6 +28,48 @@ pub type Pending = jsonrpsee::PendingSubscriptionSink;
 
 /// Subscription identifier
 pub type SubscriptionId = jsonrpsee::types::SubscriptionId<'static>;
+
+/// The maximum number of concurrently served event subscriptions that go through the bounded
+/// connector (see [`connect_bounded_broadcast_filter_map`]). A subscription beyond the cap is
+/// rejected instead of being served: without a cap, a client could hold an unbounded number
+/// of live subscriptions, and the node would forward every event to each of them forever.
+pub const MAX_RPC_EVENT_SUBSCRIPTIONS: usize = 8;
+
+/// The number of events buffered for one subscriber of the bounded connector. The buffer is
+/// what a client that reads slower than the events are produced may hold; a subscriber that
+/// falls behind by a full buffer loses its subscription instead of making the node buffer
+/// the events without bound.
+const SUBSCRIPTION_QUEUE_CAPACITY: usize = 1024;
+
+/// The number of live bounded event subscriptions.
+static LIVE_EVENT_SUBSCRIPTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// A reservation of one event-subscription slot; the reservation is released when the guard
+/// is dropped, i.e. when the subscription it covers ends.
+struct EventSubscriptionSlot;
+
+impl Drop for EventSubscriptionSlot {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+
+        let previous = LIVE_EVENT_SUBSCRIPTIONS.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(previous > 0);
+    }
+}
+
+/// Reserve a slot for a new event subscription, unless
+/// [`MAX_RPC_EVENT_SUBSCRIPTIONS`] subscriptions are already being served.
+fn try_acquire_event_subscription_slot() -> Option<EventSubscriptionSlot> {
+    use std::sync::atomic::Ordering;
+
+    LIVE_EVENT_SUBSCRIPTIONS
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |live| {
+            (live < MAX_RPC_EVENT_SUBSCRIPTIONS).then_some(live + 1)
+        })
+        .ok()
+        .map(|_| EventSubscriptionSlot)
+}
 
 /// Subscription sink. Used to send events to the client.
 pub struct Sink<T> {
@@ -87,11 +131,29 @@ pub async fn accept<T>(pending: Pending) -> Result<Sink<T>, Error> {
 /// e.g. when the subscription parameters fail validation.
 ///
 /// Note that returning an error from a subscription method does not reach the client; the
-/// request must be rejected explicitly.
+/// request must be rejected explicitly. For a failure that is not the client's fault (a
+/// server-side or capacity problem), use [`reject_internal`], so that the client does not
+/// classify the failure as a mistake of its own.
 pub async fn reject(pending: Pending, message: impl std::fmt::Display) {
     pending
         .reject(jsonrpsee::types::error::ErrorObjectOwned::owned(
             jsonrpsee::types::error::INVALID_PARAMS_CODE,
+            message.to_string(),
+            None::<Box<serde_json::value::RawValue>>,
+        ))
+        .await;
+}
+
+/// Reject a subscription request with an internal-error code delivered to the client, e.g.
+/// when the node cannot serve the subscription for a reason that is not a client mistake
+/// (a failing handle call, the node shutting down).
+///
+/// As with [`reject`], returning an error from a subscription method does not reach the
+/// client; the request must be rejected explicitly.
+pub async fn reject_internal(pending: Pending, message: impl std::fmt::Display) {
+    pending
+        .reject(jsonrpsee::types::error::ErrorObjectOwned::owned(
+            jsonrpsee::types::error::INTERNAL_ERROR_CODE,
             message.to_string(),
             None::<Box<serde_json::value::RawValue>>,
         ))
@@ -144,7 +206,18 @@ async fn forward_queue<T, U: serde::Serialize, Q: EventQueue<T>>(
             return Ok(ForwardingEnd::QueueEnded);
         };
         if let Some(event) = filter_map_fn(event) {
-            subscription.send(&event).await?;
+            // a send failure means the client connection is gone: end the forwarder through the
+            // same ClientGone result as the subscription-closed path, instead of surfacing the
+            // transport error, so both close paths report the same server-side outcome; the
+            // failure is logged, so even a close that turns out to have another cause (e.g. a
+            // serialization failure of a future event type) leaves a trace
+            if let Err(err) = subscription.send(&event).await {
+                log::debug!(
+                    "The subscription forwarder could not send an event to the client: {err}; \
+                     ending the subscription as a client disconnect"
+                );
+                return Ok(ForwardingEnd::ClientGone);
+            }
         }
     }
 }
@@ -222,6 +295,96 @@ pub async fn connect_broadcast<T: serde::Serialize>(
     connect_broadcast_filter_map(event_receiver, pending, Some).await
 }
 
+/// Accept the subscription and forward the events of the broadcaster queue to the client
+/// through a bounded per-subscriber buffer.
+///
+/// This is the resource-bounded variant of [`connect_broadcast_filter_map`], for the event
+/// streams a (possibly hostile) credential holder can subscribe to:
+///
+/// - at most [`MAX_RPC_EVENT_SUBSCRIPTIONS`] subscriptions are served at a time; a further
+///   one is rejected with an internal error (retry later),
+/// - at most [`SUBSCRIPTION_QUEUE_CAPACITY`] events are buffered per subscriber; the
+///   buffer is drained eagerly from the (unbounded) broadcaster queue, so the memory a
+///   subscriber can make the node hold is bounded by it,
+/// - a subscriber that falls behind by a full buffer loses its subscription: it is closed
+///   with the [`CLOSED_BY_NODE`] error, the same way the DEX trades subscriptions report a
+///   subscriber that cannot keep up, and the client re-subscribes and re-derives what it
+///   missed. This replaces the unbounded buffering of [`connect_broadcast_filter_map`],
+///   which would otherwise accumulate every event for a client that stopped reading (the
+///   forwarder awaits the jsonrpsee sink, whose backpressure is the client's TCP).
+pub async fn connect_bounded_broadcast_filter_map<T, U: serde::Serialize>(
+    event_receiver: broadcaster::Receiver<T>,
+    pending: Pending,
+    filter_map_fn: impl FnMut(T) -> Option<U>,
+) -> Reply
+where
+    T: Send + 'static,
+{
+    let Some(_subscription_slot) = try_acquire_event_subscription_slot() else {
+        reject_internal(pending, "too many event subscriptions; try again later").await;
+        return Ok(());
+    };
+
+    // Note: the slot is held by this frame for the whole forwarding, so the reservation is
+    // released exactly when the subscription ends, on every end path below.
+    let (queue_tx, queue_rx) = mpsc::channel(SUBSCRIPTION_QUEUE_CAPACITY);
+
+    // The pump drains the broadcaster queue into the bounded queue and owns the (unbounded)
+    // broadcaster receiver: when the pump ends, the receiver is dropped and the broadcaster
+    // reclaims the subscriber on its next purge.
+    tokio::spawn(pump_queue(event_receiver, queue_tx));
+
+    match forward_queue(queue_rx, pending, filter_map_fn).await? {
+        // The queue ended because its producer closed it or because the subscriber fell
+        // behind a full buffer (see the pump): tell the client, as with the mpsc connector.
+        ForwardingEnd::QueueEnded => Err(CLOSED_BY_NODE.into()),
+        ForwardingEnd::ClientGone => Ok(()),
+    }
+}
+
+/// Connect a bounded broadcaster subscription to event sink, transforming the events on the go
+pub async fn connect_bounded_broadcast_map<T, U: serde::Serialize>(
+    event_receiver: broadcaster::Receiver<T>,
+    pending: Pending,
+    mut map_fn: impl FnMut(T) -> U,
+) -> Reply
+where
+    T: Send + 'static,
+{
+    connect_bounded_broadcast_filter_map(event_receiver, pending, |event| Some(map_fn(event))).await
+}
+
+/// Drain the source queue of events into the bounded sink queue.
+///
+/// The pump ends when the source ends (the producer closed it), when the sink's reader goes
+/// away (the subscription forwarder finished), or when the sink is full (the subscriber fell
+/// behind): in the last case the pump drops the source receiver at once, so the events the
+/// node still buffers for the slow subscriber are bounded by the sink queue, and the
+/// forwarder closes the subscription with the [`CLOSED_BY_NODE`] error once it has drained
+/// the buffer.
+async fn pump_queue<T>(mut source: impl EventQueue<T>, sink: mpsc::Sender<T>)
+where
+    T: Send + 'static,
+{
+    loop {
+        tokio::select! {
+            event = source.next_event() => match event {
+                Some(event) => {
+                    // A failed send means the queue is full (the client cannot keep up) or
+                    // closed (the client went away); both end the pump.
+                    if sink.try_send(event).is_err() {
+                        return;
+                    }
+                }
+                // The producer closed the source queue: the forwarder sees its end.
+                None => return,
+            },
+            // The forwarder is gone (the client disconnected): nothing left to buffer.
+            () = sink.closed() => return,
+        }
+    }
+}
+
 /// Subscription processing error
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -237,3 +400,91 @@ pub enum Error {
 
 /// Subscription method reply type
 pub type Reply = Result<(), jsonrpsee::core::SubscriptionError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The subscription slot cap is enforced and the slots are released when dropped.
+    /// Note this test owns the only uses of the slots in the test binary, so it can rely
+    /// on the process-global counter starting (and ending) at zero.
+    #[test]
+    fn subscription_slots_are_bounded_and_released() {
+        let mut slots = Vec::new();
+        for _ in 0..MAX_RPC_EVENT_SUBSCRIPTIONS {
+            slots.push(try_acquire_event_subscription_slot().expect("the cap is not reached yet"));
+        }
+        assert!(try_acquire_event_subscription_slot().is_none());
+
+        // Dropping a reservation releases its slot.
+        drop(slots.pop());
+        slots.push(try_acquire_event_subscription_slot().expect("the slot was released"));
+
+        drop(slots);
+        assert!(try_acquire_event_subscription_slot().is_some());
+    }
+
+    /// A subscriber that stops reading must not make the node buffer events without
+    /// bound: the pump fills the bounded queue, then drops the source, and the subscriber
+    /// receives exactly the buffered events before the queue closes.
+    #[tokio::test]
+    async fn pump_drops_a_subscriber_that_falls_behind() {
+        const QUEUE_CAPACITY: usize = 8;
+
+        let mut broadcaster = broadcaster::Broadcaster::new();
+        let source_rx = broadcaster.subscribe();
+        for event in 0..(QUEUE_CAPACITY as u32 * 2) {
+            broadcaster.broadcast(&event);
+        }
+        let (queue_tx, mut queue_rx) = mpsc::channel(QUEUE_CAPACITY);
+
+        // Note: the pump must end on its own (the queue cannot hold all the events), so
+        // the await is deterministic and does not hang on a regression.
+        tokio::spawn(pump_queue(source_rx, queue_tx))
+            .await
+            .expect("the pump must not panic");
+
+        let mut received = Vec::new();
+        while let Some(event) = queue_rx.recv().await {
+            received.push(event);
+        }
+        assert_eq!(received, (0..QUEUE_CAPACITY as u32).collect::<Vec<_>>());
+    }
+
+    /// When the subscription forwarder goes away, the pump ends and stops draining the
+    /// source, so the broadcaster reclaims the subscriber.
+    #[tokio::test]
+    async fn pump_ends_when_the_client_goes_away() {
+        let mut broadcaster = broadcaster::Broadcaster::new();
+        let source_rx = broadcaster.subscribe();
+        let (queue_tx, queue_rx) = mpsc::channel::<u32>(8);
+
+        drop(queue_rx);
+        broadcaster.broadcast(&1);
+
+        // Either the closed-queue branch or the failed send ends the pump.
+        tokio::spawn(pump_queue(source_rx, queue_tx))
+            .await
+            .expect("the pump must not panic");
+    }
+
+    /// The end of the source queue ends the pump after the buffered events, so the
+    /// forwarder reports the end of the stream to the client.
+    #[tokio::test]
+    async fn pump_ends_when_the_source_ends() {
+        let mut broadcaster = broadcaster::Broadcaster::new();
+        let source_rx = broadcaster.subscribe();
+        broadcaster.broadcast(&1);
+        // The receiver of a broadcaster ends when the broadcaster (holding the senders)
+        // is dropped.
+        drop(broadcaster);
+
+        let (queue_tx, mut queue_rx) = mpsc::channel(8);
+        tokio::spawn(pump_queue(source_rx, queue_tx))
+            .await
+            .expect("the pump must not panic");
+
+        assert_eq!(queue_rx.recv().await, Some(1));
+        assert_eq!(queue_rx.recv().await, None);
+    }
+}

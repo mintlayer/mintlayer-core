@@ -10,13 +10,16 @@ on:
 jobs:
   build:
     runs-on: macos-latest
+    permissions:
+      contents: read
     strategy:
       matrix:
         arch: [aarch64, x86_64]
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
+        persist-credentials: false  # the checkout is only built, never pushed
 
     - name: Extract version from tag
       id: get_version
@@ -24,8 +27,8 @@ jobs:
         VERSION=${GITHUB_REF#refs/tags/}
         VERSION=${VERSION#v}
         # Validate the grammar up front, so a non-semver tag fails here with a clear
-        # message instead of reaching the signing step (the same grammar the Linux and
-        # Windows builders enforce).
+        # message instead of deep inside the packaging steps (the same grammar the
+        # Linux and Windows builders enforce).
         if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
           echo "derived version '$VERSION' is not X.Y.Z[-suffix]; tag a semver release" >&2
           exit 1
@@ -34,7 +37,7 @@ jobs:
         echo "Version extracted: $VERSION"
 
     - name: Set up Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
       with:
         toolchain: stable
         targets: ${{ matrix.arch }}-apple-darwin
@@ -46,19 +49,7 @@ jobs:
     # Note: the version (and the workflow input) are passed through environment
     # variables instead of direct ${{ }} interpolation into the run blocks, so
     # that a crafted tag/ref/input cannot inject shell into the steps.
-    - name: Sign and Notarize GUI
-      env:
-        MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE }}
-        MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-        MACOS_CERTIFICATE_NAME: ${{ secrets.MACOS_CERTIFICATE_NAME }}
-        APPLE_ID: ${{ secrets.APPLE_ID }}
-        APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
-        VERSION: ${{ steps.get_version.outputs.VERSION }}
-      run: |
-        ./build-tools/osx/sign_and_notarize.sh ${{ matrix.arch }} "$VERSION"
-
-    - name: Package Mintlayer Node (without GUI)
+    - name: Package Mintlayer Node
       env:
         VERSION: ${{ steps.get_version.outputs.VERSION }}
         BINARY_LIST: ${{ inputs.binary_list }}
@@ -70,14 +61,8 @@ jobs:
         done
         zip -r "Mintlayer_Node_macos_${VERSION}_${{ matrix.arch }}.zip" "Mintlayer_Node_macos_${VERSION}_${{ matrix.arch }}"
 
-    - name: Upload DMG Artifact (GUI)
-      uses: actions/upload-artifact@v4
-      with:
-        name: Mintlayer_Node_GUI_macos_${{ steps.get_version.outputs.VERSION }}_${{ matrix.arch }}
-        path: Mintlayer_Node_GUI_macos_${{ steps.get_version.outputs.VERSION }}_${{ matrix.arch }}.dmg
-
-    - name: Upload Node Artifact (without GUI)
-      uses: actions/upload-artifact@v4
+    - name: Upload Node Artifact
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: Mintlayer_Node_macos_${{ steps.get_version.outputs.VERSION }}_${{ matrix.arch }}
         path: Mintlayer_Node_macos_${{ steps.get_version.outputs.VERSION }}_${{ matrix.arch }}.zip

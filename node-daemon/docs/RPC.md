@@ -132,7 +132,8 @@ EITHER OF
 
 Returns hex-encoded serialized blocks from the mainchain starting from a given block height.
 
-The number of returned blocks can be capped using the `max_count` parameter.
+The number of returned blocks can be capped using the `max_count` parameter;
+values above the server-side cap are clamped to the cap.
 
 
 Parameters:
@@ -799,6 +800,14 @@ Subscribe to chainstate events, such as new tip.
 
 After a successful subscription, the node will message the subscriber with a message on every event.
 
+Delivery policy: the node keeps up with the events, not with the subscribers. At most
+8 subscriptions are served at a time (a further one is rejected; try again later), and
+at most 1024 events are buffered per subscriber. A subscriber that falls behind by a
+full buffer loses its subscription, which the client sees as the
+"subscription closed by the node: the subscriber fell behind or the stream ended"
+error; a client that cannot keep up re-subscribes and re-derives what it missed
+through the regular chainstate queries.
+
 
 Parameters:
 ```
@@ -871,7 +880,10 @@ stream ends; jsonrpsee-based Rust clients observe that end as `next()` returning
 to subscribe again, re-deriving what it missed from the blocks. The node closes every
 subscription the same way when its trade dispatcher falls more than 64 blocks behind
 the chain. At most 32 subscribers are served at a time; a subscription beyond that is
-rejected with an error.
+rejected with an error. A slot is reclaimed when its client disconnects, when its queue
+overflows, or at the next dispatch after either; note that while no trades are being
+produced at all, connected subscribers keep their slots, so a quiet chain cannot free
+the slots of idle subscriptions.
 
 
 Parameters:
@@ -978,14 +990,36 @@ EITHER OF
 
 ### Method `mempool_transactions`
 
-Get all mempool transactions, in the insertion order.
+Get mempool transactions in the insertion order, up to `max_count` of them,
+starting strictly after the transaction `after` (or from the beginning when
+`after` is `None`).
+
+The response is bounded so that a single call cannot make the mempool clone and
+encode an arbitrary part of the pool on its event loop: when `max_count` is
+`None`, up to `mempool::rpc::DEFAULT_MAX_COUNT` transactions are returned, and a
+`max_count` above `mempool::rpc::MAX_COUNT` is treated as that cap.
+
+A client that needs the whole pool pages through it: each page starts at the last
+transaction of the previous page, and a page that comes back shorter than the
+requested count means the end has been reached. If the cursor transaction has
+since left the pool (it has been confirmed, evicted or replaced), the call fails
+with the `mempool::rpc::CURSOR_EXPIRED_ERROR_MSG` message; a paging client should
+then restart the pagination from the beginning instead of stopping, otherwise it
+would silently miss every transaction inserted after the cursor left the pool.
 
 Note that this call may be expensive.
 
 
 Parameters:
 ```
-{}
+{
+    "max_count": EITHER OF
+         1) number
+         2) null,
+    "after": EITHER OF
+         1) hex string
+         2) null,
+}
 ```
 
 Returns:
@@ -1005,9 +1039,7 @@ Parameters:
 ```
 {
     "tx": hex string,
-    "options": { "trust_policy": EITHER OF
-         1) "Trusted"
-         2) "Untrusted" },
+    "options": { "trust_policy": "Untrusted" },
 }
 ```
 
@@ -1141,7 +1173,16 @@ Returns:
 
 Subscribe to mempool events, such as tx processed.
 
-After a successful subscription, the node will message the subscriber with a message on every event.
+After a successful subscription, the node will message the subscriber with a message
+on every event.
+
+Delivery policy: the node keeps up with the events, not with the subscribers. At most
+8 subscriptions are served at a time (a further one is rejected; try again later), and
+at most 1024 events are buffered per subscriber. A subscriber that falls behind by a
+full buffer loses its subscription, which the client sees as the
+"subscription closed by the node: the subscriber fell behind or the stream ended"
+error; a client that cannot keep up re-subscribes and re-derives what it missed
+through the regular mempool queries.
 
 
 Parameters:
@@ -1466,9 +1507,7 @@ Parameters:
 ```
 {
     "tx": hex string,
-    "options": { "trust_policy": EITHER OF
-         1) "Trusted"
-         2) "Untrusted" },
+    "options": { "trust_policy": "Untrusted" },
 }
 ```
 
@@ -1590,7 +1629,9 @@ hex string
 Collect the search data needed by the `timestamp_searcher` module.
 
 See `timestamp_searcher::collect_timestamp_search_data` for the details about
-the parameters.
+the parameters. The height range length, the distance from the chain tip to the
+range and `seconds_to_check_for_height` are capped; the call fails with an error
+if the caps are exceeded.
 
 
 Parameters:

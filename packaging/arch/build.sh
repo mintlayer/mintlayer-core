@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the mintlayer-node / mintlayer-node-gui Arch packages (.pkg.tar.zst).
+# Build the mintlayer-node Arch package (.pkg.tar.zst).
 #
 # Intended to run inside an archlinux:base container. Arch publishes amd64
 # images only, so:
@@ -15,8 +15,6 @@
 # Usage:
 #   build.sh --package node --arch x86_64|aarch64 --version X.Y.Z \
 #            --binaries-dir DIR --out DIR
-#   build.sh --package gui --arch x86_64|aarch64 --version X.Y.Z \
-#            --gui-binary PATH --repo-root DIR --out DIR
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,7 +26,6 @@ PACKAGE=""
 ARCH=""
 VERSION=""
 BINARIES_DIR=""
-GUI_BINARY=""
 OUT_DIR=""
 REPO_ROOT=""
 
@@ -38,7 +35,6 @@ while [ $# -gt 0 ]; do
         --arch) ARCH="$2"; shift 2 ;;
         --version) VERSION="$2"; shift 2 ;;
         --binaries-dir) BINARIES_DIR="$2"; shift 2 ;;
-        --gui-binary) GUI_BINARY="$2"; shift 2 ;;
         --repo-root) REPO_ROOT="$2"; shift 2 ;;
         --out) OUT_DIR="$2"; shift 2 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
@@ -52,6 +48,10 @@ done
 case "$ARCH" in
     x86_64|aarch64) ;;
     *) echo "invalid --arch: $ARCH (expected x86_64 or aarch64)" >&2; exit 2 ;;
+esac
+case "$PACKAGE" in
+    node) ;;
+    *) echo "invalid --package: $PACKAGE" >&2; exit 2 ;;
 esac
 
 # Sanitize version for Arch (pkgver allows only alphanumerics, dots and
@@ -78,22 +78,16 @@ NATIVE=0
 # ---------------------------------------------------------------------------
 # Cross-target dependency fallback (aarch64 binaries cannot be ldd'd from the
 # amd64 container). Derived from the ldd output of the 1.4.x release binaries
-# and verified against `pacman -F`; the GUI additions cover the libraries that
-# winit/glutin load with dlopen at runtime (they are not recorded as ELF
-# dependencies, but Arch minimal installs may lack them).
+# and verified against `pacman -F`.
 # ---------------------------------------------------------------------------
 FALLBACK_DEPENDS_NODE=(glibc gcc-libs libdbus libusb systemd-libs)
-FALLBACK_DEPENDS_GUI=(libx11 libxcursor libxrandr libxi libxkbcommon wayland libglvnd)
 
 # ---------------------------------------------------------------------------
 # Self-provision build dependencies (no-ops when already present)
 # ---------------------------------------------------------------------------
 pacman -Syu --noconfirm --needed >/dev/null
-# imagemagick: only needed when make-icons.sh has to run (GUI package without
-# pre-generated icons); hicolor-icon-theme: runtime dependency of the GUI
-# package that makepkg verifies. Self-provisioned like the other tools.
 pacman -S --noconfirm --needed --asdeps base-devel sudo namcap help2man file \
-    binutils imagemagick hicolor-icon-theme >/dev/null
+    binutils >/dev/null
 
 BUILD_USER=builduser
 id "$BUILD_USER" >/dev/null 2>&1 || useradd -m "$BUILD_USER"
@@ -120,10 +114,12 @@ if [ "$PACKAGE" = node ]; then
     install -D -m 0644 "$PKG_ROOT/common/udev/51-mintlayer.rules" \
         "$BR/usr/lib/udev/rules.d/51-mintlayer.rules"
 
+    # Owner-only mode: the templates are meant to be edited with RPC passwords
+    # and database credentials, which must not be world-readable.
     for chain in mainnet testnet; do
         for env in node.env wallet-rpc.env api-web-server.env \
                    api-blockchain-scanner.env dns-server.env; do
-            install -D -m 0644 "$PKG_ROOT/common/env/$env" \
+            install -D -m 0600 "$PKG_ROOT/common/env/$env" \
                 "$BR/etc/mintlayer/$chain/$env"
         done
     done
@@ -131,21 +127,6 @@ if [ "$PACKAGE" = node ]; then
     ARTIFACT="Mintlayer_Node_linux_${VERSION}_${ARCH}.pkg.tar.zst"
     PKG_NAME="mintlayer-node"
     PKGBUILD_IN="PKGBUILD-node.in"
-else
-    [ -n "$GUI_BINARY" ] || { echo "--gui-binary required for gui" >&2; exit 2; }
-    install -m 0755 "$GUI_BINARY" "$BR/usr/bin/mintlayer-node-gui"
-    if [ -d "$OUT_DIR/assets/icons/usr" ]; then
-        # Pre-generated hicolor icon set (shared with the deb/rpm builders)
-        cp -r "$OUT_DIR/assets/icons/usr" "$BR/"
-    else
-        "$PKG_ROOT/make-icons.sh" "$REPO_ROOT/build-tools/assets/node-gui-icon_512.png" "$BR"
-    fi
-    install -D -m 0644 "$PKG_ROOT/common/applications/mintlayer-node-gui.desktop" \
-        "$BR/usr/share/applications/mintlayer-node-gui.desktop"
-
-    ARTIFACT="Mintlayer_Node_GUI_linux_${VERSION}_${ARCH}.pkg.tar.zst"
-    PKG_NAME="mintlayer-node-gui"
-    PKGBUILD_IN="PKGBUILD-gui.in"
 fi
 
 # ---------------------------------------------------------------------------
@@ -216,9 +197,6 @@ if [ "$NATIVE" -eq 1 ]; then
     echo "resolved depends:$DEPENDS"
 else
     DEPENDS="${FALLBACK_DEPENDS_NODE[*]}"
-    if [ "$PACKAGE" = gui ]; then
-        DEPENDS="$DEPENDS ${FALLBACK_DEPENDS_GUI[*]}"
-    fi
     echo "cross-target build: using fallback depends:$DEPENDS"
 fi
 

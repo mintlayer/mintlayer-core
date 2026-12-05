@@ -15,6 +15,7 @@
 
 pub mod backend;
 mod default_networking_service;
+mod egress_byte_budget;
 mod peer;
 pub mod types;
 
@@ -44,8 +45,11 @@ pub struct ConnectivityHandle<S: NetworkingService> {
     /// The local addresses of a network service provider.
     local_addresses: Vec<SocketAddress>,
 
-    /// Channel sender for sending commands to Backend
-    cmd_sender: mpsc::UnboundedSender<types::Command>,
+    /// Channel sender for sending commands to Backend.
+    ///
+    /// The channel is bounded (see `BACKEND_CMD_CHAN_BUF_SIZE`) as part of bounding the
+    /// whole egress path; see `send_command` for the error handling.
+    cmd_sender: mpsc::Sender<types::Command>,
 
     /// Channel receiver for receiving connectivity events from Backend
     conn_event_receiver: mpsc::UnboundedReceiver<ConnectivityEvent>,
@@ -56,7 +60,7 @@ pub struct ConnectivityHandle<S: NetworkingService> {
 impl<S: NetworkingService> ConnectivityHandle<S> {
     pub fn new(
         local_addresses: Vec<SocketAddress>,
-        cmd_sender: mpsc::UnboundedSender<types::Command>,
+        cmd_sender: mpsc::Sender<types::Command>,
         conn_event_receiver: mpsc::UnboundedReceiver<ConnectivityEvent>,
     ) -> Self {
         Self {
@@ -66,16 +70,36 @@ impl<S: NetworkingService> ConnectivityHandle<S> {
             _marker: PhantomData,
         }
     }
+
+    /// Send a command to the backend.
+    ///
+    /// The backend consumes commands continuously, so the bounded command channel should
+    /// never fill up in practice; if it does (or if the backend is gone), an error is
+    /// reported rather than the command being silently buffered or dropped.
+    fn send_command(&mut self, command: types::Command) -> crate::Result<()> {
+        self.cmd_sender.try_send(command).map_err(|err| {
+            log::error!("Failed to send a command to the backend: {err}");
+            P2pError::ChannelClosed
+        })
+    }
 }
 
 #[derive(Debug)]
 pub struct MessagingHandle {
-    command_sender: mpsc::UnboundedSender<types::Command>,
+    command_sender: mpsc::Sender<types::Command>,
 }
 
 impl MessagingHandle {
-    pub fn new(command_sender: mpsc::UnboundedSender<types::Command>) -> Self {
+    pub fn new(command_sender: mpsc::Sender<types::Command>) -> Self {
         Self { command_sender }
+    }
+
+    /// Send a command to the backend; see `ConnectivityHandle::send_command` for details.
+    fn send_command(&mut self, command: types::Command) -> crate::Result<()> {
+        self.command_sender.try_send(command).map_err(|err| {
+            log::error!("Failed to send a command to the backend: {err}");
+            P2pError::ChannelClosed
+        })
     }
 }
 
@@ -100,7 +124,7 @@ where
     fn enable_networking(&mut self, enable: bool) -> crate::Result<()> {
         log::debug!("enable_networking called, enable = {enable}");
 
-        Ok(self.cmd_sender.send(types::Command::EnableNetworking { enable })?)
+        self.send_command(types::Command::EnableNetworking { enable })
     }
 
     fn connect(
@@ -113,16 +137,16 @@ where
             address
         );
 
-        Ok(self.cmd_sender.send(types::Command::Connect {
+        self.send_command(types::Command::Connect {
             address,
             local_services_override,
-        })?)
+        })
     }
 
     fn accept(&mut self, peer_id: PeerId) -> crate::Result<()> {
         log::debug!("accept new peer, peer_id: {peer_id}");
 
-        Ok(self.cmd_sender.send(types::Command::Accept { peer_id })?)
+        self.send_command(types::Command::Accept { peer_id })
     }
 
     fn disconnect(
@@ -132,7 +156,7 @@ where
     ) -> crate::Result<()> {
         log::debug!("close connection with remote, peer_id: {peer_id}");
 
-        Ok(self.cmd_sender.send(types::Command::Disconnect { peer_id, reason })?)
+        self.send_command(types::Command::Disconnect { peer_id, reason })
     }
 
     fn send_peer_manager_message(
@@ -140,10 +164,10 @@ where
         peer_id: PeerId,
         message: PeerManagerMessage,
     ) -> crate::Result<()> {
-        Ok(self.cmd_sender.send(types::Command::SendMessage {
+        self.send_command(types::Command::SendMessage {
             peer_id,
             message: message.into(),
-        })?)
+        })
     }
 
     fn local_addresses(&self) -> &[SocketAddress] {
@@ -161,10 +185,10 @@ impl MessagingService for MessagingHandle {
         peer_id: PeerId,
         message: BlockSyncMessage,
     ) -> crate::Result<()> {
-        Ok(self.command_sender.send(types::Command::SendMessage {
+        self.send_command(types::Command::SendMessage {
             peer_id,
             message: message.into(),
-        })?)
+        })
     }
 
     fn send_transaction_sync_message(
@@ -172,10 +196,10 @@ impl MessagingService for MessagingHandle {
         peer_id: PeerId,
         message: TransactionSyncMessage,
     ) -> crate::Result<()> {
-        Ok(self.command_sender.send(types::Command::SendMessage {
+        self.send_command(types::Command::SendMessage {
             peer_id,
             message: message.into(),
-        })?)
+        })
     }
 }
 

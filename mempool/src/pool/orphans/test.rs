@@ -28,6 +28,7 @@ use randomness::RngExt;
 use test_utils::random::{Rng, Seed, make_seedable_rng};
 
 use super::*;
+use crate::tx_origin::RemoteTxOrigin;
 
 fn check_integrity(orphans: &TxOrphanPool) {
     let len = orphans.len();
@@ -245,16 +246,18 @@ fn simulation(#[case] seed: Seed) {
                 assert!(orphans.len() <= len_before);
             }
 
-            // Delete all txs by origin
+            // Delete all txs submitted over one peer connection
             4..=4 => {
-                let origin = TxOrigin::Remote(random_peer_origin(&mut rng));
-                orphans.remove_by_origin_impl(origin);
-                let count = orphans
-                    .maps
-                    .by_origin
-                    .range((origin, InternalId::ZERO)..=(origin, InternalId::MAX))
+                let peer_id = random_peer_origin(&mut rng).peer_id();
+                orphans.remove_by_peer_id(peer_id);
+                let remaining = orphans
+                    .transactions
+                    .iter()
+                    .filter(|entry| {
+                        matches!(entry.origin(), TxOrigin::Remote(o) if o.peer_id() == peer_id)
+                    })
                     .count();
-                assert_eq!(count, 0, "Removing txs by origin {origin:?} failed");
+                assert_eq!(remaining, 0, "Removing txs by peer {peer_id} failed");
             }
 
             // This should not be generated
@@ -303,8 +306,10 @@ fn accounting_tracks_per_origin_occupancy(#[case] seed: Seed) {
     );
     let time = Time::from_secs_since_epoch(0);
 
-    let origin_a = TxOrigin::Remote(RemoteTxOrigin::new(p2p_types::PeerId::from_u64(11)));
-    let origin_b = TxOrigin::Remote(RemoteTxOrigin::new(p2p_types::PeerId::from_u64(12)));
+    let remote_a = RemoteTxOrigin::new(p2p_types::PeerId::from_u64(11));
+    let remote_b = RemoteTxOrigin::new(p2p_types::PeerId::from_u64(12));
+    let origin_a = TxOrigin::Remote(remote_a);
+    let origin_b = TxOrigin::Remote(remote_b);
 
     let mut sizes = BTreeMap::new();
     for (origin, n) in [(origin_a, 3), (origin_b, 2)] {
@@ -327,7 +332,7 @@ fn accounting_tracks_per_origin_occupancy(#[case] seed: Seed) {
     assert_eq!(orphans.local_len(), 0);
     check_integrity(&orphans);
 
-    orphans.remove_by_origin_impl(origin_a);
+    orphans.remove_by_peer_id(remote_a.peer_id());
     assert_eq!(orphans.origin_len(origin_a), 0);
     assert_eq!(orphans.origin_size(origin_a), 0);
     assert_eq!(orphans.origin_len(origin_b), 2);
@@ -346,12 +351,13 @@ fn teardown_purges_zero_count_origin_keys(#[case] seed: Seed) {
     );
     let time = Time::from_secs_since_epoch(0);
 
-    let origin = TxOrigin::Remote(RemoteTxOrigin::new(p2p_types::PeerId::from_u64(21)));
+    let remote = RemoteTxOrigin::new(p2p_types::PeerId::from_u64(21));
+    let origin = TxOrigin::Remote(remote);
     let entry = tx_entry_with_origin(&mut rng, origin, time);
     assert_eq!(orphans.insert(entry), Ok(TxStatus::InOrphanPool));
     assert_eq!(orphans.tracked_origin_count(), 1);
 
-    orphans.remove_by_origin_impl(origin);
+    orphans.remove_by_peer_id(remote.peer_id());
     assert_eq!(orphans.origin_len(origin), 0);
     assert_eq!(
         orphans.tracked_origin_count(),
@@ -671,5 +677,102 @@ fn resubmission_of_expired_orphan_is_rejected_and_swept() {
         Err(OrphanPoolError::Expired)
     );
     assert_eq!(orphans.len(), 0);
+    check_integrity(&orphans);
+}
+
+/// Two inbound connections from one IP address must land in a single reservation group:
+/// entries parked over either connection count against one shared quota, so fresh peer
+/// IDs per reconnect cannot multiply a host's share of the pool. This keys the
+/// reservation; the admission-side quota check is exercised through the mempool policy
+/// (see the orphan starvation scenarios in `pool/tests/orphan_starvation.rs`).
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+fn inbound_connections_from_one_ip_share_one_reservation(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let mut orphans = TxOrphanPool::new(
+        config::DEFAULT_LOCAL_ORPHAN_POOL_CAPACITY,
+        config::DEFAULT_REMOTE_ORPHAN_POOL_CAPACITY_PER_PEER,
+        config::DEFAULT_OUTBOUND_REMOTE_ORPHAN_POOL_CAPACITY_PER_PEER,
+    );
+    let time = Time::from_secs_since_epoch(0);
+
+    let addr = p2p_types::bannable_address::BannableAddress::new(std::net::IpAddr::V4(
+        std::net::Ipv4Addr::new(192, 0, 2, 1),
+    ));
+    let origin_a = TxOrigin::Remote(RemoteTxOrigin::inbound(
+        p2p_types::PeerId::from_u64(11),
+        addr,
+    ));
+    let origin_b = TxOrigin::Remote(RemoteTxOrigin::inbound(
+        p2p_types::PeerId::from_u64(12),
+        addr,
+    ));
+
+    // The connections park their entries alternatingly; all of them must land in one
+    // origin group.
+    let quota = config::DEFAULT_REMOTE_ORPHAN_POOL_CAPACITY_PER_PEER;
+    let parked_per_connection = [quota / 2, quota - quota / 2];
+    for (origin, n) in [(origin_a, parked_per_connection[0]), (origin_b, parked_per_connection[1])]
+    {
+        for _ in 0..n {
+            assert_eq!(
+                orphans
+                    .insert_and_enforce_limits(tx_entry_with_origin(&mut rng, origin, time), time,),
+                Ok(TxStatus::InOrphanPool)
+            );
+        }
+    }
+
+    assert_eq!(orphans.len(), quota);
+    assert_eq!(orphans.origin_len(origin_a), quota);
+    assert_eq!(orphans.origin_len(origin_b), quota);
+    assert_eq!(
+        orphans.tracked_origin_count(),
+        1,
+        "inbound connections from one address must share one reservation key"
+    );
+    check_integrity(&orphans);
+
+    // Push the shared group past its reservation and trim: the two entries beyond the
+    // group's quota go, and both connections' survivors stay in the one group.
+    assert_eq!(
+        orphans.insert(tx_entry_with_origin(&mut rng, origin_a, time)),
+        Ok(TxStatus::InOrphanPool)
+    );
+    assert_eq!(
+        orphans.insert(tx_entry_with_origin(&mut rng, origin_b, time)),
+        Ok(TxStatus::InOrphanPool)
+    );
+    assert_eq!(orphans.len(), quota + 2);
+    assert_eq!(orphans.enforce_max_size(quota), 2);
+    assert_eq!(orphans.origin_len(origin_a), quota);
+    assert_eq!(orphans.tracked_origin_count(), 1);
+    check_integrity(&orphans);
+
+    // Disconnecting one of the two connections removes only that connection's entries;
+    // the shared group keeps the other connection's survivors. Which entries the trim
+    // above took from which connection is not pinned down (equal timestamps), so the
+    // removed count is read from the pool itself.
+    let connection_a = p2p_types::PeerId::from_u64(11);
+    let connection_a_remaining = orphans
+        .transactions
+        .iter()
+        .filter(
+            |entry| matches!(entry.origin(), TxOrigin::Remote(o) if o.peer_id() == connection_a),
+        )
+        .count();
+    assert!(
+        connection_a_remaining > 0,
+        "the trim cannot have taken every entry of one connection in this scenario"
+    );
+    assert_eq!(
+        orphans.remove_by_peer_id(connection_a),
+        connection_a_remaining
+    );
+    assert!(orphans.transactions.iter().all(|entry| {
+        !matches!(entry.origin(), TxOrigin::Remote(o) if o.peer_id() == connection_a)
+    }));
+    assert_eq!(orphans.origin_len(origin_b), orphans.len());
     check_integrity(&orphans);
 }

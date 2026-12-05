@@ -91,6 +91,16 @@ async fn main() -> Result<(), ApiServerScannerError> {
     )
     .await?;
 
+    // The indexer assumes a single writer per database; enforce it with a
+    // session-level advisory lock held for the daemon's lifetime, so an
+    // accidentally duplicated daemon fails fast with a clear error instead
+    // of silently corrupting the accounting with interleaved batches. The
+    // lock is released when this guard (or the process) is dropped.
+    let _single_writer_lock = storage
+        .acquire_single_writer_lock()
+        .await
+        .map_err(ApiServerScannerError::PostgresConnectionError)?;
+
     run(
         &chain_config,
         node_rpc_address.to_string(),

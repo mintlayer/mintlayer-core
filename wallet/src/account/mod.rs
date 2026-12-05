@@ -1086,10 +1086,12 @@ impl<K: AccountKeyChains> Account<K> {
             outputs.push(TxOutput::Transfer(output_value, output_destination));
         }
 
+        let next_block_height =
+            crate::wallet::checked_next_height(self.account_info.best_block_height())?;
         let version = self
             .chain_config
             .chainstate_upgrades()
-            .version_at_height(self.account_info.best_block_height().next_height())
+            .version_at_height(next_block_height)
             .1
             .orders_version();
 
@@ -1143,10 +1145,12 @@ impl<K: AccountKeyChains> Account<K> {
             self.get_new_address(db_tx, KeyPurpose::ReceiveFunds)?.1.into_object()
         };
 
+        let next_block_height =
+            crate::wallet::checked_next_height(self.account_info.best_block_height())?;
         let version = self
             .chain_config
             .chainstate_upgrades()
-            .version_at_height(self.account_info.best_block_height().next_height())
+            .version_at_height(next_block_height)
             .1
             .orders_version();
 
@@ -1417,11 +1421,9 @@ impl<K: AccountKeyChains> Account<K> {
             mempool_config,
         )?;
 
-        let new_token_id = make_token_id(
-            &self.chain_config,
-            self.account_info.best_block_height().next_height(),
-            request.inputs(),
-        )?;
+        let next_block_height =
+            crate::wallet::checked_next_height(self.account_info.best_block_height())?;
+        let new_token_id = make_token_id(&self.chain_config, next_block_height, request.inputs())?;
 
         // update the dummy_token_id with the new_token_id
         let old_token_id = request
@@ -1871,6 +1873,16 @@ impl<K: AccountKeyChains> Account<K> {
         Ok(())
     }
 
+    /// Reload the entire account state (keys, output cache, account info) from DB
+    /// to resynchronize memory after a rolled-back write transaction.
+    pub fn reload_from_database(
+        &mut self,
+        db_tx: &impl WalletStorageReadLocked,
+    ) -> WalletResult<()> {
+        *self = Self::load_from_database(self.chain_config.clone(), db_tx, &self.get_account_id())?;
+        Ok(())
+    }
+
     /// Add, rename or delete a label for a standalone address
     pub fn standalone_address_label_rename(
         &mut self,
@@ -2096,31 +2108,28 @@ impl<K: AccountKeyChains> Account<K> {
     ) -> WalletResult<bool> {
         self.mark_created_stake_pool_as_seen(output, db_tx)?;
 
+        let mut found = false;
+        // Process all destinations (without short-circuiting), so that keys used by later
+        // destinations are marked as used too.
         for destination in self.collect_output_destinations(output) {
             match destination {
                 Destination::PublicKeyHash(pkh) => {
-                    let found = self.key_chain.mark_public_key_hash_as_used(db_tx, &pkh)?;
-                    if found || self.key_chain.is_public_key_hash_watched(pkh) {
-                        return Ok(true);
-                    }
+                    found |= self.key_chain.mark_public_key_hash_as_used(db_tx, &pkh)?;
+                    found |= self.key_chain.is_public_key_hash_watched(pkh);
                 }
                 Destination::PublicKey(pk) => {
-                    let found = self.key_chain.mark_public_key_as_used(db_tx, &pk)?;
-                    if found || self.key_chain.is_public_key_watched(pk.clone()) {
-                        return Ok(true);
-                    }
+                    found |= self.key_chain.mark_public_key_as_used(db_tx, &pk)?;
+                    found |= self.key_chain.is_public_key_watched(pk.clone());
                 }
-                Destination::AnyoneCanSpend => return Ok(false),
+                Destination::AnyoneCanSpend => {}
                 Destination::ClassicMultisig(_) => {
-                    if self.key_chain.get_multisig_challenge(&destination).is_some() {
-                        return Ok(true);
-                    }
+                    found |= self.key_chain.get_multisig_challenge(&destination).is_some();
                 }
                 Destination::ScriptHash(_) => {}
             }
         }
 
-        Ok(false)
+        Ok(found)
     }
 
     /// check if the output is a CreateStakePool and check if the VRF key or decommission_key
@@ -2384,12 +2393,13 @@ impl<K: AccountKeyChains> Account<K> {
         common_block_height: BlockHeight,
         blocks: &[Block],
     ) -> WalletResult<bool> {
-        assert!(!blocks.is_empty());
-        assert!(
+        ensure!(!blocks.is_empty(), WalletError::ScanNoBlocks);
+        ensure!(
             common_block_height <= self.account_info.best_block_height(),
-            "Invalid common block height: {}, current block height: {}",
-            common_block_height,
-            self.account_info.best_block_height(),
+            WalletError::ScanInvalidCommonBlockHeight {
+                common_block_height,
+                best_block_height: self.account_info.best_block_height(),
+            }
         );
 
         if self.account_info.best_block_height() > common_block_height {
@@ -2399,8 +2409,12 @@ impl<K: AccountKeyChains> Account<K> {
         let new_tx_was_added = blocks.iter().enumerate().try_fold(
             false,
             |mut new_tx_was_added, (index, block)| -> WalletResult<bool> {
-                let block_height =
-                    BlockHeight::new(common_block_height.into_int() + index as u64 + 1);
+                let block_height = common_block_height
+                    .into_int()
+                    .checked_add(index as u64)
+                    .and_then(|height| height.checked_add(1))
+                    .map(BlockHeight::new)
+                    .ok_or(WalletError::ScanBlockHeightOverflow)?;
                 let wallet_tx = WalletTx::Block(BlockData::from_block(block, block_height));
 
                 new_tx_was_added |=
@@ -2429,8 +2443,13 @@ impl<K: AccountKeyChains> Account<K> {
         )?;
 
         // Update best_block_height and best_block_id only after successful commit call!
-        let best_block_height = (common_block_height.into_int() + blocks.len() as u64).into();
-        let best_block_id = blocks.last().expect("blocks not empty").header().block_id().into();
+        let best_block_height = common_block_height
+            .into_int()
+            .checked_add(blocks.len() as u64)
+            .ok_or(WalletError::ScanBlockHeightOverflow)?
+            .into();
+        let best_block_id =
+            blocks.last().ok_or(WalletError::ScanNoBlocks)?.header().block_id().into();
 
         self.account_info.update_best_block(best_block_height, best_block_id);
         db_tx.set_account(&self.key_chain.get_account_id(), &self.account_info)?;

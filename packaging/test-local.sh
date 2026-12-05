@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Local replica of the release packaging pipeline (.github/workflows/release_linux.yml).
 #
-# Builds (or reuses) the release binaries, then produces and validates all four
-# native packages exactly the way CI does: same container images, same scripts,
+# Builds (or reuses) the release binaries, then produces and validates the full
+# native package matrix exactly the way CI does: same container images, same scripts,
 # same gates. Run this before tagging a release — the tag build should be a
 # formality.
 #
@@ -108,7 +108,7 @@ else
     # Building inside the deb container guarantees the binaries run on the
     # oldest supported distro. Cargo caches live in named volumes so repeat
     # runs are incremental.
-    CONTAINER_PACKAGES="${NODE_BINARIES[*]} node-gui"
+    CONTAINER_PACKAGES="${NODE_BINARIES[*]}"
     docker run --rm -v "$REPO_ROOT:/work" -w /work \
         -v mintlayer-cargo-home:/usr/local/cargo \
         -e CARGO_TARGET_DIR=/work/target-debian \
@@ -151,24 +151,6 @@ run_step() { # run_step <label> <cmd...> — records the result, never aborts
 }
 
 # ---------------------------------------------------------------------------
-# Pre-generate the hicolor icon set once (shared by all builders,
-# avoids ImageMagick in the fedora/arch containers)
-# ---------------------------------------------------------------------------
-if [ ! -d "$DIST/assets/icons/usr/share/icons" ]; then
-    run_step "icons" \
-        docker run --rm -v "$REPO_ROOT:/work" -w /work debian:12 \
-        bash -ec "
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get update -qq && apt-get install -y -qq imagemagick >/dev/null
-            packaging/make-icons.sh build-tools/assets/node-gui-icon_512.png packaging/dist/assets/icons
-        "
-fi
-
-# node-gui binary lives in the same target dir as the other binaries
-GUI_BIN="${BIN_DIR[${ARCHES[0]}]}/node-gui"
-test -f "$GUI_BIN" || { echo "node-gui binary not found at $GUI_BIN" >&2; exit 1; }
-
-# ---------------------------------------------------------------------------
 # Packaging matrix: for each arch, deb (in debian:12) + rpm (in the pinned
 # $FEDORA_IMAGE)
 # ---------------------------------------------------------------------------
@@ -192,26 +174,12 @@ for arch in "${ARCHES[@]}"; do
             --debarch "$debarch" --binaries-dir "$CONTAINER_BIN_DIR" \
             --out /work/packaging/dist
 
-    # --- deb: gui ---
-    run_step "deb mintlayer-node-gui ($debarch)" \
-        docker run --rm $platform -v "$REPO_ROOT:/work" -w /work debian:12 \
-        packaging/deb/build.sh --package gui --version "$VERSION" \
-            --debarch "$debarch" --gui-binary "$CONTAINER_BIN_DIR/node-gui" \
-            --repo-root /work --out /work/packaging/dist
-
     # --- rpm: node (repackaging only, cross-target safe without emulation) ---
     run_step "rpm mintlayer-node ($arch)" \
         docker run --rm -v "$REPO_ROOT:/work" -w /work "$FEDORA_IMAGE" \
         packaging/rpm/build.sh --package node --rpmarch "$arch" --version "$VERSION" \
             --binaries-dir "$CONTAINER_BIN_DIR" \
             --out /work/packaging/dist
-
-    # --- rpm: gui ---
-    run_step "rpm mintlayer-node-gui ($arch)" \
-        docker run --rm -v "$REPO_ROOT:/work" -w /work "$FEDORA_IMAGE" \
-        packaging/rpm/build.sh --package gui --rpmarch "$arch" --version "$VERSION" \
-            --gui-binary "$CONTAINER_BIN_DIR/node-gui" \
-            --repo-root /work --out /work/packaging/dist
 
     # --- arch pkg: repackaging only; Arch images are amd64-only, so the
     # arm64 leg is cross-targeted from the amd64 container (like rpm) ---
@@ -221,33 +189,17 @@ for arch in "${ARCHES[@]}"; do
             --binaries-dir "$CONTAINER_BIN_DIR" \
             --out /work/packaging/dist
 
-    run_step "pkg mintlayer-node-gui ($arch)" \
-        docker run --rm -v "$REPO_ROOT:/work" -w /work "$ARCH_IMAGE" \
-        packaging/arch/build.sh --package gui --arch "$arch" --version "$VERSION" \
-            --gui-binary "$CONTAINER_BIN_DIR/node-gui" \
-            --repo-root /work --out /work/packaging/dist
-
     # --- smoke tests in fresh containers ---
     if [ "$SKIP_SMOKE" -eq 0 ]; then
         run_step "smoke deb node ($debarch)" \
             docker run --rm $platform -v "$REPO_ROOT:/work" -w /work debian:12 \
             packaging/checks/smoke-deb.sh packaging/dist/Mintlayer_Node_linux_${VERSION}_${debarch}.deb \
-            mintlayer-node node
-
-        run_step "smoke deb gui ($debarch)" \
-            docker run --rm $platform -v "$REPO_ROOT:/work" -w /work debian:12 \
-            packaging/checks/smoke-deb.sh packaging/dist/Mintlayer_Node_GUI_linux_${VERSION}_${debarch}.deb \
-            mintlayer-node-gui gui
+            mintlayer-node
 
         run_step "smoke rpm node ($arch)" \
             docker run --rm -v "$REPO_ROOT:/work" -w /work "$FEDORA_IMAGE" \
             packaging/checks/smoke-rpm.sh packaging/dist/Mintlayer_Node_linux_${VERSION}_${arch}.rpm \
-            mintlayer-node node
-
-        run_step "smoke rpm gui ($arch)" \
-            docker run --rm -v "$REPO_ROOT:/work" -w /work "$FEDORA_IMAGE" \
-            packaging/checks/smoke-rpm.sh packaging/dist/Mintlayer_Node_GUI_linux_${VERSION}_${arch}.rpm \
-            mintlayer-node-gui gui
+            mintlayer-node
 
         # The aarch64 leg relies on the qemu binfmt handlers (already required
         # for the deb/rpm arm64 smoke tests) plus smoke-arch.sh's foreign-arch
@@ -257,10 +209,6 @@ for arch in "${ARCHES[@]}"; do
             packaging/checks/smoke-arch.sh packaging/dist/Mintlayer_Node_linux_${VERSION}_${arch}.pkg.tar.zst \
             mintlayer-node node "$arch"
 
-        run_step "smoke pkg gui ($arch)" \
-            docker run --rm -v "$REPO_ROOT:/work" -w /work "$ARCH_IMAGE" \
-            packaging/checks/smoke-arch.sh packaging/dist/Mintlayer_Node_GUI_linux_${VERSION}_${arch}.pkg.tar.zst \
-            mintlayer-node-gui gui "$arch"
     fi
 done
 

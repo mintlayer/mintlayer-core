@@ -289,6 +289,34 @@ mod tests {
     }
 
     #[test]
+    fn chainstate_unknown_keys_rejected() {
+        // Direct deserialization of the chainstate config struct.
+        assert!(toml::from_str::<ChainstateConfigFile>("max_orphan_blockz = 10").is_err());
+        // Known keys are still accepted.
+        let config: ChainstateConfigFile =
+            toml::from_str("max_orphan_blocks = 10\nmax_tip_age = 60").unwrap();
+        assert_eq!(config.max_orphan_blocks, Some(10));
+        assert_eq!(config.max_tip_age, Some(60));
+    }
+
+    #[test]
+    fn chainstate_section_unknown_keys_rejected() {
+        // The same guarantee through the `[chainstate]` section of the node
+        // config file, where ChainstateConfigFile is flattened into
+        // ChainstateLauncherConfigFile (`deny_unknown_fields` is not usable
+        // on that struct itself, hence its manual Deserialize impl).
+        let known = "[chainstate]\nmax_db_commit_attempts = 10\n";
+        let config: NodeConfigFile = toml::from_str(known).unwrap();
+        assert_eq!(
+            config.chainstate.unwrap().chainstate_config.max_db_commit_attempts,
+            Some(10)
+        );
+
+        let unknown = "[chainstate]\nmax_db_commit_attemptz = 10\n";
+        assert!(toml::from_str::<NodeConfigFile>(unknown).is_err());
+    }
+
+    #[test]
     fn read_config_file_nonexistent() {
         let dir = tempfile::TempDir::new().unwrap();
         let config_path = dir.path().join("config.toml");

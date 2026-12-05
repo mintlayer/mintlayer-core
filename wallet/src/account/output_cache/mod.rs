@@ -988,10 +988,23 @@ impl OutputCache {
 
         let in_inputs = unconfirmed_tx.inputs().iter().any(|input| match input {
             TxInput::Utxo(outpoint) => self.txs.get(&outpoint.source_id()).is_some_and(|tx| {
-                let output =
-                    tx.outputs().get(outpoint.output_index() as usize).expect("must be present");
-
-                output_uses_frozen_token(output)
+                match tx.outputs().get(outpoint.output_index() as usize) {
+                    Some(output) => output_uses_frozen_token(output),
+                    None => {
+                        // A misbehaving node can provide a tx spending an outpoint that
+                        // references a non-existent output index of a cached source tx.
+                        // Such a tx cannot pass validation chain-side, so treat the input
+                        // as not using the frozen token instead of aborting the wallet.
+                        logging::log::warn!(
+                            "Tx {:?} spends an out-of-range output {} of {:?}; \
+                             ignoring it in the frozen token check",
+                            unconfirmed_tx.id(),
+                            outpoint.output_index(),
+                            outpoint.source_id(),
+                        );
+                        false
+                    }
+                }
             }),
             TxInput::AccountCommand(_, cmd) => match cmd {
                 AccountCommand::LockTokenSupply(token_id)
@@ -1143,7 +1156,7 @@ impl OutputCache {
                     }
                     let issuing_height_estimate = match block_info {
                         Some(info) => info.height,
-                        None => best_block_height.next_height(),
+                        None => crate::wallet::checked_next_height(best_block_height)?,
                     };
                     let token_id =
                         make_token_id(chain_config, issuing_height_estimate, tx.inputs())?;
@@ -1188,6 +1201,20 @@ impl OutputCache {
         for input in tx.inputs() {
             match input {
                 TxInput::Utxo(outpoint) => {
+                    // A misbehaving node can provide a tx spending an outpoint that references
+                    // a non-existent output index of a cached source tx. Skip caching such an
+                    // impossible input: the tx cannot pass validation chain-side.
+                    if self.txs.get(&outpoint.source_id()).is_some_and(|source_tx| {
+                        outpoint.output_index() as usize >= source_tx.outputs().len()
+                    }) {
+                        logging::log::warn!(
+                            "Tx {:?} spends an out-of-range output {} of {:?}; skipping the input",
+                            tx_id,
+                            outpoint.output_index(),
+                            outpoint.source_id(),
+                        );
+                        continue;
+                    }
                     self.consumed.insert(outpoint.clone(), tx.state());
                     if let Some(descendants) =
                         self.unconfirmed_descendants.get_mut(&outpoint.source_id())

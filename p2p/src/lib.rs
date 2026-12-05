@@ -329,6 +329,13 @@ pub fn make_p2p<S: PeerDbStorage + 'static>(
     monotonic_time_getter: MonotonicTimeGetter,
     peerdb_storage: S,
 ) -> Result<P2pInit<S>> {
+    let effective_max_clock_diff =
+        p2p_config.checked_effective_max_clock_diff().ok_or_else(|| {
+            P2pError::InvalidConfigurationValue(
+                "Effective max clock diff overflows Duration".to_owned(),
+            )
+        })?;
+
     match chain_config.chain_type() {
         ChainType::Mainnet | ChainType::Testnet | ChainType::Signet => {
             // These are protocol-sensitive parameters and changing them has to be done with care.
@@ -343,20 +350,20 @@ pub fn make_p2p<S: PeerDbStorage + 'static>(
             //   This may interact with other timeouts.
             //
             // For more details, see `Peer::handshake` and `P2pConfig`.
-            assert_eq!(
-                *p2p_config.backend_config.peer_handshake_timeout,
-                Duration::from_secs(10),
-                "Handshake timeout changed"
+            ensure!(
+                *p2p_config.backend_config.peer_handshake_timeout == Duration::from_secs(10),
+                P2pError::InvalidConfigurationValue("Handshake timeout changed".to_owned())
             );
-            assert_eq!(
-                *p2p_config.max_clock_diff,
-                Duration::from_secs(10),
-                "Max clock diff changed"
+            ensure!(
+                *p2p_config.max_clock_diff == Duration::from_secs(10),
+                P2pError::InvalidConfigurationValue("Max clock diff changed".to_owned())
             );
-            assert!(
-                p2p_config.effective_max_clock_diff()
+            ensure!(
+                effective_max_clock_diff
                     < chain_config.max_future_block_time_offset(BlockHeight::zero()),
-                "Effective max clock diff exceeds future block tolerance",
+                P2pError::InvalidConfigurationValue(
+                    "Effective max clock diff exceeds future block tolerance".to_owned(),
+                )
             );
         }
         ChainType::Regtest => (),
@@ -367,10 +374,17 @@ pub fn make_p2p<S: PeerDbStorage + 'static>(
     // blaming the peer for being unresponsive while we wait for blocks in the future to be
     // acceptable to the consensus machinery, the responsiveness timeout has to be greater than
     // the effective max clock diff (ideally by some margin).
-    assert!(
-        p2p_config.effective_max_clock_diff()
-            <= *p2p_config.sync_stalling_timeout + Duration::from_secs(1),
-        "Stalling timeout must be greater than effective max clock diff"
+    let max_stalling_tolerance = p2p_config
+        .sync_stalling_timeout
+        .checked_add(Duration::from_secs(1))
+        .ok_or_else(|| {
+            P2pError::InvalidConfigurationValue("Sync stalling timeout overflow".to_owned())
+        })?;
+    ensure!(
+        effective_max_clock_diff <= max_stalling_tolerance,
+        P2pError::InvalidConfigurationValue(
+            "Stalling timeout must be greater than effective max clock diff".to_owned(),
+        )
     );
 
     // Perform some early checks to prevent a failure in the run method.

@@ -66,6 +66,7 @@ use wallet_types::{
     },
     signature_status::SignatureStatus,
     utxo_types::{UtxoState, UtxoType},
+    wallet_type::WalletControllerMode,
     with_locked::WithLocked,
 };
 
@@ -1298,12 +1299,14 @@ where
             self.additional_info_for_order_update_tx(order_id, &order_info).await?;
 
         let ask_currency_decimals = match order_info.initially_asked.token_id() {
-            Some(token_id) => tx_additional_info
-                .get_token_info(token_id)
-                .expect(
-                    "token info should be present after additional_info_for_order_update_tx call",
-                )
-                .num_decimals,
+            Some(token_id) => {
+                tx_additional_info
+                    .get_token_info(token_id)
+                    // Note: the token info is fetched from the node above; a response without it
+                    // is malformed and must not abort the wallet.
+                    .ok_or(ControllerError::InvalidTokenId)?
+                    .num_decimals
+            }
             None => self.chain_config.coin_decimals(),
         };
 
@@ -1498,7 +1501,20 @@ where
         ControllerError<T>,
     > {
         let ptx = match tx {
-            TransactionToSign::Partial(ptx) => ptx,
+            TransactionToSign::Partial(ptx) => {
+                // The caller supplies the UTXO payloads a hardware wallet displays and that
+                // commit into the sighash. Cross-check every one against the node so a crafted
+                // PTX cannot put attacker-authored values onto the device: theft is already
+                // blocked on-chain by the sighash commitments, but a mismatch means the signed
+                // transaction is invalid regardless, so fail closed before signing.
+                //
+                // A cold wallet has no node connection to verify against (its request file is
+                // the trust root), so the cross-check only applies to hot wallets.
+                if self.rpc_client.is_cold_wallet_node().await != WalletControllerMode::Cold {
+                    cross_check_ptx_input_utxos(&self.rpc_client, &ptx).await?;
+                }
+                ptx
+            }
             TransactionToSign::Tx(tx) => {
                 tx_to_partially_signed_tx(&self.rpc_client, self.wallet, tx, None).await?
             }
@@ -1727,4 +1743,37 @@ where
             id,
         ))
     }
+}
+
+/// Cross-checks the UTXO payloads a caller attached to a partially signed
+/// transaction against the node's view before the transaction is handed to the
+/// signer. Account-command inputs carry no UTXO payload and are skipped, as are
+/// inputs the node does not know: chained flows legitimately spend outputs of
+/// transactions that are not on-chain yet, and consensus rejects anything
+/// invalid at submission time.
+pub(crate) async fn cross_check_ptx_input_utxos<N: NodeInterface>(
+    rpc_client: &N,
+    ptx: &PartiallySignedTransaction,
+) -> Result<(), ControllerError<N>> {
+    for (input, input_utxo) in ptx.tx().inputs().iter().zip(ptx.input_utxos()) {
+        // Account-command inputs carry no UTXO payload to cross-check.
+        let Some(outpoint) = input.utxo_outpoint().cloned() else {
+            continue;
+        };
+        let Some(node_utxo) = rpc_client
+            .get_utxo(outpoint.clone())
+            .await
+            .map_err(ControllerError::NodeCallError)?
+        else {
+            // Off-chain input: nothing on the node to compare against.
+            continue;
+        };
+        ensure!(
+            input_utxo.as_ref() == Some(&node_utxo),
+            ControllerError::WalletError(WalletError::PartiallySignedTransactionUtxoMismatch(
+                outpoint
+            ))
+        );
+    }
+    Ok(())
 }

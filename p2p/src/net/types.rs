@@ -311,6 +311,10 @@ pub enum SyncingEvent {
         common_services: Services,
         direction: ConnectionDirection,
         protocol_version: SupportedProtocolVersion,
+        /// Address of the remote endpoint of the connection. Read-only context: the sync
+        /// layer forwards it to the mempool with incoming transactions, so inbound
+        /// connections from one IP share a single orphan-pool reservation.
+        address: SocketAddress,
         block_sync_msg_receiver: Receiver<BlockSyncMessage>,
         transaction_sync_msg_receiver: Receiver<TransactionSyncMessage>,
     },

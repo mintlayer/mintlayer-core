@@ -54,7 +54,8 @@ async fn descendant_of_expired_entry(#[case] seed: Seed) -> anyhow::Result<()> {
         start_chainstate(chainstate),
         mock_clock,
         StoreMemoryUsageEstimator,
-    );
+    )
+    .unwrap();
     mempool.add_transaction_test(parent)?.assert_in_mempool();
 
     let flags = 0;
@@ -115,7 +116,8 @@ async fn only_expired_entries_removed(#[case] seed: Seed) -> anyhow::Result<()> 
         chainstate_interface,
         mock_clock,
         StoreMemoryUsageEstimator,
-    );
+    )
+    .unwrap();
 
     let parent_id = parent.transaction().get_id();
     mempool.add_transaction_test(parent.clone())?.assert_in_mempool();

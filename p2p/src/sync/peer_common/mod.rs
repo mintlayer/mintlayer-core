@@ -26,7 +26,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     PeerManagerEvent, Result,
+    disconnection_reason::DisconnectionReason,
     error::{P2pError, PeerError},
+    peer_manager_event::PeerDisconnectionDbAction,
     utils::oneshot_nofail,
 };
 
@@ -94,7 +96,10 @@ pub async fn handle_message_processing_result(
         | P2pError::PeerError(_)
         | P2pError::NoiseHandshakeError(_)
         | P2pError::InvalidConfigurationValue(_)
-        | P2pError::ConnectionValidationFailed(_)) => panic!("Unexpected error {e:?}"),
+        | P2pError::ConnectionValidationFailed(_)) => {
+            utils::debug_panic_or_log!("Unexpected error {e:?}");
+            Ok(())
+        }
 
         // Fatal errors, simply propagate them to stop the sync manager.
         // Note: due to how error types are currently organized, a storage error can
@@ -113,6 +118,43 @@ pub async fn handle_message_processing_result(
             expected_version: _,
             actual_version: _,
         }) => Err(e),
+    }
+}
+
+/// Ask the peer manager to disconnect the peer, without affecting its ban score.
+///
+/// A peer task that failed just ends, so without an explicit disconnect request the
+/// connection would linger until the peer sends its next message, while the stalling
+/// detection for this peer is inactive.
+pub async fn disconnect_peer_on_task_failure(
+    peer_mgr_event_sender: &UnboundedSender<PeerManagerEvent>,
+    peer_id: PeerId,
+    error: &P2pError,
+) {
+    let (response_sender, response_receiver) = oneshot_nofail::channel();
+    if let Err(e) = peer_mgr_event_sender.send(PeerManagerEvent::Disconnect(
+        peer_id,
+        PeerDisconnectionDbAction::Keep,
+        Some(DisconnectionReason::CustomMessage(format!(
+            "peer task failed: {error}"
+        ))),
+        response_sender,
+    )) {
+        log::warn!("[peer id = {peer_id}] failed to send the disconnect request: {e}");
+        return;
+    }
+    let disconnect_result = response_receiver.await.map_or_else(
+        |_| Err(P2pError::ChannelClosed),
+        |res| {
+            // The peer could have already been disconnected by the other peer task
+            res.or_else(|e| match e {
+                P2pError::PeerError(PeerError::PeerDoesntExist) => Ok(()),
+                e => Err(e),
+            })
+        },
+    );
+    if let Err(e) = disconnect_result {
+        log::warn!("[peer id = {peer_id}] failed to disconnect the peer: {e}");
     }
 }
 

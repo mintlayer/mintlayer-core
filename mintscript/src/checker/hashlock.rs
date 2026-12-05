@@ -24,6 +24,9 @@ pub enum HashlockError {
 
     #[error("Preimage doesn't match the hash")]
     HashMismatch,
+
+    #[error("Unsupported hashlock hash type")]
+    UnsupportedHashType,
 }
 
 impl From<std::convert::Infallible> for HashlockError {
@@ -75,9 +78,7 @@ impl HashlockChecker for StandardHashlockChecker {
             HashChallenge::Ripemd160(_)
             | HashChallenge::Sha1(_)
             | HashChallenge::Sha256(_)
-            | HashChallenge::Hash256(_) => {
-                unimplemented!()
-            }
+            | HashChallenge::Hash256(_) => return Err(HashlockError::UnsupportedHashType),
         }
         Ok(())
     }

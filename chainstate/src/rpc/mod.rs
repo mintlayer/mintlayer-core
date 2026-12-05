@@ -49,6 +49,12 @@ pub use types::{
     signed_transaction::RpcSignedTransaction,
 };
 
+/// The maximum number of blocks a `chainstate_get_mainchain_blocks` request can
+/// return. Every block is read and hex-encoded while the chainstate read lock is
+/// held, so an uncapped request materializes the whole chain in one response,
+/// which can exhaust memory or stall other readers for minutes.
+const GET_MAINCHAIN_BLOCKS_MAX_COUNT: usize = 10_000;
+
 #[rpc::describe]
 #[rpc::rpc(server, client, namespace = "chainstate")]
 trait ChainstateRpc {
@@ -75,7 +81,8 @@ trait ChainstateRpc {
 
     /// Returns hex-encoded serialized blocks from the mainchain starting from a given block height.
     ///
-    /// The number of returned blocks can be capped using the `max_count` parameter.
+    /// The number of returned blocks can be capped using the `max_count` parameter;
+    /// values above the server-side cap are clamped to the cap.
     #[method(name = "get_mainchain_blocks")]
     async fn get_mainchain_blocks(
         &self,
@@ -222,6 +229,14 @@ trait ChainstateRpc {
     /// Subscribe to chainstate events, such as new tip.
     ///
     /// After a successful subscription, the node will message the subscriber with a message on every event.
+    ///
+    /// Delivery policy: the node keeps up with the events, not with the subscribers. At most
+    /// 8 subscriptions are served at a time (a further one is rejected; try again later), and
+    /// at most 1024 events are buffered per subscriber. A subscriber that falls behind by a
+    /// full buffer loses its subscription, which the client sees as the
+    /// "subscription closed by the node: the subscriber fell behind or the stream ended"
+    /// error; a client that cannot keep up re-subscribes and re-derives what it missed
+    /// through the regular chainstate queries.
     #[subscription(name = "subscribe_to_events", item = RpcEvent)]
     async fn subscribe_to_events(&self) -> rpc::subscription::Reply;
 
@@ -274,7 +289,10 @@ trait ChainstateRpc {
     /// to subscribe again, re-deriving what it missed from the blocks. The node closes every
     /// subscription the same way when its trade dispatcher falls more than 64 blocks behind
     /// the chain. At most 32 subscribers are served at a time; a subscription beyond that is
-    /// rejected with an error.
+    /// rejected with an error. A slot is reclaimed when its client disconnects, when its queue
+    /// overflows, or at the next dispatch after either; note that while no trades are being
+    /// produced at all, connected subscribers keep their slots, so a quiet chain cannot free
+    /// the slots of idle subscriptions.
     #[subscription(
         name = "dex_subscribe_to_trades",
         unsubscribe = "dex_unsubscribe_to_trades",
@@ -361,6 +379,7 @@ impl ChainstateRpcServer for super::ChainstateHandle {
         from: BlockHeight,
         max_count: usize,
     ) -> RpcResult<Vec<HexEncoded<Block>>> {
+        let max_count = max_count.min(GET_MAINCHAIN_BLOCKS_MAX_COUNT);
         let blocks: Vec<Block> = rpc::handle_result(
             self.call(move |this| this.get_mainchain_blocks(from, max_count)).await,
         )?;
@@ -608,7 +627,12 @@ impl ChainstateRpcServer for super::ChainstateHandle {
 
     async fn subscribe_to_events(&self, pending: subscription::Pending) -> subscription::Reply {
         let event_rx = self.call_mut(move |this| this.subscribe_to_rpc_events()).await?;
-        rpc::subscription::connect_broadcast_map(event_rx, pending, RpcEvent::from_event).await
+        // Note: the subscription is bounded (a subscriber cap and a per-subscriber event
+        // buffer with a slow-subscriber drop policy), so a credential holder reading slower
+        // than the events are produced cannot make the node buffer them without bound; see
+        // the trait documentation for the delivery policy.
+        rpc::subscription::connect_bounded_broadcast_map(event_rx, pending, RpcEvent::from_event)
+            .await
     }
 
     async fn dex_subscribe_to_trades(
@@ -633,7 +657,14 @@ impl ChainstateRpcServer for super::ChainstateHandle {
                     rpc::subscription::reject(pending, err).await;
                     return Ok(());
                 }
-                Err(err) => return Err(err.into()),
+                // the chainstate handle call itself failed, e.g. the node is shutting down:
+                // an error returned from a subscription method does not reach the client, so
+                // the pending subscription is rejected explicitly instead of being left hanging;
+                // the failure is not a client mistake, so it is reported as an internal error
+                Err(err) => {
+                    rpc::subscription::reject_internal(pending, err).await;
+                    return Ok(());
+                }
             };
         rpc::subscription::connect_mpsc_map(trade_rx, pending, |trade| {
             RpcDexTradeEvent::from_trade(&trade)
@@ -714,6 +745,29 @@ mod test {
 
             let res: RpcCallResult<Value> = rpc.call("chainstate_block_id_at_height", [1u32]).await;
             assert!(matches!(res, Ok(Value::Null)));
+        })
+        .await
+    }
+
+    // An oversized request resolves to exactly what the cap-sized request
+    // returns, instead of materializing an unbounded number of blocks.
+    #[tokio::test]
+    async fn get_mainchain_blocks_max_count_is_clamped() {
+        with_chainstate(|handle| async {
+            let rpc = handle.into_rpc();
+
+            let oversized: RpcCallResult<Value> =
+                rpc.call("chainstate_get_mainchain_blocks", [1u64, u64::MAX]).await;
+            let capped: RpcCallResult<Value> = rpc
+                .call(
+                    "chainstate_get_mainchain_blocks",
+                    [1u64, GET_MAINCHAIN_BLOCKS_MAX_COUNT as u64],
+                )
+                .await;
+
+            let oversized = oversized.expect("an oversized request must be clamped, not rejected");
+            assert_eq!(oversized, capped.expect("the capped request must succeed"));
+            assert!(matches!(oversized, Value::Array(_)));
         })
         .await
     }

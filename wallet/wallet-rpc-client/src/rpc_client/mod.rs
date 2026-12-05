@@ -36,6 +36,9 @@ pub enum WalletRpcError {
     #[error("Response error: {0}")]
     ResponseError(ClientError),
 
+    #[error("Malformed daemon response: {0}")]
+    MalformedDaemonResponse(String),
+
     #[error("Invalid HTLC secret")]
     InvalidHtlcSecret,
 }

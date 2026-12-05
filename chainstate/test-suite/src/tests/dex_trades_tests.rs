@@ -15,7 +15,7 @@
 
 //! Tests of the DEX trade records collected at block connection and announced with the new tip.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use rstest::rstest;
 
@@ -254,7 +254,7 @@ fn expected_trade(
 
 /// Receive exactly `count` trades, then make sure no other trade is announced.
 async fn expect_trades(
-    trades_rx: &mut mpsc::Receiver<DexTradeInfo>,
+    trades_rx: &mut mpsc::Receiver<Arc<DexTradeInfo>>,
     count: usize,
 ) -> Vec<DexTradeInfo> {
     let mut trades = Vec::with_capacity(count);
@@ -263,7 +263,7 @@ async fn expect_trades(
             .await
             .expect("timed out waiting for a trade")
             .expect("trades channel closed");
-        trades.push(trade);
+        trades.push(Arc::unwrap_or_clone(trade));
     }
     if let Ok(unexpected) = tokio::time::timeout(NO_TRADE_TIMEOUT, trades_rx.recv()).await {
         panic!("unexpected extra trade: {unexpected:?}");
@@ -401,7 +401,7 @@ fn verifier_records_trade_matches_of_block_fills(
         let block_index = block_index_of_unprocessed_block(&tf, &block);
         let median_time_past = tf.genesis().timestamp();
 
-        let mut verifier = TransactionVerifier::new(&storage, chain_config.clone());
+        let mut verifier = TransactionVerifier::new(&storage, chain_config.clone()).unwrap();
         verifier
             .connect_transaction(
                 &TransactionSourceForConnect::for_chain(&block_index),
@@ -433,7 +433,7 @@ fn verifier_records_trade_matches_of_block_fills(
         // taking the trades drains them
         assert!(verifier.take_dex_trade_infos(&block_index, 0, tx_id).is_empty());
 
-        let mut mempool_verifier = TransactionVerifier::new(&storage, chain_config);
+        let mut mempool_verifier = TransactionVerifier::new(&storage, chain_config).unwrap();
         mempool_verifier
             .connect_transaction(
                 &TransactionSourceForConnect::for_mempool(&tf.best_block_index()),
@@ -489,7 +489,7 @@ fn take_the_trades_of_two_transactions_once(
     let block_index = block_index_of_unprocessed_block(&tf, &block);
     let median_time_past = tf.genesis().timestamp();
 
-    let mut verifier = TransactionVerifier::new(&storage, chain_config);
+    let mut verifier = TransactionVerifier::new(&storage, chain_config).unwrap();
     for fill in [&fill0, &fill1] {
         verifier
             .connect_transaction(

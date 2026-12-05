@@ -28,7 +28,7 @@ jobs:
         # C:/Users/runneradmin/.cargo/git/checkouts/mintlayer-trezor-firmware-04bdf62619936e0b/596b3eb/vendor/libtropic/scripts/tropic01_model/provisioning_data/2025-06-27T07-51-29Z__prod_C2S_T200__provisioning__lab_batch_package/cert_chain/tropicsquare_root_ca_certificate_sn_101.der
         CARGO_HOME: C:\crg
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
         fetch-depth: 0  # git describe needs history for the dispatch fallback version
@@ -56,11 +56,11 @@ jobs:
       shell: pwsh
 
     - name: Set up Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
       with:
         toolchain: stable
 
-    - name: Build Mintlayer Node and GUI
+    - name: Build Mintlayer Node
       run: cargo build --release --locked --features trezor,ledger
 
     # Note: the version (and the workflow input) are passed through environment
@@ -73,7 +73,7 @@ jobs:
       run: |
         $DEST = "Mintlayer_Node_win_$env:VERSION"
         New-Item -ItemType Directory -Path $DEST
-        $binary_list = $env:BINARY_LIST -split ',' | Where-Object { $_ -ne "node-gui" }
+        $binary_list = $env:BINARY_LIST -split ','
         foreach ($binary in $binary_list) {
           $binary = $binary.Trim()
         if (Test-Path "target\release\$binary.exe") {
@@ -95,50 +95,27 @@ jobs:
       run: .\build-tools\win\create-license.ps1
       shell: pwsh
 
-    - name: Create NSIS installers (node + GUI)
+    - name: Create NSIS installer
       env:
         VERSION: ${{ steps.get_version.outputs.VERSION }}
       run: .\build-tools\win\create-nsis-installers.ps1 -Version $env:VERSION
       shell: pwsh
 
-    - name: Smoke test installers (silent install/uninstall)
+    - name: Smoke test installer (silent install/uninstall)
       env:
         VERSION: ${{ steps.get_version.outputs.VERSION }}
       run: |
-        .\build-tools\win\smoke-install.ps1 -Installer "Mintlayer_Node_win_${env:VERSION}_Setup.exe" -AppName "Mintlayer Node" -Kind node -Version $env:VERSION
-        .\build-tools\win\smoke-install.ps1 -Installer "Mintlayer_Node_GUI_win_${env:VERSION}_Setup.exe" -AppName "Mintlayer Node GUI" -Kind gui -Version $env:VERSION
-      shell: pwsh
-
-    - name: Package Mintlayer Node GUI
-      env:
-        VERSION: ${{ steps.get_version.outputs.VERSION }}
-      run: |
-        $DEST = "Mintlayer_Node_GUI_win_$env:VERSION"
-        New-Item -ItemType Directory -Path $DEST
-        Copy-Item "target\release\node-gui.exe" -Destination $DEST
-        Compress-Archive -Path $DEST -DestinationPath "${DEST}.zip"
+        .\build-tools\win\smoke-install.ps1 -Installer "Mintlayer_Node_win_${env:VERSION}_Setup.exe" -AppName "Mintlayer Node" -Version $env:VERSION
       shell: pwsh
 
     - name: Upload Node ZIP Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: Mintlayer_Node_win_${{ steps.get_version.outputs.VERSION }}
         path: Mintlayer_Node_win_${{ steps.get_version.outputs.VERSION }}.zip
 
-    - name: Upload GUI ZIP Artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: Mintlayer_Node_GUI_win_${{ steps.get_version.outputs.VERSION }}
-        path: Mintlayer_Node_GUI_win_${{ steps.get_version.outputs.VERSION }}.zip
-
     - name: Upload Node NSIS Installer Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: Mintlayer_Node_win_${{ steps.get_version.outputs.VERSION }}_Setup
         path: Mintlayer_Node_win_${{ steps.get_version.outputs.VERSION }}_Setup.exe
-
-    - name: Upload GUI NSIS Installer Artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: Mintlayer_Node_GUI_win_${{ steps.get_version.outputs.VERSION }}_Setup
-        path: Mintlayer_Node_GUI_win_${{ steps.get_version.outputs.VERSION }}_Setup.exe

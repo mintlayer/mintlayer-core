@@ -43,6 +43,7 @@ impl OrphanType {
                 ICE::PoolNotFound(_)
                 | ICE::OrderNotFound(_)
                 | ICE::NonUtxoKernelInput(_)
+                | ICE::InputsAndSignaturesCountMismatch { .. }
                 | ICE::UtxoView(_)
                 | ICE::UtxoInfoProvider(_)
                 | ICE::PoolInfoProvider(_)

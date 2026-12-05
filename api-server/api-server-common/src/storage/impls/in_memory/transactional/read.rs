@@ -73,8 +73,9 @@ impl ApiServerStorageRead for ApiServerInMemoryStorageTransactionalRo<'_> {
     async fn get_address_transactions(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<Id<Transaction>>, ApiServerStorageError> {
-        self.transaction.get_address_transactions(address)
+        self.transaction.get_address_transactions(address, max_rows)
     }
 
     async fn get_token_transactions(
@@ -157,8 +158,9 @@ impl ApiServerStorageRead for ApiServerInMemoryStorageTransactionalRo<'_> {
     async fn get_pool_delegations(
         &self,
         pool_id: PoolId,
+        max_rows: u32,
     ) -> Result<BTreeMap<DelegationId, Delegation>, ApiServerStorageError> {
-        self.transaction.get_pool_delegations(pool_id)
+        self.transaction.get_pool_delegations(pool_id, max_rows)
     }
 
     async fn get_pool_delegations_at_or_below_height(
@@ -265,15 +267,17 @@ impl ApiServerStorageRead for ApiServerInMemoryStorageTransactionalRo<'_> {
     async fn get_address_available_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
-        self.transaction.get_address_available_utxos(address)
+        self.transaction.get_address_available_utxos(address, max_rows)
     }
 
     async fn get_address_all_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
-        self.transaction.get_address_all_utxos(address)
+        self.transaction.get_address_all_utxos(address, max_rows)
     }
 
     async fn get_locked_utxos_until_now(
@@ -287,8 +291,9 @@ impl ApiServerStorageRead for ApiServerInMemoryStorageTransactionalRo<'_> {
     async fn get_delegations_from_address(
         &self,
         address: &Destination,
+        max_rows: u32,
     ) -> Result<Vec<(DelegationId, Delegation)>, ApiServerStorageError> {
-        self.transaction.get_delegations_from_address(address)
+        self.transaction.get_delegations_from_address(address, max_rows)
     }
 
     async fn get_fungible_tokens_by_authority(
@@ -303,6 +308,15 @@ impl ApiServerStorageRead for ApiServerInMemoryStorageTransactionalRo<'_> {
         token_id: TokenId,
     ) -> Result<Option<FungibleTokenData>, ApiServerStorageError> {
         self.transaction.get_fungible_token_issuance(token_id)
+    }
+
+    async fn get_fungible_token_issuance_at_or_below_height(
+        &self,
+        token_id: TokenId,
+        block_height: BlockHeight,
+    ) -> Result<Option<FungibleTokenData>, ApiServerStorageError> {
+        self.transaction
+            .get_fungible_token_issuance_at_or_below_height(token_id, Some(block_height))
     }
 
     async fn get_nft_token_issuance(
@@ -353,6 +367,14 @@ impl ApiServerStorageRead for ApiServerInMemoryStorageTransactionalRo<'_> {
 
     async fn get_order(&self, order_id: OrderId) -> Result<Option<Order>, ApiServerStorageError> {
         self.transaction.get_order(order_id)
+    }
+
+    async fn get_order_at_or_below_height(
+        &self,
+        order_id: OrderId,
+        block_height: BlockHeight,
+    ) -> Result<Option<Order>, ApiServerStorageError> {
+        self.transaction.get_order_at_or_below_height(order_id, Some(block_height))
     }
 
     async fn get_all_orders(

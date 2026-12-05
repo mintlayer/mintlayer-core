@@ -68,12 +68,10 @@ impl Add<BlockDistance> for BlockHeight {
 
     fn add(self, other: BlockDistance) -> Option<BlockHeight> {
         // TODO: The BlockHeight type can be constructed from u64 and there is no check if that does not exceed u64::MAX/2.
-        //       We should clarify where the enforcement boundary for this is. Also nothing in the API prevents from adding
-        //       a BlockDistance twice to a BlockHeight and that would trigger a panic here.
+        //       We should clarify where the enforcement boundary for this is. As with the `Sub` impl above, an overflow
+        //       yields `None` instead of a panic.
         let height: i64 = self.0.try_into().ok()?;
-        let result = height
-            .checked_add(other.0)
-            .expect("overflow when adding BlockHeight to instant");
+        let result = height.checked_add(other.0)?;
         let result: u64 = result.try_into().ok()?;
         Some(Self(result))
     }
@@ -304,11 +302,17 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
-    fn basic_arithmetic_hit_max() {
+    fn basic_arithmetic_past_halfmax_does_not_panic() {
+        // `Add<BlockDistance> for BlockHeight` no longer panics on arithmetic overflow: it
+        // returns `None` like the `Sub` impl does. The halfmax height is exactly the
+        // boundary at which the i64 intermediate of the `Add` impl breaks down (see the
+        // TODO above).
         let h_halfmax = BlockHeight::new(HeightIntType::MAX / 2);
         let d_p1 = BlockDistance::new(1);
-        let _ = h_halfmax + d_p1;
+        assert!((h_halfmax + d_p1).is_none());
+
+        let d_max = BlockDistance::new(DistanceIntType::MAX);
+        assert!((h_halfmax + d_max).is_none());
     }
 
     #[test]

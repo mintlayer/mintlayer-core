@@ -46,6 +46,8 @@ use test_utils::{
 use utils::{atomics::SeqCstAtomicBool, tokio_spawn_in_current_tracing_span};
 use utils_networking::IpOrSocketAddress;
 
+use test_utils::{assert_matches, assert_matches_return_val};
+
 use crate::{
     PeerManagerEvent,
     config::{BackendConfig, P2pConfig},
@@ -191,22 +193,35 @@ where
     )
     .await;
 
-    let (_address, peer_info, _) = connect_and_accept_services::<T>(
-        &mut pm1.peer_connectivity_handle,
-        &mut pm2.peer_connectivity_handle,
-    )
-    .await;
+    // pm1 dials pm2, whose inbound handshake rejects the connection as soon as the magic
+    // bytes are known to differ; the connection is never accepted by the peer manager.
+    let conn2_local_addrs = pm2.peer_connectivity_handle.local_addresses().to_vec();
+    pm1.peer_connectivity_handle.connect(conn2_local_addrs[0], None).unwrap();
 
-    // run the first peer manager in the background and poll events from the peer manager
-    // that tries to connect to the first manager
-    tokio_spawn_in_current_tracing_span(async move { pm1.run().await }, "");
+    expect_misbehaved_on_handshake::<T>(&mut pm2.peer_connectivity_handle).await;
+}
 
-    let event = get_connectivity_event::<T>(&mut pm2.peer_connectivity_handle).await;
-    match event {
-        Ok(net::types::ConnectivityEvent::ConnectionClosed { peer_id })
-            if peer_id == peer_info.peer_id => {}
-        _ => panic!("unexpected event: {event:?}"),
-    }
+/// Expect the first connectivity event to be a handshake misbehavior report, i.e. the
+/// rejection of the connection at the handshake level; returns the reported error.
+async fn expect_misbehaved_on_handshake<T>(conn: &mut T::ConnectivityHandle) -> P2pError
+where
+    T: NetworkingService + std::fmt::Debug + 'static,
+    T::ConnectivityHandle: ConnectivityService<T>,
+{
+    let event = timeout(Duration::from_secs(5), conn.poll_next()).await;
+    let error = assert_matches_return_val!(
+        event.unwrap().unwrap(),
+        ConnectivityEvent::MisbehavedOnHandshake {
+            peer_address: _,
+            error
+        },
+        error
+    );
+    assert_matches!(
+        &error,
+        P2pError::ConnectionValidationFailed(ConnectionValidationError::DifferentNetwork { .. })
+    );
+    error
 }
 
 #[tracing::instrument(skip(seed))]
@@ -490,12 +505,20 @@ where
     )
     .await;
 
-    let (_address, peer_info, _) = connect_services::<T>(
-        &mut pm2.peer_connectivity_handle,
-        &mut pm1.peer_connectivity_handle,
-    )
-    .await;
-    assert_ne!(peer_info.network, *config.magic_bytes());
+    // pm2 dials pm1, whose inbound handshake rejects pm2 as soon as its magic bytes are
+    // known to differ, reporting the offense instead of accepting the connection.
+    let conn1_local_addrs = pm1.peer_connectivity_handle.local_addresses().to_vec();
+    pm2.peer_connectivity_handle.connect(conn1_local_addrs[0], None).unwrap();
+
+    let error = expect_misbehaved_on_handshake::<T>(&mut pm1.peer_connectivity_handle).await;
+    assert_matches_return_val!(
+        error,
+        P2pError::ConnectionValidationFailed(ConnectionValidationError::DifferentNetwork {
+            our_network,
+            their_network,
+        }),
+        (our_network, their_network)
+    );
 }
 
 #[tracing::instrument(skip(seed))]
@@ -639,26 +662,19 @@ where
     )
     .await;
 
-    let (address, peer_info, _) = connect_services::<T>(
-        &mut pm1.peer_connectivity_handle,
-        &mut pm2.peer_connectivity_handle,
-    )
-    .await;
+    // pm1 dials pm2, whose inbound handshake rejects pm1 as soon as its magic bytes are
+    // known to differ, reporting the offense instead of accepting the connection.
+    let conn2_local_addrs = pm2.peer_connectivity_handle.local_addresses().to_vec();
+    pm1.peer_connectivity_handle.connect(conn2_local_addrs[0], None).unwrap();
 
-    assert_eq!(
-        pm2.try_accept_connection(
-            address,
-            pm2.peer_connectivity_handle.local_addresses()[0],
-            PeerRole::Inbound,
-            peer_info,
-            None
-        ),
-        Err(P2pError::ConnectionValidationFailed(
-            ConnectionValidationError::DifferentNetwork {
-                our_network: MagicBytes::new([1, 2, 3, 4]),
-                their_network: *config::create_unit_test_config().magic_bytes(),
-            }
-        ))
+    let error = expect_misbehaved_on_handshake::<T>(&mut pm2.peer_connectivity_handle).await;
+    assert_matches_return_val!(
+        error,
+        P2pError::ConnectionValidationFailed(ConnectionValidationError::DifferentNetwork {
+            our_network,
+            their_network,
+        }),
+        (our_network, their_network)
     );
 }
 
@@ -1885,7 +1901,7 @@ async fn feeler_connections_test_impl(seed: Seed) {
     let p2p_config = Arc::new(make_p2p_config(feeler_connections_interval, &mut rng));
 
     let bind_address = TestTransportTcp::make_address().into();
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();

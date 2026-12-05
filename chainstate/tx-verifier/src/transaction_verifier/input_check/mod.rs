@@ -39,7 +39,7 @@ use mintscript::{
     InputInfo, SignatureContext, TimelockContext, TranslateInput, WitnessScript,
     translate::InputInfoProvider,
 };
-use utils::debug_assert_or_log;
+use utils::{debug_assert_or_log, ensure};
 
 use crate::TransactionVerifierStorageRef;
 
@@ -68,6 +68,14 @@ pub enum InputCheckErrorPayload {
 
     #[error("Utxo view error: {0}")]
     UtxoView(#[from] utxo::Error),
+
+    #[error(
+        "Number of signatures ({signatures_count}) doesn't match the number of inputs ({inputs_count})"
+    )]
+    InputsAndSignaturesCountMismatch {
+        inputs_count: usize,
+        signatures_count: usize,
+    },
 
     #[error("Utxo info provider error: {0}")]
     UtxoInfoProvider(chainstate_types::storage_result::Error),
@@ -342,7 +350,19 @@ impl<'a> CoreContext<'a> {
         let inputs = transaction.inputs().unwrap_or_default();
         let sigs = transaction.signatures();
 
-        assert_eq!(inputs.len(), sigs.len());
+        // The kernel witness vector of a PoS block reward comes from the attacker-controlled
+        // block header, so a count mismatch is possible for a crafted block. Return a typed
+        // error instead of panicking; the consensus PoS check rejects such blocks earlier.
+        ensure!(
+            inputs.len() == sigs.len(),
+            InputCheckError::new(
+                inputs.len(),
+                InputCheckErrorPayload::InputsAndSignaturesCountMismatch {
+                    inputs_count: inputs.len(),
+                    signatures_count: sigs.len(),
+                },
+            )
+        );
 
         let inputs_and_sigs = inputs
             .iter()
@@ -730,4 +750,81 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod core_context_tests {
+    use common::chain::{
+        Transaction, TxInput, block::BlockRewardTransactable, signature::inputsig::InputWitness,
+    };
+    use common::primitives::{H256, Id};
+    use utxo::{Utxo, UtxosView};
+
+    use super::*;
+
+    struct NeverQueriedUtxoView;
+
+    impl UtxosView for NeverQueriedUtxoView {
+        type Error = utxo::Error;
+
+        fn utxo(
+            &self,
+            _outpoint: &common::chain::UtxoOutPoint,
+        ) -> Result<Option<Utxo>, Self::Error> {
+            Ok(None)
+        }
+
+        fn has_utxo(&self, _outpoint: &common::chain::UtxoOutPoint) -> Result<bool, Self::Error> {
+            Ok(false)
+        }
+
+        fn best_block_hash(&self) -> Result<Id<common::chain::GenBlock>, Self::Error> {
+            Ok(Id::new(H256::zero()))
+        }
+
+        fn estimated_size(&self) -> Option<usize> {
+            None
+        }
+    }
+
+    #[test]
+    fn inputs_signatures_count_mismatch_is_an_error_not_a_panic() {
+        let utxo_view = NeverQueriedUtxoView;
+
+        {
+            // More inputs than signatures, e.g. a PoS block reward with an empty kernel
+            // witness vector
+            let inputs = vec![TxInput::from_utxo(
+                common::chain::OutPointSourceId::Transaction(Id::<Transaction>::new(H256::zero())),
+                0,
+            )];
+            let reward = BlockRewardTransactable::new(Some(&inputs), Some(&[]), Some(&[]));
+            let err = CoreContext::new(&utxo_view, &reward)
+                .err()
+                .expect("CoreContext::new must fail when there are more inputs than signatures");
+            assert_eq!(
+                err.error().clone(),
+                InputCheckErrorPayload::InputsAndSignaturesCountMismatch {
+                    inputs_count: 1,
+                    signatures_count: 0,
+                }
+            );
+        }
+
+        {
+            // More signatures than inputs
+            let witnesses = vec![InputWitness::NoSignature(None)];
+            let reward = BlockRewardTransactable::new(Some(&[]), Some(&[]), Some(&witnesses));
+            let err = CoreContext::new(&utxo_view, &reward)
+                .err()
+                .expect("CoreContext::new must fail when there are more signatures than inputs");
+            assert_eq!(
+                err.error().clone(),
+                InputCheckErrorPayload::InputsAndSignaturesCountMismatch {
+                    inputs_count: 0,
+                    signatures_count: 1,
+                }
+            );
+        }
+    }
 }

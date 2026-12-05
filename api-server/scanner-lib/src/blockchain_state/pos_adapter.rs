@@ -31,18 +31,18 @@ pub struct PoSAdapter {
 }
 
 impl PoSAdapter {
-    pub fn new(
+    pub fn try_new(
         pool_id: PoolId,
         pool_data: PoolData,
         delegations: &BTreeMap<DelegationId, Delegation>,
-    ) -> Self {
-        let pool_balances = (pool_data.staker_balance().expect("cannot fail")
-            + delegations
-                .values()
-                .map(|d| *d.balance())
-                .sum::<Option<Amount>>()
-                .expect("cannot fail"))
-        .expect("cannot fail");
+    ) -> Result<Self, pos_accounting::Error> {
+        let delegations_balance = delegations
+            .values()
+            .map(|d| *d.balance())
+            .sum::<Option<Amount>>()
+            .ok_or(pos_accounting::Error::DelegationBalanceAdditionError)?;
+        let pool_balances = (pool_data.staker_balance()? + delegations_balance)
+            .ok_or(pos_accounting::Error::PoolBalanceAdditionError)?;
 
         let mut pool_delegation_shares = BTreeMap::<(PoolId, DelegationId), Amount>::new();
         let mut delegation_balances = BTreeMap::<DelegationId, Amount>::new();
@@ -65,11 +65,11 @@ impl PoSAdapter {
             delegation_data,
         );
 
-        Self {
+        Ok(Self {
             storage,
             delegation_rewards: Default::default(),
             pool_rewards: Default::default(),
-        }
+        })
     }
 
     pub fn rewards_per_delegation(&self) -> &Vec<(DelegationId, Amount)> {

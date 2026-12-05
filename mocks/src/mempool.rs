@@ -49,6 +49,11 @@ mockall::mock! {
         ) -> Result<TxStatus, Error>;
 
         fn get_all_in_insertion_order(&self) -> Vec<SignedTransaction>;
+        fn get_transactions_in_insertion_order<'a>(
+            &self,
+            after: Option<&'a Id<Transaction>>,
+            max_count: usize,
+        ) -> Result<Vec<SignedTransaction>, mempool::rpc::MempoolRpcError>;
         fn transaction(&self, id: &Id<Transaction>) -> Option<SignedTransaction>;
         fn orphan_transaction(&self, id: &Id<Transaction>) -> Option<SignedTransaction>;
         fn contains_transaction(&self, tx: &Id<Transaction>) -> bool;

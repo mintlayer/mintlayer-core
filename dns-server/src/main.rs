@@ -113,8 +113,7 @@ async fn run(options: DnsServerRunOptions) -> anyhow::Result<Never> {
         || default_data_dir_for_chain(chain_type.name()),
         config.datadir.as_ref(),
         None,
-    )
-    .expect("Failed to prepare data directory");
+    )?;
 
     let storage = {
         let storage_data_dir = data_dir.join(DNS_SERVER_DB_NAME);

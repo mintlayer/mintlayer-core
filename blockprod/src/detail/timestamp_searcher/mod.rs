@@ -49,8 +49,72 @@ use crate::{
     },
 };
 
+/// The maximum number of block heights that a single timestamp search request may cover.
+/// Collecting the search data rewinds the chain to the oldest requested height under the
+/// chainstate read lock, so an unbounded range would allow a single request to stall block
+/// and transaction processing.
+const MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE: u64 = 20_000;
+
+/// The maximum number of seconds to check for staking at a single height. Every checked
+/// timestamp requires a proof-of-stake hash calculation, so an unbounded value would allow
+/// a single request to consume an arbitrary amount of CPU time.
+///
+/// The value is kept at an hour, which honest requests stay well below (the in-tree
+/// callers use windows of at most 1000 seconds): tightening it further would not reduce
+/// the worst-case cost, which MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS already bounds
+/// regardless of how the seconds are distributed across the heights.
+const MAX_SECONDS_TO_CHECK_FOR_HEIGHT: u64 = 60 * 60;
+
+/// The maximum total number of seconds that the timestamp ranges of a single search may
+/// cover, across all heights.
+///
+/// The search cost is proportional to the total width of the ranges: every checked
+/// timestamp requires one proof-of-stake hash calculation, so a full-cap search costs at
+/// most MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS + MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE =
+/// 2,020,000 proof-of-stake hash evaluations (a schnorrkel VRF evaluation takes tens of
+/// microseconds and the work is parallelized over CPU cores), and, when the ranges may
+/// overlap, a precomputed-hash map with the same number of entries, i.e. a few hundred
+/// megabytes of memory. The ranges are described by two 64-bit endpoints per height, so a
+/// decoded message of a couple of megabytes is enough to specify them, and the search
+/// data crosses the node->wallet RPC boundary; without a tight total cap the wallet side
+/// could be made to spend hours of CPU and multiple gigabytes of memory per request.
+///
+/// This cap is enforced on the find path, which cannot assume anything about decoded
+/// data that crossed a process boundary, and on the collect path, so that the find path
+/// never rejects data that the collect path itself produced for capped request
+/// parameters. It is deliberately below the 20,000 heights x 3,600 seconds product that
+/// the per-request collect-side caps allow, which is why a request at both of those caps
+/// fails on the collect path instead of producing data that cannot be searched through.
+/// Legitimate searches where the range between two consecutive block timestamps exceeds
+/// MAX_SECONDS_TO_CHECK_FOR_HEIGHT (possible with `check_all_timestamps_between_blocks`
+/// after a long gap between blocks) remain possible up to the same total; requests
+/// beyond it are rejected rather than searched through.
+const MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS: u64 = 2_000_000;
+
+/// The number of seconds to check between the timestamps of two consecutive blocks,
+/// exclusive on both ends. Valid blocks must have strictly increasing timestamps, so a
+/// violation indicates corrupted chainstate data; it must be reported as an error rather
+/// than assumed away, and certainly not turned into a panic under the chainstate lock.
+fn seconds_between_blocks(
+    block_height: BlockHeight,
+    prev_block_timestamp: BlockTimestamp,
+    block_timestamp: BlockTimestamp,
+) -> Result<u64, BlockProductionError> {
+    ensure!(
+        block_timestamp > prev_block_timestamp,
+        BlockProductionError::BlockTimestampNotAfterPrevious(
+            block_height,
+            prev_block_timestamp,
+            block_timestamp
+        )
+    );
+
+    Ok(block_timestamp.as_int_seconds() - prev_block_timestamp.as_int_seconds() - 1)
+}
+
 #[derive(Debug, Clone, Encode, Decode, PartialEq, Eq)]
 struct SearchDataForHeight {
+    block_height: BlockHeight,
     sealed_epoch_randomness: PoSRandomness,
     epoch_index: u64,
     target_required: Compact,
@@ -60,9 +124,10 @@ struct SearchDataForHeight {
     consensus_version: PoSConsensusVersion,
 }
 
+/// Search data for a possibly non-contiguous set of block heights; every entry carries the
+/// height it belongs to.
 #[derive(Debug, Clone, Encode, Decode, PartialEq, Eq)]
 pub struct TimestampSearchData {
-    start_height: BlockHeight,
     data: Vec<SearchDataForHeight>,
     final_supply: Amount,
     /// If this is true, timestamp ranges for different heights are not supposed to overlap.
@@ -74,13 +139,11 @@ pub struct TimestampSearchData {
 impl TimestampSearchData {
     #[allow(dead_code)]
     fn new(
-        start_height: BlockHeight,
         data: Vec<SearchDataForHeight>,
         final_supply: Amount,
         assume_distinct_timestamps: bool,
     ) -> Self {
         Self {
-            start_height,
             data,
             final_supply,
             assume_distinct_timestamps,
@@ -105,6 +168,11 @@ impl TimestampSearchData {
             ))?
             .to_amount_atoms();
 
+        ensure!(
+            seconds_to_check_for_height <= MAX_SECONDS_TO_CHECK_FOR_HEIGHT,
+            BlockProductionError::SecondsToCheckTooLarge(seconds_to_check_for_height)
+        );
+
         // Note: the passed min_height/max_height specify heights at which a new block could
         // be produced. On the other hand, heights that are passed to and returned from
         // `get_pool_balances_at_heights` are the heights that the best block had when those
@@ -113,49 +181,38 @@ impl TimestampSearchData {
 
         let best_block_index = get_best_block_index(chainstate)?;
         let best_height_plus_one = best_block_index.block_height().next_height();
-        let max_height = max_height.unwrap_or(best_height_plus_one);
-        let max_height = std::cmp::min(max_height, best_height_plus_one);
 
-        ensure!(
-            min_height.into_int() > 0 && min_height <= max_height,
-            BlockProductionError::WrongHeightRange(min_height, max_height)
-        );
+        let max_height =
+            validate_and_clamp_search_height_range(min_height, max_height, best_height_plus_one)?;
 
         let pool_balances = {
             let _on_scope_exit = log_scope_exec_time("Obtaining pool balances");
 
             get_pool_balances_at_heights(
                 chainstate,
-                min_height.prev_height().expect("The height is known to be non-zero"),
-                max_height.prev_height().expect("The height is known to be non-zero"),
+                min_height
+                    .prev_height()
+                    .ok_or(BlockProductionError::UnexpectedHeight(min_height))?,
+                max_height
+                    .prev_height()
+                    .ok_or(BlockProductionError::UnexpectedHeight(max_height))?,
                 pool_id,
             )?
             .collect::<BTreeMap<_, _>>()
         };
 
-        let min_height = if let Some((first_height, _)) = pool_balances.first_key_value() {
-            first_height.next_height()
-        } else {
-            return Ok(Self {
-                start_height: min_height,
-                data: Vec::new(),
-                final_supply,
-                assume_distinct_timestamps,
-            });
-        };
+        let mut block_index_from_last_iter: Option<(BlockHeight, BlockIndex)> = None;
+        let mut search_data = Vec::with_capacity(pool_balances.len());
 
-        let mut block_index_from_last_iter: Option<BlockIndex> = None;
-        let mut search_data =
-            Vec::with_capacity((max_height.into_int() - min_height.into_int() + 1) as usize);
-
-        for cur_height in min_height.iter_up_to_including(max_height) {
+        // The balances map is sparse: a height has no entry if the pool had no (non-zero)
+        // staker balance at that height, e.g. before the pool was created or after it was
+        // decommissioned. Such heights are skipped rather than assumed to be contiguous with
+        // the rest of the range, as staking with a zero balance is impossible.
+        for (balances_height, cur_pool_balances) in pool_balances {
+            let cur_height = balances_height.next_height();
             let sealed_epoch_randomness =
                 get_sealed_epoch_randomness(chain_config, chainstate, cur_height)?;
             let epoch_index = chain_config.epoch_index_from_height(&cur_height);
-            let cur_pool_balances = pool_balances
-                .get(&cur_height.prev_height().expect("The height is known to be non-zero"))
-                .cloned()
-                .expect("Balances must be present");
             let pos_status = pos_status_from_height(chain_config, cur_height)?;
 
             let (target_required, prev_block_timestamp, seconds_to_check) =
@@ -177,35 +234,37 @@ impl TimestampSearchData {
                     let block_id = get_block_id_from_height(chainstate, cur_height)?
                         .classify(chain_config)
                         .chain_block_id()
-                        .expect("Genesis at non-zero height");
+                        .ok_or(BlockProductionError::UnexpectedHeight(cur_height))?;
 
                     let block_index = get_existing_block_index(chainstate, &block_id)?;
 
                     let target_required =
                         pos_data_from_header(block_index.block_header().header())?.compact_target();
 
-                    let prev_block_timestamp =
-                        if let Some(prev_block_index) = block_index_from_last_iter {
-                            prev_block_index.block_timestamp()
-                        } else {
-                            let prev_block_id = *block_index.prev_block_id();
-                            let prev_block_index =
-                                get_existing_gen_block_index(chainstate, &prev_block_id)?;
+                    let prev_block_timestamp = if let Some((prev_iter_height, prev_block_index)) =
+                        block_index_from_last_iter.as_ref()
+                        && prev_iter_height.next_height() == cur_height
+                    {
+                        prev_block_index.block_timestamp()
+                    } else {
+                        let prev_block_index =
+                            get_existing_gen_block_index(chainstate, block_index.prev_block_id())?;
 
-                            prev_block_index.block_timestamp()
-                        };
+                        prev_block_index.block_timestamp()
+                    };
 
                     let seconds_to_check =
                         if cur_height == max_height || !check_all_timestamps_between_blocks {
                             seconds_to_check_for_height
                         } else {
-                            assert!(block_index.block_timestamp() > prev_block_timestamp);
-                            block_index.block_timestamp().as_int_seconds()
-                                - prev_block_timestamp.as_int_seconds()
-                                - 1
+                            seconds_between_blocks(
+                                cur_height,
+                                prev_block_timestamp,
+                                block_index.block_timestamp(),
+                            )?
                         };
 
-                    block_index_from_last_iter = Some(block_index);
+                    block_index_from_last_iter = Some((cur_height, block_index));
 
                     (target_required, prev_block_timestamp, seconds_to_check)
                 };
@@ -215,6 +274,7 @@ impl TimestampSearchData {
             let consensus_version = pos_status.get_chain_config().consensus_version();
 
             let data_for_height = SearchDataForHeight {
+                block_height: cur_height,
                 sealed_epoch_randomness,
                 epoch_index,
                 target_required,
@@ -227,23 +287,95 @@ impl TimestampSearchData {
             search_data.push(data_for_height);
         }
 
-        Ok(Self {
-            start_height: min_height,
+        let search_data = Self {
             data: search_data,
             final_supply,
             assume_distinct_timestamps,
-        })
+        };
+
+        // The search data may cross a process boundary after being collected, so it must
+        // obey the same cost caps everywhere; enforcing them here turns an over-cap
+        // request, e.g. the full height range with `seconds_to_check_for_height` at the
+        // per-height cap, into a collect-side error instead of producing data that the
+        // find path would reject.
+        validate_timestamp_search_data(&search_data)?;
+
+        Ok(search_data)
     }
+}
+
+/// Validate the requested height range against the chain tip and return the effective
+/// max_height to use.
+///
+/// Both the requested range length and the distance from the chain tip to the range are
+/// capped by MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE: collecting the search data rewinds the
+/// chain in memory from the tip down to the oldest requested height while holding the
+/// chainstate lock, so even a tiny range far below the tip would otherwise make a single
+/// request stall block processing for as long as an unbounded rewind takes.
+fn validate_and_clamp_search_height_range(
+    min_height: BlockHeight,
+    max_height: Option<BlockHeight>,
+    best_height_plus_one: BlockHeight,
+) -> Result<BlockHeight, BlockProductionError> {
+    // Reject an oversized requested range before clamping, so that a caller passing a
+    // max_height far beyond the chain tip gets a validation error rather than a request
+    // that is silently truncated to the tip.
+    if let Some(max_height) = max_height {
+        ensure!(
+            max_height.into_int().saturating_sub(min_height.into_int())
+                < MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE,
+            BlockProductionError::HeightRangeTooLarge(min_height, max_height)
+        );
+    }
+
+    let clamped_max_height = max_height.unwrap_or(best_height_plus_one);
+    let clamped_max_height = std::cmp::min(clamped_max_height, best_height_plus_one);
+
+    ensure!(
+        min_height.into_int() > 0 && min_height <= clamped_max_height,
+        // Echo the caller-supplied max_height, if any, rather than the clamped one, so
+        // that the error reflects what was actually sent.
+        BlockProductionError::WrongHeightRange(
+            min_height,
+            max_height.unwrap_or(clamped_max_height)
+        )
+    );
+
+    // The distance from the tip to the range must be capped even when the requested range
+    // itself is small; this bounds the rewind depth of the balance collection below.
+    // Together with the requested-range check above, this also caps the effective range
+    // length, because the clamped max_height never exceeds the requested one. The range of
+    // a single height is allowed, i.e. the distance (the difference) must be strictly
+    // below the cap.
+    ensure!(
+        best_height_plus_one.into_int().saturating_sub(min_height.into_int())
+            < MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE,
+        BlockProductionError::HeightRangeTooLarge(min_height, best_height_plus_one)
+    );
+
+    Ok(clamped_max_height)
 }
 
 /// Collect search data that can be subsequently passed into find_timestamps_for_staking
 /// to perform timestamps search.
 ///
 /// For each block height in the specified range, the search will find timestamps where staking
-/// is/was possible.
+/// is/was possible. Heights where the pool has no (non-zero) balance, e.g. heights before the
+/// pool was created or after it was decommissioned, are skipped.
 ///
 /// `min_height` must not be zero; `max_height` must not exceed the best block height plus one
-/// (this value is assumed if `None` is passed).
+/// (this value is assumed if `None` is passed). The length of the range must not exceed
+/// MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE heights, the distance from the best block height plus one
+/// to `min_height` must not exceed MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE either, and
+/// `seconds_to_check_for_height` must not exceed MAX_SECONDS_TO_CHECK_FOR_HEIGHT seconds,
+/// otherwise an error is returned. The distance from the tip must be capped as well because
+/// collecting the data rewinds the chain in memory down to `min_height` while holding the
+/// chainstate lock, so even a small range far below the tip would stall block processing.
+///
+/// In addition, the total number of seconds covered by the timestamp ranges of the produced
+/// data must not exceed MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS; a request that would exceed it,
+/// e.g. the full height range with `seconds_to_check_for_height` at the per-height cap,
+/// fails with an error even though both per-request caps are respected.
 ///
 /// If `check_all_timestamps_between_blocks` is false, `seconds_to_check_for_height + 1` is
 /// the number of seconds that will be checked at each height in the range.
@@ -289,6 +421,10 @@ pub async fn find_timestamps_for_staking(
     secret_input_data: PoSTimestampSearchInputData,
     search_data: TimestampSearchData,
 ) -> Result<BTreeMap<BlockHeight, Vec<BlockTimestamp>>, BlockProductionError> {
+    // The search data may have crossed a process boundary, so the collect-side caps cannot
+    // be assumed to hold; re-check them before spending time on the search.
+    validate_timestamp_search_data(&search_data)?;
+
     let task_join_result = tokio_spawn_blocking(
         move || find_timestamps_for_staking_impl(&search_data, &secret_input_data),
         "find_timestamps_for_staking",
@@ -374,13 +510,7 @@ fn find_timestamps_for_staking_impl(
         search_data
             .data
             .par_iter()
-            .enumerate()
-            .map_init(randomness::make_true_rng, |rng, (idx, item)| {
-                let cur_height = search_data
-                    .start_height
-                    .checked_add(idx as u64)
-                    .expect("The height is known to be below the maximum");
-
+            .map_init(randomness::make_true_rng, |rng, item| {
                 let timestamps = find_timestamps(
                     item,
                     search_data.final_supply,
@@ -393,7 +523,7 @@ fn find_timestamps_for_staking_impl(
 
                 if !timestamps.is_empty() {
                     let mut timestamps_map = timestamps_map.lock().expect("poisoned mutex");
-                    timestamps_map.insert(cur_height, timestamps);
+                    timestamps_map.insert(item.block_height, timestamps);
                 }
 
                 Ok::<_, BlockProductionError>(())
@@ -417,6 +547,42 @@ type PrecomputedHashes = BTreeMap<
     ),
     Uint256,
 >;
+
+/// Check the cost caps on the search data before searching through it.
+///
+/// The number of heights is bounded by the collect-side height range cap and the total
+/// number of seconds covered by the timestamp ranges of all heights is bounded by
+/// MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS.
+///
+/// The search data may cross a process boundary (it is serialized for the wallet RPC),
+/// so the find path cannot assume that the data it receives obeys the caps that the
+/// collect path enforces on its request parameters: the collect path applies this check
+/// to the data it produces, the wallet controller re-checks the data received from the
+/// node RPC before handing it over, and the find path re-checks it again as the final
+/// defense, so that no path starts an over-cap search.
+pub fn validate_timestamp_search_data(
+    search_data: &TimestampSearchData,
+) -> Result<(), BlockProductionError> {
+    ensure!(
+        search_data.data.len() as u64 <= MAX_TIMESTAMP_SEARCH_HEIGHT_RANGE,
+        BlockProductionError::TimestampSearchDataTooManyHeights(search_data.data.len())
+    );
+
+    let total_seconds = search_data.data.iter().fold(0u64, |acc, item| {
+        acc.saturating_add(
+            item.max_timestamp
+                .as_int_seconds()
+                .saturating_sub(item.min_timestamp.as_int_seconds()),
+        )
+    });
+
+    ensure!(
+        total_seconds <= MAX_TOTAL_TIMESTAMP_SEARCH_SECONDS,
+        BlockProductionError::TimestampSearchDataTooManySeconds(total_seconds)
+    );
+
+    Ok(())
+}
 
 fn find_timestamps(
     search_data: &SearchDataForHeight,

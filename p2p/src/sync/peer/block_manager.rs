@@ -56,12 +56,12 @@ use crate::{
         peer_activity::PeerActivity,
         peer_common::{
             choose_peers_best_block_by_block_ids, choose_peers_best_block_by_block_indices,
-            handle_message_processing_result,
+            disconnect_peer_on_task_failure, handle_message_processing_result,
         },
         sync_status::PeerBlockSyncStatus,
     },
     types::peer_id::PeerId,
-    utils::oneshot_nofail,
+    utils::{oneshot_nofail, rate_limiter::RateLimiter},
 };
 
 use super::fork_download_budget::ForkDownloadBudget;
@@ -110,12 +110,43 @@ pub struct PeerBlockSyncManager<T: NetworkingService> {
     /// this, a deferred list would never be fetched unless the peer re-announces, which
     /// cannot be relied upon (e.g. a quiet upstream).
     fork_budget_retry_at: Option<Time>,
+    /// A per-peer token bucket limiting the amount of header and block data served to the
+    /// peer in response to its requests.
+    ///
+    /// The purpose is to prevent bandwidth amplification (a tiny request yields a much
+    /// larger response) and the associated egress memory growth caused by peers that spam
+    /// requests without reading the responses. The bucket starts partially filled: with
+    /// one full request's worth of data (`max_request_blocks_count` blocks, i.e.
+    /// `max_request_blocks_count * sync_serving_block_cost` tokens, but never less than
+    /// the refill rate, and clamped to the bucket size), so that a freshly connected peer
+    /// can serve at most one full request instantly and cannot draw the whole bucket into
+    /// its egress queues without reading it. The remaining budget accrues over time at
+    /// `sync_serving_refill_rate` (the parameters `sync_serving_bucket_size`,
+    /// `sync_serving_refill_rate`, `sync_serving_block_cost` are protocol config values
+    /// that only tests modify, and they are generous enough for any honest peer). When
+    /// the budget is exhausted, serving is paced to the refill rate (see
+    /// `acquire_serving_budget`) instead of being refused, so that peers that honestly
+    /// synchronize faster than the refill rate are throttled rather than punished. Only a
+    /// request whose serving weight exceeds the whole bucket can never be served; it's
+    /// refused with a ban score (see `ProtocolError::SyncServingRateLimitExceeded`). Each
+    /// served header costs one token; each served block costs `sync_serving_block_cost`
+    /// tokens.
+    sync_serve_rate_limiter: RateLimiter,
 }
 
 /// How often the block sync manager checks whether a fork download budget retry is due.
 /// Only the due-ness is checked against the (possibly mocked) clock; the interval itself
 /// is fixed so that the check cannot be postponed by other main loop activity.
 const FORK_BUDGET_RETRY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often the serving budget is re-checked while waiting for it to refill enough to
+/// serve a request (see `acquire_serving_budget`). The waiting itself is what paces the
+/// serving rate to `sync_serving_refill_rate`, so the interval only bounds the extra
+/// latency added on top of the theoretical wait.
+const SERVING_BUDGET_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Maximum number of queued non-empty header lists awaiting serving budget per peer.
+const MAX_QUEUED_HEADER_LISTS: usize = 8;
 
 struct IncomingDataState {
     /// A list of headers received via the `HeaderList` message that we haven't yet
@@ -132,6 +163,11 @@ struct IncomingDataState {
 struct OutgoingDataState {
     /// A queue of the blocks requested by this peer.
     blocks_queue: VecDeque<Id<Block>>,
+    /// A bounded queue of header lists awaiting serving budget.
+    header_lists_queue: VecDeque<Vec<SignedBlockHeader>>,
+    /// Latest local tip deferred while `header_lists_queue` is still draining, so it
+    /// is re-evaluated as soon as queued header lists finish sending.
+    pending_new_tip: Option<Id<GenBlock>>,
     /// The index of the best block that we've sent to the peer.
     best_sent_block: Option<BlockIndex>,
     /// The id of the best block header that we've sent to the peer.
@@ -162,6 +198,32 @@ where
             *p2p_config.protocol_config.fork_download_refill_interval,
             time_getter.get_time(),
         );
+        // The serving rate limiter settings are protocol config values that only tests
+        // modify; clamp them so that a misconfiguration (a zero bucket or refill rate)
+        // results in deterministic refusals (see `acquire_serving_budget`) instead of a
+        // panicking or eternally waiting peer task.
+        let sync_serving_bucket_size =
+            (*p2p_config.protocol_config.sync_serving_bucket_size).max(1);
+        let sync_serving_refill_rate =
+            (*p2p_config.protocol_config.sync_serving_refill_rate).max(1);
+        // The bucket starts partially filled: with one full request's worth of data at
+        // most (see the `sync_serve_rate_limiter` field docs), so that a freshly connected
+        // peer cannot instantly draw the whole bucket into its egress queues without
+        // reading it. The initial fill is never below the refill rate, so that the
+        // sustained serving rate is available to a fresh peer from the start (only the
+        // burst capacity above the refill rate has to be earned over time).
+        let one_request_serving_weight =
+            u32::try_from(*p2p_config.protocol_config.max_request_blocks_count)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(*p2p_config.protocol_config.sync_serving_block_cost)
+                .max(sync_serving_refill_rate);
+        let sync_serving_initial_tokens = sync_serving_bucket_size.min(one_request_serving_weight);
+        let sync_serve_rate_limiter = RateLimiter::new(
+            time_getter.get_time(),
+            f64::from(sync_serving_refill_rate),
+            sync_serving_initial_tokens,
+            sync_serving_bucket_size,
+        );
         Self {
             id: id.into(),
             chain_config,
@@ -180,6 +242,8 @@ where
             },
             outgoing: OutgoingDataState {
                 blocks_queue: VecDeque::new(),
+                header_lists_queue: VecDeque::new(),
+                pending_new_tip: None,
                 best_sent_block: None,
                 best_sent_block_header: None,
             },
@@ -188,6 +252,7 @@ where
             fork_download_budget,
             consecutive_known_full_header_lists: 0,
             fork_budget_retry_at: None,
+            sync_serve_rate_limiter,
         }
     }
 
@@ -201,7 +266,13 @@ where
         match self.main_loop().await {
             // The unexpected "channel closed" error will be handled by the sync manager.
             Ok(()) | Err(P2pError::ChannelClosed) => {}
-            Err(e) => panic!("{} peer task failed: {e:?}", self.id()),
+            // An unexpected error must never abort the whole node: the peer task just ends
+            // and the peer manager is explicitly asked to disconnect the peer, so the
+            // counterparty can be re-queried from another peer later.
+            Err(e) => {
+                log::error!("{} peer task failed: {e:?}", self.id());
+                disconnect_peer_on_task_failure(&self.peer_mgr_event_sender, self.id(), &e).await;
+            }
         }
     }
 
@@ -218,6 +289,19 @@ where
 
         loop {
             let last_sync_status = self.get_sync_status();
+            let now = self.time_getter.get_time();
+            let next_serve_weight = if let Some(headers) = self.outgoing.header_lists_queue.front()
+            {
+                Some(u32::try_from(headers.len()).unwrap_or(u32::MAX))
+            } else if !self.outgoing.blocks_queue.is_empty() {
+                Some(*self.p2p_config.protocol_config.sync_serving_block_cost)
+            } else {
+                None
+            };
+            let has_pending_egress = next_serve_weight.is_some();
+            let serve_ready = next_serve_weight.is_some_and(|weight| {
+                self.sync_serve_rate_limiter.can_accept_weighted(now, weight)
+            });
 
             tokio::select! {
                 message = self.sync_msg_receiver.recv() => {
@@ -225,11 +309,13 @@ where
                     self.handle_message(message).await?;
                 }
 
-                block_to_send_to_peer = async {
-                    self.outgoing.blocks_queue.pop_front().expect("The block queue is empty")
-                }, if !self.outgoing.blocks_queue.is_empty() => {
-                    self.send_block(block_to_send_to_peer).await?;
+                _ = futures::future::ready(()), if serve_ready => {
+                    let res = self.serve_next_queued_output().await;
+                    handle_message_processing_result(&self.peer_mgr_event_sender, self.id(), res).await?;
                 }
+
+                _ = tokio::time::sleep(SERVING_BUDGET_POLL_INTERVAL),
+                    if has_pending_egress && !serve_ready => {}
 
                 event = self.local_event_receiver.recv() => {
                     let event = event.ok_or(P2pError::ChannelClosed)?;
@@ -340,6 +426,12 @@ where
         // Likewise, if the peer has requested blocks, it will send another header request once
         // it gets the blocks, so no need to send the update in this case either.
         if self.have_sent_all_headers && self.outgoing.blocks_queue.is_empty() {
+            if !self.outgoing.header_lists_queue.is_empty() {
+                // Defer tip advertisement until queued header responses drain, rather than
+                // dropping the notification permanently while pacing.
+                self.outgoing.pending_new_tip = Some(*new_tip_id);
+                return Ok(());
+            }
             debug_assert!(self.common_services.has_service(Service::Blocks));
 
             if self.incoming.peers_best_block_that_we_have.is_some() || best_sent_block_id.is_some()
@@ -495,6 +587,45 @@ where
         handle_message_processing_result(&self.peer_mgr_event_sender, self.id(), res).await
     }
 
+    /// Checks whether a serving request with `weight` can ever fit inside the configured
+    /// bucket (`sync_serving_bucket_size`); exceeding the bucket returns
+    /// `ProtocolError::SyncServingRateLimitExceeded` immediately.
+    fn check_serving_budget_bucket(&self, weight: u32) -> Result<()> {
+        if weight > *self.p2p_config.protocol_config.sync_serving_bucket_size {
+            return Err(P2pError::ProtocolError(
+                ProtocolError::SyncServingRateLimitExceeded(weight),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn serve_next_queued_output(&mut self) -> Result<()> {
+        let now = self.time_getter.get_time();
+        if let Some(headers) = self.outgoing.header_lists_queue.front() {
+            let weight = u32::try_from(headers.len()).unwrap_or(u32::MAX);
+            if self.sync_serve_rate_limiter.accept_weighted(now, weight) {
+                let headers = self
+                    .outgoing
+                    .header_lists_queue
+                    .pop_front()
+                    .expect("header list queue checked non-empty");
+                self.send_headers(HeaderList::new(headers))?;
+                if self.outgoing.header_lists_queue.is_empty()
+                    && let Some(pending_tip) = self.outgoing.pending_new_tip.take()
+                {
+                    return Box::pin(self.handle_new_tip(&pending_tip)).await;
+                }
+            }
+        } else if let Some(&block_id) = self.outgoing.blocks_queue.front() {
+            let weight = *self.p2p_config.protocol_config.sync_serving_block_cost;
+            if self.sync_serve_rate_limiter.accept_weighted(now, weight) {
+                self.outgoing.blocks_queue.pop_front();
+                return self.send_block(block_id).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Processes a header request by sending requested data to the peer.
     async fn handle_header_request(&mut self, locator: Locator) -> Result<()> {
         log::debug!("Handling header request");
@@ -556,7 +687,22 @@ where
         // all headers that were available at the moment.
         self.have_sent_all_headers = headers.len() < header_count_limit;
 
-        self.send_headers(HeaderList::new(headers))
+        // Meter the served data to bound the amplification a request-spamming peer can
+        // cause; see `sync_serve_rate_limiter` for details. Non-empty responses are queued
+        // and paced in `main_loop` without blocking incoming messages.
+        let served_weight = u32::try_from(headers.len()).unwrap_or(u32::MAX);
+        if served_weight == 0 {
+            return self.send_headers(HeaderList::new(headers));
+        }
+
+        self.check_serving_budget_bucket(served_weight)?;
+        if self.outgoing.header_lists_queue.len() >= MAX_QUEUED_HEADER_LISTS {
+            return Err(P2pError::ProtocolError(ProtocolError::UnexpectedMessage(
+                "Too many queued header list responses".to_owned(),
+            )));
+        }
+        self.outgoing.header_lists_queue.push_back(headers);
+        Ok(())
     }
 
     /// Processes the blocks request.
@@ -576,12 +722,15 @@ where
         if self.chainstate_handle.is_initial_block_download().await? {
             // Note: currently this is not a normal situation, because a node in IBD wouldn't
             // send block headers to the peer in the first place, which means that the peer won't
-            // be able to ask it for blocks.
-            // TODO: return an error with a non-zero ban score instead?
-            log::warn!(
+            // be able to ask it for blocks. Requests that keep arriving in this state accrue
+            // ban score through the error below, so a peer that keeps spamming them is
+            // eventually discouraged instead of being able to produce a warn log per request.
+            log::debug!(
                 "The node is in initial block download, but the peer is asking us for blocks"
             );
-            return Ok(());
+            return Err(P2pError::ProtocolError(
+                ProtocolError::BlockRequestDuringInitialBlockDownload,
+            ));
         }
 
         // Check that a peer doesn't exceed the blocks limit.
@@ -647,6 +796,14 @@ where
 
         // Note: we've already checked that the total number of elements in the queue
         // won't exceed max_request_blocks_count.
+        // Meter the requested data to bound the amplification a request-spamming peer
+        // can cause; see `sync_serve_rate_limiter` for details. Sending from
+        // `blocks_queue` is paced in `main_loop` without blocking incoming messages.
+        let requested_weight = u32::try_from(block_ids.len())
+            .expect("The block request size is limited")
+            .saturating_mul(*self.p2p_config.protocol_config.sync_serving_block_cost);
+        self.check_serving_budget_bucket(requested_weight)?;
+
         // TODO: we might want to overwrite the queue here instead of extending it, see
         // https://github.com/mintlayer/mintlayer-core/issues/1324
         // But note that it will complicate the requesting part, which will have to maintain
@@ -670,22 +827,16 @@ where
         block_timestamp: BlockTimestamp,
         block_height: BlockHeight,
     ) {
-        let max_accepted_time = (self.time_getter.get_time()
-            + self.chain_config.max_future_block_time_offset(block_height))
-        .expect("Both values come from this node's clock; so cannot fail");
+        let max_accepted_time = self
+            .time_getter
+            .get_time()
+            .saturating_duration_add(self.chain_config.max_future_block_time_offset(block_height));
         let max_block_timestamp = BlockTimestamp::from_time(max_accepted_time);
         if block_timestamp > max_block_timestamp {
             let block_timestamp = block_timestamp.as_duration_since_epoch();
             let max_block_timestamp = max_block_timestamp.as_duration_since_epoch();
 
-            let clock_diff =
-                block_timestamp.checked_sub(max_block_timestamp).unwrap_or_else(|| {
-                    panic!(
-                        "Subtracting durations for block times overflow: {} - {}",
-                        block_timestamp.as_secs(),
-                        max_block_timestamp.as_secs()
-                    )
-                });
+            let clock_diff = block_timestamp.saturating_sub(max_block_timestamp);
 
             let sleep_time = std::cmp::min(clock_diff, self.p2p_config.effective_max_clock_diff());
             log::debug!(
@@ -828,7 +979,7 @@ where
         let last_header = headers.last().expect("Headers shouldn't be empty");
         let last_header_height = first_header_prev_block_height
             .checked_add(headers.len() as u64)
-            .expect("cannot overflow");
+            .unwrap_or(BlockHeight::max());
         self.wait_for_clock_diff(last_header.timestamp(), last_header_height).await;
 
         let peer_may_have_more_headers =
@@ -1395,8 +1546,9 @@ where
         let cur_time = self.time_getter.get_time();
         let is_stalling = |activity_time: Option<Time>| {
             cur_time
-                >= (activity_time.unwrap_or(cur_time) + *self.p2p_config.sync_stalling_timeout)
-                    .expect("All from local clock. Cannot fail.")
+                >= activity_time
+                    .unwrap_or(cur_time)
+                    .saturating_duration_add(*self.p2p_config.sync_stalling_timeout)
         };
         let headers_req_stalling = is_stalling(self.peer_activity.expecting_headers_since());
         let blocks_req_stalling = is_stalling(self.peer_activity.expecting_blocks_since());

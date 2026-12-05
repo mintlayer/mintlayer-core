@@ -129,6 +129,31 @@ impl EmissionScheduleTabular {
         (tail_subsidy == CoinUnit::ZERO).then(|| self.schedule().amount_at(tail_block))
     }
 
+    /// Validate that the cumulative subsidy across the defined periods (plus one
+    /// block of the final-period tail) does not overflow.
+    ///
+    /// Note: this only bounds the tabulated periods. A nonzero tail subsidy keeps
+    /// issuance going indefinitely, so `final_supply()` can still return `None` at
+    /// extreme heights.
+    pub fn validate(&self) -> Result<(), ParseEmissionTableError> {
+        let mut supply = self.initial_supply;
+        let mut prev_subsidy = self.initial_subsidy;
+        let mut start_block = BlockHeight::zero();
+        for (end_block, new_subsidy) in &self.periods {
+            let n_blocks = u64::from(*end_block)
+                .checked_sub(u64::from(start_block))
+                .ok_or(ParseEmissionTableError::NonMonotonicPeriods(*end_block))?;
+            let cur_period = (prev_subsidy * u128::from(n_blocks))
+                .ok_or(ParseEmissionTableError::SubsidyOverflow)?;
+            supply = (supply + cur_period).ok_or(ParseEmissionTableError::SubsidyOverflow)?;
+            prev_subsidy = *new_subsidy;
+            start_block = *end_block;
+        }
+        // Reject schedules where even a single block in the final (or empty-period) tail overflows.
+        let _ = (supply + prev_subsidy).ok_or(ParseEmissionTableError::SubsidyOverflow)?;
+        Ok(())
+    }
+
     /// Get the final emission schedule
     pub fn schedule(&self) -> EmissionSchedule {
         let table_seed = (
@@ -194,6 +219,10 @@ pub enum ParseEmissionTableError {
     Subsidy(usize, <CoinUnit as FromStr>::Err),
     #[error("Block height for period {0} malformed: {1}")]
     BlockHeight(usize, <BlockHeight as FromStr>::Err),
+    #[error("Emission schedule periods are not monotonically increasing at height {0}")]
+    NonMonotonicPeriods(BlockHeight),
+    #[error("Emission schedule subsidy overflow")]
+    SubsidyOverflow,
 }
 
 impl FromStr for EmissionScheduleTabular {
@@ -575,5 +604,18 @@ mod tests {
     fn total_supply_mainnet() {
         let es = mainnet_schedule_table(crate::chain::config::DEFAULT_TARGET_BLOCK_SPACING);
         assert_eq!(es.final_supply(), Some(MAINNET_TOTAL_SUPPLY));
+    }
+
+    #[test]
+    fn empty_period_overflow_rejected_by_validate() {
+        let table = EmissionScheduleTabular::new(
+            CoinUnit::from_atoms(u128::MAX),
+            CoinUnit::from_atoms(1),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            table.validate(),
+            Err(ParseEmissionTableError::SubsidyOverflow)
+        );
     }
 }

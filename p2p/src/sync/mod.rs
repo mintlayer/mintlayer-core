@@ -71,6 +71,7 @@ use crate::{
         },
     },
     types::peer_id::PeerId,
+    types::socket_address::SocketAddress,
 };
 
 use self::chainstate_handle::ChainstateHandle;
@@ -213,12 +214,12 @@ where
             tokio::select! {
                 block_id = new_tip_receiver.recv() => {
                     // This error can only occur when chainstate drops an events subscriber.
-                    let block_id = block_id.expect("New tip sender was closed");
+                    let block_id = block_id.ok_or(P2pError::ChannelClosed)?;
                     self.handle_new_tip(block_id).await?;
                 },
 
                 tx_proc = tx_processed_receiver.recv() => {
-                    let tx_proc = tx_proc.expect("Transaction processed sender closed");
+                    let tx_proc = tx_proc.ok_or(P2pError::ChannelClosed)?;
                     self.handle_transaction_processed(&tx_proc)?;
                 },
 
@@ -279,12 +280,14 @@ where
     }
 
     /// Starts a task for the new peer.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_peer(
         &mut self,
         peer_id: PeerId,
         common_services: Services,
         direction: ConnectionDirection,
         _protocol_version: SupportedProtocolVersion,
+        remote_address: SocketAddress,
         block_sync_msg_receiver: Receiver<BlockSyncMessage>,
         transaction_sync_msg_receiver: Receiver<TransactionSyncMessage>,
     ) {
@@ -330,6 +333,7 @@ where
             MpscUnboundedSenderWithId::new(peer_id, self.tx_mgr_notification_sender.clone()),
             self.time_getter.clone(),
             self.monotonic_time_getter.clone(),
+            remote_address,
             self.observer.clone(),
         );
 
@@ -355,10 +359,10 @@ where
     /// Stops the task of the given peer by closing the corresponding channel.
     fn unregister_peer(&mut self, peer_id: PeerId) {
         log::debug!("Unregister peer {peer_id} from sync manager");
-        let mut peer = self
-            .peers
-            .remove(&peer_id)
-            .unwrap_or_else(|| panic!("Unregistering unknown peer: {peer_id}"));
+        let Some(mut peer) = self.peers.remove(&peer_id) else {
+            utils::debug_panic_or_log!("Unregistering unknown peer: {peer_id}");
+            return;
+        };
         // Call `abort` because the peer tasks may be sleeping for a long time in the `sync_clock` function
         peer.tasks.abort_all();
     }
@@ -496,6 +500,7 @@ where
                 common_services,
                 direction,
                 protocol_version,
+                address,
                 block_sync_msg_receiver,
                 transaction_sync_msg_receiver,
             } => self.register_peer(
@@ -503,6 +508,7 @@ where
                 common_services,
                 direction,
                 protocol_version,
+                address,
                 block_sync_msg_receiver,
                 transaction_sync_msg_receiver,
             ),

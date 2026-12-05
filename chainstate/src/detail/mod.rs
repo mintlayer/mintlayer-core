@@ -81,7 +81,7 @@ use utxo::UtxosDB;
 
 use crate::{
     BlockInvalidatorError, BootstrapError, ChainstateConfig, ChainstateError, ChainstateEvent,
-    detail::bootstrap::import_bootstrap_stream,
+    config, detail::bootstrap::import_bootstrap_stream,
 };
 
 use self::{
@@ -223,7 +223,7 @@ impl<S: BlockchainStorage, V: TransactionVerificationStrategy> Chainstate<S, V> 
     pub fn subscribe_to_dex_trades_broadcast(
         &mut self,
         pairs: Option<DexTradePairSet>,
-    ) -> Result<mpsc::Receiver<DexTradeInfo>, DexTradesSubscribeError> {
+    ) -> Result<mpsc::Receiver<Arc<DexTradeInfo>>, DexTradesSubscribeError> {
         let dispatcher = match &mut self.dex_trades_dispatcher {
             Some(dispatcher) => dispatcher,
             None => self.dex_trades_dispatcher.insert(DexTradesDispatcher::start()?),
@@ -256,6 +256,11 @@ impl<S: BlockchainStorage, V: TransactionVerificationStrategy> Chainstate<S, V> 
             // default with a single unrelated-looking config line.
             return Err(InitializationError::SealActivationGateWithoutTracking.into());
         }
+
+        // Configuration hygiene: alert the operator when consensus-affecting settings
+        // deviate from the chain-type defaults, so fleet-wide divergence is at least
+        // visible at startup.
+        config::warn_on_consensus_affecting_overrides(&chain_config, &chainstate_config);
 
         let mut chainstate = Self::new_no_genesis(
             chain_config,

@@ -16,6 +16,8 @@
 use super::*;
 use crate::key_chain::{LOOKAHEAD_SIZE, MasterKeyChain};
 use common::chain::config::create_regtest;
+use common::chain::htlc::HTLC_SECRET_SIZE;
+use common::chain::transaction::output::timelock::OutputTimeLock;
 use crypto::key::hdkd::child_number::ChildNumber;
 use wallet_storage::{DefaultBackend, Store, TransactionRwUnlocked, Transactional};
 use wallet_types::KeyPurpose::{Change, ReceiveFunds};
@@ -101,4 +103,52 @@ fn account_addresses_lookahead() {
         account.key_chain.get_leaf_key_chain(ReceiveFunds).get_last_derived_index(),
         Some(expected_last_derived)
     );
+}
+
+/// All destinations of an output must be processed: an early destination that is "mine"
+/// must not prevent later destinations from being marked as seen (and their keys as used).
+#[test]
+fn mark_output_as_seen_processes_all_destinations() {
+    let config = Arc::new(create_regtest());
+    let mut db = Store::new(DefaultBackend::new_in_memory()).unwrap();
+    let mut db_tx = db.transaction_rw_unlocked(None).unwrap();
+
+    let master_key_chain = MasterKeyChain::new_from_mnemonic(
+        config.clone(),
+        &mut db_tx,
+        MNEMONIC,
+        None,
+        StoreSeedPhrase::DoNotStore,
+    )
+    .unwrap();
+
+    let key_chain = master_key_chain
+        .create_account_key_chain(&mut db_tx, DEFAULT_ACCOUNT_INDEX, LOOKAHEAD_SIZE)
+        .unwrap();
+    let mut account = Account::new(config, &mut db_tx, key_chain, None).unwrap();
+
+    let (spend_child_num, spend_address) =
+        account.get_new_address(&mut db_tx, ReceiveFunds).unwrap();
+    let (refund_child_num, refund_address) =
+        account.get_new_address(&mut db_tx, ReceiveFunds).unwrap();
+
+    let htlc_output = TxOutput::Htlc(
+        OutputValue::Coin(Amount::from_atoms(1)),
+        Box::new(HashedTimelockContract {
+            secret_hash: HtlcSecret::new([0; HTLC_SECRET_SIZE]).hash(),
+            spend_key: spend_address.as_object().clone(),
+            refund_timelock: OutputTimeLock::ForBlockCount(1),
+            refund_key: refund_address.as_object().clone(),
+        }),
+    );
+
+    let found = account.mark_output_as_seen(&mut db_tx, &htlc_output).unwrap();
+    assert!(found);
+
+    // The key of the refund destination (the later one) must have been marked as used too.
+    assert_eq!(
+        account.key_chain.get_leaf_key_chain(ReceiveFunds).last_used(),
+        Some(refund_child_num.get_index())
+    );
+    assert!(refund_child_num > spend_child_num);
 }

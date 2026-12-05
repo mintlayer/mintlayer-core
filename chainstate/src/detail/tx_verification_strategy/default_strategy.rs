@@ -66,9 +66,10 @@ impl TransactionVerificationStrategy for DefaultTransactionVerificationStrategy 
         T: TokensAccountingView,
         O: OrdersAccountingView,
         M: TransactionVerifierMakerFn<C, S, U, A, T, O>,
+        ConnectTransactionError: From<<S as utxo::UtxosStorageRead>::Error>,
         <S as utxo::UtxosStorageRead>::Error: From<U::Error>,
     {
-        let mut tx_verifier = tx_verifier_maker(storage_backend, chain_config.shallow_clone());
+        let mut tx_verifier = tx_verifier_maker(storage_backend, chain_config.shallow_clone())?;
 
         // (experimental) step 9: collect the per-transaction fee of each tx
         // while connecting, to be persisted for serving to API consumers.
@@ -152,9 +153,10 @@ impl TransactionVerificationStrategy for DefaultTransactionVerificationStrategy 
         T: TokensAccountingView,
         O: OrdersAccountingView,
         M: TransactionVerifierMakerFn<C, S, U, A, T, O>,
+        ConnectTransactionError: From<<S as utxo::UtxosStorageRead>::Error>,
         <S as utxo::UtxosStorageRead>::Error: From<U::Error>,
     {
-        let mut tx_verifier = tx_verifier_maker(storage_backend, chain_config);
+        let mut tx_verifier = tx_verifier_maker(storage_backend, chain_config)?;
 
         tx_verifier.disconnect_block_reward(block).log_err()?;
 

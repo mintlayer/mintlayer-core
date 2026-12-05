@@ -21,11 +21,7 @@ use mempool_types::TxStatus;
 use utils::{const_value::ConstValue, ensure};
 
 use super::{OrphanPoolError, Time};
-use crate::{
-    config,
-    pool::dependency::TxRequiredDependency,
-    tx_origin::{RemoteTxOrigin, TxOrigin},
-};
+use crate::{config, pool::dependency::TxRequiredDependency, tx_origin::TxOrigin};
 pub use detect::OrphanType;
 
 mod detect;
@@ -186,8 +182,10 @@ pub struct TxOrphanPool {
     /// Number of entries a local origin is guaranteed to keep when the pool makes room
     local_transaction_count_limit: ConstValue<usize>,
 
-    /// Number of entries a single remote peer is guaranteed to keep when the pool makes room
-    /// (inbound tier)
+    /// Number of entries a single remote origin is guaranteed to keep when the pool makes
+    /// room (inbound tier). One origin is one remote endpoint: all inbound connections
+    /// from an IP address share one reservation, so fresh connections per address cannot
+    /// multiply it.
     remote_per_peer_limit: ConstValue<usize>,
 
     /// Number of entries a single outbound (node-selected) remote peer is guaranteed to keep
@@ -497,29 +495,29 @@ impl TxOrphanPool {
         n_evicted
     }
 
-    /// Remove orphans for given originator
-    pub fn remove_by_origin(&mut self, origin: RemoteTxOrigin) -> usize {
-        self.remove_by_origin_impl(TxOrigin::Remote(origin))
-    }
-
-    fn remove_by_origin_impl(&mut self, origin: TxOrigin) -> usize {
+    /// Remove orphans submitted over the connection with the given peer ID.
+    ///
+    /// This scans the stored entries instead of the origin index on purpose: inbound
+    /// origins are keyed by the remote address so that all of one address's connections
+    /// share a single reservation (see `RemoteTxOrigin`), which makes the origin key
+    /// unable to identify one connection's entries. Each entry still remembers the peer
+    /// ID of the connection that parked it, and the scan cost is bounded by the pool's
+    /// own capacity, so teardown stays cheap on this rare, per-connection path.
+    pub(crate) fn remove_by_peer_id(&mut self, peer_id: p2p_types::PeerId) -> usize {
         let mut n_removed = 0;
-
-        while let Some(iid) = self.pick_by_origin(origin) {
-            let _ = self.remove_at(iid);
-            n_removed += 1;
+        // Descending order keeps the index valid under `remove_at`'s swap-removal: the
+        // entry swapped into the removed slot was already visited.
+        for iid_idx in (0..self.transactions.len()).rev() {
+            let from_this_connection = matches!(
+                self.transactions[iid_idx].origin(),
+                TxOrigin::Remote(origin) if origin.peer_id() == peer_id,
+            );
+            if from_this_connection {
+                self.remove_at(InternalId::new(iid_idx));
+                n_removed += 1;
+            }
         }
-
         n_removed
-    }
-
-    /// Pick one orphan from given origin
-    fn pick_by_origin(&self, origin: TxOrigin) -> Option<InternalId> {
-        self.maps
-            .by_origin
-            .range((origin, InternalId::ZERO)..=(origin, InternalId::MAX))
-            .map(|(_origin, iid)| *iid)
-            .next()
     }
 
     pub fn get_all_transaction_ids(&self) -> Vec<Id<Transaction>> {

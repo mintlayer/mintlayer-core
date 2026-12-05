@@ -18,7 +18,7 @@ pub mod transactional;
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BTreeMap, BTreeSet},
-    ops::Bound::{Excluded, Unbounded},
+    ops::Bound::{Excluded, Included, Unbounded},
     sync::Arc,
 };
 
@@ -93,6 +93,12 @@ struct ApiServerInMemoryStorage {
     address_utxos: BTreeMap<String, BTreeSet<UtxoOutPoint>>,
     locked_utxo_table: BTreeMap<UtxoOutPoint, BTreeMap<BlockHeight, LockedUtxo>>,
     address_locked_utxos: BTreeMap<String, BTreeSet<UtxoOutPoint>>,
+    // expiry indexes over the latest lock of every outpoint in
+    // locked_utxo_table (an outpoint sits in exactly one of them), so the
+    // per-block expiry lookup below narrows candidates by an index range
+    // scan instead of walking the whole locked-utxo table
+    locked_utxo_expiry_by_height: BTreeMap<BlockHeight, BTreeSet<UtxoOutPoint>>,
+    locked_utxo_expiry_by_time: BTreeMap<BlockTimestamp, BTreeSet<UtxoOutPoint>>,
     fungible_token_data: BTreeMap<TokenId, BTreeMap<BlockHeight, FungibleTokenData>>,
     nft_token_issuances: BTreeMap<TokenId, BTreeMap<BlockHeight, NftWithOwner>>,
     statistics:
@@ -125,6 +131,8 @@ impl ApiServerInMemoryStorage {
             address_utxos: BTreeMap::new(),
             locked_utxo_table: BTreeMap::new(),
             address_locked_utxos: BTreeMap::new(),
+            locked_utxo_expiry_by_height: BTreeMap::new(),
+            locked_utxo_expiry_by_time: BTreeMap::new(),
             fungible_token_data: BTreeMap::new(),
             nft_token_issuances: BTreeMap::new(),
             statistics: BTreeMap::new(),
@@ -262,12 +270,22 @@ impl ApiServerInMemoryStorage {
     fn get_address_transactions(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<Id<Transaction>>, ApiServerStorageError> {
         Ok(self
             .address_transactions_table
             .get(address)
             .map_or_else(Vec::new, |transactions| {
-                transactions.values().flat_map(|txs| txs.iter()).cloned().collect()
+                // the table is keyed by ascending block height; iterate in
+                // reverse so the retained rows are the newest ones, matching
+                // the trait contract and the Postgres row order
+                transactions
+                    .values()
+                    .rev()
+                    .flat_map(|txs| txs.iter().rev())
+                    .cloned()
+                    .take(max_rows as usize)
+                    .collect()
             }))
     }
 
@@ -352,10 +370,19 @@ impl ApiServerInMemoryStorage {
         len: u32,
         tx_global_index: u64,
     ) -> Result<Vec<TransactionWithBlockInfo>, ApiServerStorageError> {
+        // Main-chain membership guard: the transactions of the reorged-out
+        // blocks must not appear in the listing.
+        let main_chain_blocks: BTreeSet<Id<Block>> =
+            self.main_chain_blocks_table.values().copied().collect();
         Ok(self
             .ordered_transaction_table
             .range(..tx_global_index)
             .rev()
+            .filter(|(_, tx_id)| {
+                self.transaction_table
+                    .get(*tx_id)
+                    .is_some_and(|(owning_block, _)| main_chain_blocks.contains(owning_block))
+            })
             .take(len as usize)
             .map(|(tx_global_index, tx_id)| {
                 let (block_id, tx_info) = self.transaction_table.get(tx_id).expect("must exist");
@@ -383,6 +410,13 @@ impl ApiServerInMemoryStorage {
             Some(tx) => tx,
             None => return Ok(None),
         };
+        // Only the transactions owned by a main-chain block are served; the
+        // rows of the reorged-out blocks are deleted by
+        // `del_transactions_above_height`, and this check guards what that
+        // cleanup may have missed.
+        if !self.is_main_chain_block(block_id) {
+            return Ok(None);
+        }
 
         Ok(Some((
             self.block_aux_data_table.get(block_id).cloned(),
@@ -400,7 +434,17 @@ impl ApiServerInMemoryStorage {
             Some(tx) => tx,
             None => return Ok(None),
         };
+        // The same main-chain membership guard as `get_transaction_with_block`.
+        if !self.is_main_chain_block(&tx.0) {
+            return Ok(None);
+        }
         Ok(Some(tx.clone()))
+    }
+
+    /// Whether `block_id` is on the main chain; the in-memory counterpart of
+    /// the postgres reads' `ml.blocks.block_height IS NOT NULL` filter.
+    fn is_main_chain_block(&self, block_id: &Id<Block>) -> bool {
+        self.main_chain_blocks_table.values().any(|id| id == block_id)
     }
 
     fn get_storage_version(&self) -> Result<u32, ApiServerStorageError> {
@@ -553,8 +597,26 @@ impl ApiServerInMemoryStorage {
     fn get_pool_delegations(
         &self,
         pool_id: PoolId,
+        max_rows: u32,
     ) -> Result<BTreeMap<DelegationId, Delegation>, ApiServerStorageError> {
-        self.get_pool_delegations_at_or_below_height(pool_id, None)
+        // Match the postgres backend, which truncates in the bech32 text order of
+        // the delegation address: rank the candidates the same way before taking
+        // the first `max_rows`, so both backends return the same subset.
+        let mut ranked: Vec<(String, DelegationId, Delegation)> = Vec::new();
+        for (delegation_id, delegation) in
+            self.get_pool_delegations_at_or_below_height(pool_id, None)?
+        {
+            let address = Address::new(&self.chain_config, delegation_id)
+                .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
+            ranked.push((address.into_string(), delegation_id, delegation));
+        }
+        ranked.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
+
+        Ok(ranked
+            .into_iter()
+            .take(max_rows as usize)
+            .map(|(_, delegation_id, delegation)| (delegation_id, delegation))
+            .collect())
     }
 
     fn get_pool_delegations_at_or_below_height(
@@ -576,9 +638,24 @@ impl ApiServerInMemoryStorage {
     }
 
     fn get_order(&self, order_id: OrderId) -> Result<Option<Order>, ApiServerStorageError> {
+        self.get_order_at_or_below_height(order_id, None)
+    }
+
+    fn get_order_at_or_below_height(
+        &self,
+        order_id: OrderId,
+        max_height: Option<BlockHeight>,
+    ) -> Result<Option<Order>, ApiServerStorageError> {
         let order_result = self.orders_table.get(&order_id);
-        let order = order_result.and_then(|order| order.last_key_value().map(|(_, v)| v.clone()));
-        Ok(order)
+        let order = match order_result {
+            Some(order) => order,
+            None => return Ok(None),
+        };
+        let latest = match max_height {
+            Some(max_height) => order.range(..=max_height).next_back().map(|(_, v)| v.clone()),
+            None => order.last_key_value().map(|(_, v)| v.clone()),
+        };
+        Ok(latest)
     }
 
     fn get_orders_by_height(
@@ -887,6 +964,7 @@ impl ApiServerInMemoryStorage {
     fn get_address_available_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
         let result = self.address_utxos.get(address).map_or(vec![], |outpoints| {
             outpoints
@@ -903,6 +981,7 @@ impl ApiServerInMemoryStorage {
                             .clone(),
                     ))
                 })
+                .take(max_rows as usize)
                 .collect()
         });
         Ok(result)
@@ -911,6 +990,7 @@ impl ApiServerInMemoryStorage {
     fn get_address_all_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
         let result = self
             .address_utxos
@@ -935,6 +1015,7 @@ impl ApiServerInMemoryStorage {
                     ))
                 }
             })
+            .take(max_rows as usize)
             .collect();
         Ok(result)
     }
@@ -944,24 +1025,94 @@ impl ApiServerInMemoryStorage {
         block_height: BlockHeight,
         time_range: (BlockTimestamp, BlockTimestamp),
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
-        let result = self
-            .locked_utxo_table
-            .iter()
-            .map(|(outpoint, by_height)| (outpoint, by_height.values().last().expect("not empty")))
-            .filter_map(|(outpint, locked_utxo)| {
+        // candidates from the expiry indexes: an exact scan for the height
+        // locks and an open-ended range scan for the time locks; an outpoint
+        // is indexed under exactly one lock, so the candidate set is duplicate
+        // free
+        let mut outpoints = BTreeSet::new();
+        if let Some(expired) = self.locked_utxo_expiry_by_height.get(&block_height) {
+            outpoints.extend(expired.iter());
+        }
+        // the median time past can move backwards between blocks (from > to);
+        // like the postgres comparison, the window is then simply empty
+        if time_range.0 < time_range.1 {
+            for (_, expired) in self
+                .locked_utxo_expiry_by_time
+                .range((Excluded(&time_range.0), Included(&time_range.1)))
+            {
+                outpoints.extend(expired.iter());
+            }
+        }
+
+        let result = outpoints
+            .into_iter()
+            // re-check the live row so a lookup can only return what the
+            // locked-utxo table itself holds (the indexes above are kept in
+            // lockstep by the two write paths, this only restates that)
+            .filter_map(|outpoint| {
+                let locked_utxo =
+                    self.locked_utxo_table.get(outpoint)?.values().last().expect("not empty");
                 match locked_utxo.lock() {
                     UtxoLock::UntilHeight(height) => height == block_height,
                     UtxoLock::UntilTime(time) => time > time_range.0 && time <= time_range.1,
                 }
-                .then_some((outpint.clone(), locked_utxo.utxo_with_extra_info().clone()))
+                .then_some((outpoint.clone(), locked_utxo.utxo_with_extra_info().clone()))
             })
             .collect();
         Ok(result)
     }
 
+    /// The lock of the latest locked-utxo version of `outpoint`, i.e. exactly
+    /// what the expiry lookup keys on.
+    fn latest_locked_utxo_lock(&self, outpoint: &UtxoOutPoint) -> Option<UtxoLock> {
+        self.locked_utxo_table
+            .get(outpoint)
+            .and_then(|by_height| by_height.values().last())
+            .map(|locked_utxo| locked_utxo.lock())
+    }
+
+    fn index_locked_utxo_lock(&mut self, outpoint: &UtxoOutPoint, lock: &UtxoLock) {
+        match lock {
+            UtxoLock::UntilHeight(height) => {
+                self.locked_utxo_expiry_by_height
+                    .entry(*height)
+                    .or_default()
+                    .insert(outpoint.clone());
+            }
+            UtxoLock::UntilTime(time) => {
+                self.locked_utxo_expiry_by_time
+                    .entry(*time)
+                    .or_default()
+                    .insert(outpoint.clone());
+            }
+        }
+    }
+
+    fn unindex_locked_utxo_lock(&mut self, outpoint: &UtxoOutPoint, lock: &UtxoLock) {
+        match lock {
+            UtxoLock::UntilHeight(height) => {
+                if let Some(expired) = self.locked_utxo_expiry_by_height.get_mut(height) {
+                    expired.remove(outpoint);
+                    if expired.is_empty() {
+                        self.locked_utxo_expiry_by_height.remove(height);
+                    }
+                }
+            }
+            UtxoLock::UntilTime(time) => {
+                if let Some(expired) = self.locked_utxo_expiry_by_time.get_mut(time) {
+                    expired.remove(outpoint);
+                    if expired.is_empty() {
+                        self.locked_utxo_expiry_by_time.remove(time);
+                    }
+                }
+            }
+        }
+    }
+
     fn get_delegations_from_address(
         &self,
         address: &Destination,
+        max_rows: u32,
     ) -> Result<Vec<(DelegationId, Delegation)>, ApiServerStorageError> {
         Ok(self
             .delegation_table
@@ -971,6 +1122,7 @@ impl ApiServerInMemoryStorage {
                 (last.spend_destination() == address)
                     .then_some((delegation_id.to_owned(), last.clone()))
             })
+            .take(max_rows as usize)
             .collect())
     }
 
@@ -995,10 +1147,23 @@ impl ApiServerInMemoryStorage {
         &self,
         token_id: TokenId,
     ) -> Result<Option<FungibleTokenData>, ApiServerStorageError> {
-        Ok(self
-            .fungible_token_data
-            .get(&token_id)
-            .map(|by_height| by_height.values().last().cloned().expect("not empty")))
+        self.get_fungible_token_issuance_at_or_below_height(token_id, None)
+    }
+
+    fn get_fungible_token_issuance_at_or_below_height(
+        &self,
+        token_id: TokenId,
+        max_height: Option<BlockHeight>,
+    ) -> Result<Option<FungibleTokenData>, ApiServerStorageError> {
+        let by_height = match self.fungible_token_data.get(&token_id) {
+            Some(by_height) => by_height,
+            None => return Ok(None),
+        };
+        let latest = match max_height {
+            Some(max_height) => by_height.range(..=max_height).next_back().map(|(_, v)| v.clone()),
+            None => by_height.last_key_value().map(|(_, v)| v.clone()),
+        };
+        Ok(latest)
     }
 
     fn get_nft_token_issuance(
@@ -1217,33 +1382,25 @@ impl ApiServerInMemoryStorage {
             .and_modify(|e| *e = amount)
             .or_insert(amount);
 
-        self.update_nft_owner(coin_or_token_id, amount, address, block_height);
-
         Ok(())
     }
 
-    // The NFT owner is updated in both cases when it is spent as an input and transferred or
-    // created as an output. When the amount is 0 we set the owner to None as in the case of a Burn
-    fn update_nft_owner(
+    fn set_nft_token_owner(
         &mut self,
-        coin_or_token_id: CoinOrTokenId,
-        amount: Amount,
-        address: &Address<Destination>,
+        token_id: TokenId,
         block_height: BlockHeight,
-    ) {
-        let CoinOrTokenId::TokenId(token_id) = coin_or_token_id else {
-            return;
-        };
-
+        owner: Option<&Destination>,
+    ) -> Result<(), ApiServerStorageError> {
         if let Some(by_height) = self.nft_token_issuances.get_mut(&token_id) {
             let last = by_height.values().last().expect("not empty");
-            let owner = (amount > Amount::ZERO).then_some(address.as_object().clone());
             let new = NftWithOwner {
                 nft: last.nft.clone(),
-                owner,
+                owner: owner.cloned(),
             };
             by_height.insert(block_height, new);
         };
+
+        Ok(())
     }
 
     fn set_address_locked_balance_at_height(
@@ -1260,8 +1417,6 @@ impl ApiServerInMemoryStorage {
             .and_modify(|e| *e = amount)
             .or_insert(amount);
 
-        self.update_nft_owner(coin_or_token_id, amount, address, block_height);
-
         Ok(())
     }
 
@@ -1271,10 +1426,23 @@ impl ApiServerInMemoryStorage {
         transaction_ids: BTreeSet<Id<Transaction>>,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        self.address_transactions_table
+        // The postgres backend merges the new ids into the stored rows (INSERT
+        // ... ON CONFLICT DO NOTHING), and several transactions of one block can
+        // touch the same address, so a replace here would drop all but the last
+        // transaction set for the height. The ids are kept sorted so the
+        // newest-first read order matches the postgres query (ORDER BY
+        // block_height DESC, transaction_id DESC).
+        let rows = self
+            .address_transactions_table
             .entry(address.to_string())
             .or_default()
-            .insert(block_height, transaction_ids.into_iter().collect());
+            .entry(block_height)
+            .or_default();
+        for transaction_id in transaction_ids {
+            if let Err(position) = rows.binary_search(&transaction_id) {
+                rows.insert(position, transaction_id);
+            }
+        }
 
         Ok(())
     }
@@ -1376,10 +1544,53 @@ impl ApiServerInMemoryStorage {
         Ok(())
     }
 
+    /// The block ids of the main-chain blocks above `block_height`; the
+    /// in-memory counterpart of the postgres deletes' `block_height > $1`
+    /// subquery (which must run before the heights are cleared).
+    fn main_chain_block_ids_above_height(&self, block_height: BlockHeight) -> Vec<Id<Block>> {
+        self.main_chain_blocks_table
+            .range((Excluded(block_height), Unbounded))
+            .map(|(_, block_id)| *block_id)
+            .collect()
+    }
+
+    fn del_transactions_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError> {
+        let disconnected_blocks = self.main_chain_block_ids_above_height(block_height);
+
+        self.transaction_table
+            .retain(|_, (owning_block, _)| !disconnected_blocks.contains(owning_block));
+        self.ordered_transaction_table
+            .retain(|_, tx_id| self.transaction_table.contains_key(tx_id));
+
+        Ok(())
+    }
+
+    fn del_block_aux_data_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError> {
+        for block_id in self.main_chain_block_ids_above_height(block_height) {
+            self.block_aux_data_table.remove(&block_id);
+        }
+
+        Ok(())
+    }
+
     fn del_main_chain_blocks_above_height(
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
+        // The disconnected blocks are only marked as disconnected (the block
+        // rows stay); their transactions and aux data are deleted by
+        // `del_transactions_above_height` and `del_block_aux_data_above_height`,
+        // which `disconnect_tables_above_height` calls before this while the
+        // heights are still identifiable. The aux removal below is kept for the
+        // standalone callers (it is a no-op after the dedicated call) so that
+        // `get_block` keeps reporting no height for a disconnected block, like
+        // the postgres backend does through the reset `ml.blocks.block_height`.
         self.main_chain_blocks_table.retain(|k, id| {
             if k <= &block_height {
                 true
@@ -1464,10 +1675,23 @@ impl ApiServerInMemoryStorage {
         addresses: &[&str],
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
+        let previous_lock = self.latest_locked_utxo_lock(&outpoint);
         self.locked_utxo_table
             .entry(outpoint.clone())
             .or_default()
             .insert(block_height, utxo);
+        // keep the expiry index on the latest version's lock (a re-creation
+        // after a reorg can carry a different lock than the version it
+        // replaces)
+        let latest_lock = self.latest_locked_utxo_lock(&outpoint);
+        if previous_lock != latest_lock {
+            if let Some(lock) = previous_lock {
+                self.unindex_locked_utxo_lock(&outpoint, &lock);
+            }
+            if let Some(lock) = latest_lock {
+                self.index_locked_utxo_lock(&outpoint, &lock);
+            }
+        }
         for address in addresses {
             self.address_locked_utxos
                 .entry((*address).into())
@@ -1499,7 +1723,13 @@ impl ApiServerInMemoryStorage {
         &mut self,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
+        // locks whose indexed latest version changed or disappeared during the
+        // retain, applied to the expiry indexes afterwards (the borrow of
+        // locked_utxo_table must end first)
+        let mut relock_updates: Vec<(UtxoOutPoint, Option<UtxoLock>, Option<UtxoLock>)> =
+            Vec::new();
         self.locked_utxo_table.retain(|outpoint, v| {
+            let previous_lock = v.values().last().map(|locked_utxo| locked_utxo.lock());
             v.retain(|k, _| k <= &block_height);
             if v.is_empty() {
                 self.address_locked_utxos.retain(|_, v| {
@@ -1507,8 +1737,20 @@ impl ApiServerInMemoryStorage {
                     !v.is_empty()
                 });
             }
+            let latest_lock = v.values().last().map(|locked_utxo| locked_utxo.lock());
+            if previous_lock != latest_lock {
+                relock_updates.push((outpoint.clone(), previous_lock, latest_lock));
+            }
             !v.is_empty()
         });
+        for (outpoint, previous_lock, latest_lock) in relock_updates {
+            if let Some(lock) = previous_lock {
+                self.unindex_locked_utxo_lock(&outpoint, &lock);
+            }
+            if let Some(lock) = latest_lock {
+                self.index_locked_utxo_lock(&outpoint, &lock);
+            }
+        }
 
         Ok(())
     }

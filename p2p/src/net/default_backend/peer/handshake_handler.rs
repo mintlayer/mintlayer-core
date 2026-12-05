@@ -21,7 +21,11 @@ use tokio::{
 };
 
 use chainstate::ban_score::BanScore;
-use common::{chain::ChainConfig, primitives::time::Time, time_getter::TimeGetter};
+use common::{
+    chain::{ChainConfig, config::MagicBytes},
+    primitives::time::Time,
+    time_getter::TimeGetter,
+};
 use logging::log;
 use networking::transport::{MessageReader, MessageWriter, PeerStream};
 use p2p_types::{peer_address::PeerAddress, services::Services};
@@ -78,6 +82,22 @@ impl HandshakeHandler {
         }
     }
 
+    /// Check that the peer's network magic bytes match ours.
+    fn validate_network_magic(
+        peer_network: &MagicBytes,
+        chain_config: &ChainConfig,
+    ) -> crate::Result<()> {
+        let our_network = *chain_config.magic_bytes();
+        utils::ensure!(
+            peer_network == &our_network,
+            P2pError::ConnectionValidationFailed(ConnectionValidationError::DifferentNetwork {
+                our_network,
+                their_network: *peer_network,
+            }),
+        );
+        Ok(())
+    }
+
     fn validate_peer_time(
         p2p_config: &P2pConfig,
         local_time_start: Time,
@@ -105,8 +125,7 @@ impl HandshakeHandler {
         // Note: in tests max_clock_diff can be very large, e.g. larger than local_time_start's
         // duration since epoch, so use saturating subtraction here.
         let accepted_peer_time_start = local_time_start.saturating_duration_sub(max_offset);
-        let accepted_peer_time_end = (local_time_end + max_offset)
-            .expect("Local time plus a small offset should not overflow");
+        let accepted_peer_time_end = local_time_end.saturating_duration_add(max_offset);
         let accepted_peer_time = accepted_peer_time_start..=accepted_peer_time_end;
 
         let remote_time = Time::from_duration_since_epoch(remote_time.as_duration_since_epoch());
@@ -188,6 +207,13 @@ impl HandshakeHandler {
                 else {
                     return Err(P2pError::ProtocolError(ProtocolError::HandshakeExpected));
                 };
+
+                // Reject a foreign-network peer as soon as the magic bytes are known, i.e.
+                // before any handshake response (like `HelloAck`) is sent to it. The same
+                // check exists in the peer manager's connection validation, but it happens
+                // after this handshake, meaning the peer would receive a full `HelloAck`
+                // before being rejected.
+                Self::validate_network_magic(&network, &self.chain_config)?;
 
                 let common_protocol_version = self
                     .validate_handshake(
@@ -281,15 +307,41 @@ impl HandshakeHandler {
                 }) = hello_response
                 else {
                     if let Message::WillDisconnect(msg) = hello_response {
-                        log::info!(
+                        // A reason longer than the protocol bound is a protocol abuse (see
+                        // `WillDisconnectMessage::REASON_MAX_CHARS`), so report it as
+                        // misbehavior; `PeerWillDisconnect` itself carries no ban score,
+                        // so this explicit event is the only punishment here.
+                        if msg.oversized_reason() {
+                            let send_result = peer_event_sender
+                                .send(PeerEvent::MisbehavedOnHandshake {
+                                    error: P2pError::ProtocolError(
+                                        ProtocolError::UnexpectedMessage(
+                                            "Oversized WillDisconnect reason".to_owned(),
+                                        ),
+                                    ),
+                                })
+                                .await;
+                            if send_result.is_err() {
+                                log::error!("Cannot send PeerEvent::MisbehavedOnHandshake");
+                            }
+                        }
+
+                        // The reason is peer-supplied and only bounded by the message size
+                        // limit, so it is truncated and kept out of the default verbosity;
+                        // the end of the connection is reported by the peer task with a
+                        // fixed reason string instead.
+                        log::debug!(
                             "Peer is going to disconnect us with the reason: '{}'",
-                            msg.reason
+                            msg.reason_for_log()
                         );
                         return Err(P2pError::PeerError(PeerError::PeerWillDisconnect));
                     } else {
                         return Err(P2pError::ProtocolError(ProtocolError::HandshakeExpected));
                     }
                 };
+
+                // See the comment in the inbound branch above.
+                Self::validate_network_magic(&network, &self.chain_config)?;
 
                 let common_protocol_version = self
                     .validate_handshake(
@@ -321,6 +373,20 @@ impl HandshakeHandler {
         Ok(common_protocol_version)
     }
 
+    async fn report_handshake_misbehavior(
+        peer_event_sender: &mpsc::Sender<PeerEvent>,
+        err: &P2pError,
+    ) {
+        if err.ban_score() > 0 {
+            let send_result = peer_event_sender
+                .send(PeerEvent::MisbehavedOnHandshake { error: err.clone() })
+                .await;
+            if send_result.is_err() {
+                log::error!("Cannot send PeerEvent::MisbehavedOnHandshake");
+            }
+        }
+    }
+
     pub async fn run_handshake<S: PeerStream>(
         &self,
         peer_event_sender: &mpsc::Sender<PeerEvent>,
@@ -338,23 +404,20 @@ impl HandshakeHandler {
         match handshake_res {
             Ok(Ok(common_protocol_version)) => Ok(common_protocol_version),
             Ok(Err(err)) => {
-                let ban_score = err.ban_score();
-                log::debug!("Handshake failed: {err} (error ban score = {ban_score})");
-
-                if ban_score > 0 {
-                    let send_result = peer_event_sender
-                        .send(PeerEvent::MisbehavedOnHandshake { error: err.clone() })
-                        .await;
-                    if send_result.is_err() {
-                        log::error!("Cannot send PeerEvent::MisbehavedOnHandshake");
-                    }
-                }
-
+                log::debug!(
+                    "Handshake failed: {err} (error ban score = {})",
+                    err.ban_score()
+                );
+                Self::report_handshake_misbehavior(peer_event_sender, &err).await;
                 Err(err)
             }
             Err(_) => {
                 log::debug!("Handshake timed out");
-                Err(P2pError::ProtocolError(ProtocolError::Unresponsive))
+                let err = P2pError::ProtocolError(ProtocolError::Unresponsive);
+                if self.connection_info.is_inbound() {
+                    Self::report_handshake_misbehavior(peer_event_sender, &err).await;
+                }
+                Err(err)
             }
         }
     }

@@ -689,7 +689,8 @@ async fn rolling_fee(#[case] seed: Seed) -> anyhow::Result<()> {
         chainstate_interface,
         mock_clock,
         mock_usage,
-    );
+    )
+    .unwrap();
     tx_pool.add_transaction_test(parent.clone())?.assert_in_mempool();
     log::debug!("after adding parent");
 
@@ -1295,7 +1296,8 @@ async fn mempool_full_mock(#[case] seed: Seed) -> anyhow::Result<()> {
         chainstate_handle,
         Default::default(),
         mock_usage,
-    );
+    )
+    .unwrap();
 
     let tx = TransactionBuilder::new()
         .add_input(

@@ -66,7 +66,13 @@ impl BlockProductionInterface for BlockProduction {
         transaction_ids: Vec<Id<Transaction>>,
         packing_strategy: PackingStrategy,
     ) -> Result<Block, BlockProductionError> {
-        let shared_secret = self.e2e_private_key().shared_secret(&e2e_public_key);
+        // `shared_secret` already rejects the node's own key with a typed
+        // `SelfSharedSecret` error; this pre-check exists to surface the more
+        // specific `InvalidE2EPublicKey` message for this endpoint.
+        if e2e_public_key == self.e2e_private_key().public_key() {
+            return Err(BlockProductionError::InvalidE2EPublicKey);
+        }
+        let shared_secret = self.e2e_private_key().shared_secret(&e2e_public_key)?;
         let input_data =
             shared_secret.decrypt_then_decode::<GenerateBlockInputData>(&encrypted_input_data)?;
         self.generate_block(input_data, transactions, transaction_ids, packing_strategy)

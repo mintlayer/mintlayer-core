@@ -1,4 +1,4 @@
-image: "rust:latest"
+image: "rust:1.92-bookworm" # keep in sync with the workspace rust-version in Cargo.toml
 
 stages:
   - build_clean
@@ -65,7 +65,9 @@ build:cargo:
 test:cargo_deny:
   stage: test_cargo_deny
   script:
-    - cargo install cargo-deny --locked
+    # Same version as the GitHub static-checks workflow, so the two gates run
+    # the same tool against the same advisory data.
+    - cargo install cargo-deny --locked --version 0.21.0
     - cargo deny check advisories licenses
 
 test:func:

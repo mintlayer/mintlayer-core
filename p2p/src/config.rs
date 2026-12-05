@@ -135,7 +135,12 @@ impl P2pConfig {
     /// It is calculated as the max clock diff setting plus handshake timeout to allow for
     /// imprecisions caused by the network latency.
     pub fn effective_max_clock_diff(&self) -> Duration {
-        *self.max_clock_diff + *self.backend_config.peer_handshake_timeout
+        self.max_clock_diff.saturating_add(*self.backend_config.peer_handshake_timeout)
+    }
+
+    /// Checked variant of [`Self::effective_max_clock_diff`] used when validating configuration.
+    pub fn checked_effective_max_clock_diff(&self) -> Option<Duration> {
+        self.max_clock_diff.checked_add(*self.backend_config.peer_handshake_timeout)
     }
 }
 

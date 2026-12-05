@@ -88,20 +88,91 @@ mod inbound {
             vec![make_candidate(peer1, NetGroupKeyed(1))]
         );
 
-        assert_eq!(
-            filter_address_group(
-                shuffle_vec(
-                    vec![
-                        make_candidate(peer1, NetGroupKeyed(2)),
-                        make_candidate(peer2, NetGroupKeyed(1)),
-                        make_candidate(peer3, NetGroupKeyed(2)),
-                    ],
-                    &mut rng
-                ),
-                2
+        // The netgroup with two candidates keeps only one of its protected slots; the
+        // freed slot goes to the peer of the other netgroup, which is therefore the only
+        // remaining candidate. Note that the two same-netgroup candidates are
+        // interchangeable under the (unstable) sort, so only the netgroup of the
+        // remaining peer is asserted.
+        let remaining = filter_address_group(
+            shuffle_vec(
+                vec![
+                    make_candidate(peer1, NetGroupKeyed(2)),
+                    make_candidate(peer2, NetGroupKeyed(1)),
+                    make_candidate(peer3, NetGroupKeyed(2)),
+                ],
+                &mut rng,
             ),
-            vec![make_candidate(peer2, NetGroupKeyed(1))]
+            2,
         );
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].net_group_keyed, NetGroupKeyed(2));
+    }
+
+    // Check that a single netgroup cannot consume the whole netgroup protection: at most
+    // half of the preserved slots (rounded up) may go to the peers of one netgroup, with
+    // the rest of the slots given to the other netgroups.
+    #[tracing::instrument(skip(seed))]
+    #[rstest::rstest]
+    #[trace]
+    #[case(Seed::from_entropy())]
+    fn test_filter_address_group_netgroup_ratio_cap(#[case] seed: Seed) {
+        let mut rng = test_utils::random::make_seedable_rng(seed);
+
+        fn make_candidate(peer_id: PeerId, net_group_keyed: NetGroupKeyed) -> EvictionCandidate {
+            EvictionCandidate {
+                age: Duration::ZERO,
+                peer_id,
+                net_group_keyed,
+                ping_min: 0,
+                peer_role: PeerRole::Inbound,
+                last_tip_block_time: None,
+                last_tx_time: None,
+                expecting_blocks_since: None,
+                is_banned_or_discouraged: false,
+            }
+        }
+
+        // Candidates of the attacker's netgroup have the lowest keys, so without the
+        // per-netgroup cap they would take the whole protection.
+        let attacker_peers: Vec<_> = (0..10).map(|_| PeerId::new()).collect();
+        let honest_peers: Vec<_> = (0..3).map(|_| PeerId::new()).collect();
+
+        let candidates_count = |remaining: &[EvictionCandidate], group: u64| {
+            remaining
+                .iter()
+                .filter(|candidate| candidate.net_group_keyed == NetGroupKeyed(group))
+                .count()
+        };
+
+        // Preserving 4 peers keeps at most 2 of them from the same netgroup: 2 of the
+        // attackers' peers and 2 of the honest ones. Without the cap, the attackers'
+        // netgroup would consume all 4 slots.
+        let candidates = shuffle_vec(
+            attacker_peers
+                .iter()
+                .map(|peer_id| make_candidate(*peer_id, NetGroupKeyed(1)))
+                .chain(
+                    honest_peers.iter().map(|peer_id| make_candidate(*peer_id, NetGroupKeyed(2))),
+                )
+                .collect(),
+            &mut rng,
+        );
+        let remaining = filter_address_group(candidates, 4);
+        assert_eq!(remaining.len(), 9);
+        assert_eq!(candidates_count(&remaining, 1), 8);
+        assert_eq!(candidates_count(&remaining, 2), 1);
+
+        // Even a single netgroup's candidates only get half of the protected slots.
+        let candidates = shuffle_vec(
+            attacker_peers
+                .iter()
+                .map(|peer_id| make_candidate(*peer_id, NetGroupKeyed(1)))
+                .collect(),
+            &mut rng,
+        );
+        let remaining = filter_address_group(candidates, 4);
+        assert_eq!(remaining.len(), 8);
+        assert_eq!(candidates_count(&remaining, 1), 8);
     }
 
     #[tracing::instrument(skip(seed))]
@@ -115,7 +186,7 @@ mod inbound {
         let peer2 = PeerId::new();
         let peer3 = PeerId::new();
 
-        fn make_candidate(peer_id: PeerId, ping_min: i64) -> EvictionCandidate {
+        fn make_candidate(peer_id: PeerId, ping_min: u128) -> EvictionCandidate {
             EvictionCandidate {
                 age: Duration::ZERO,
                 peer_id,
@@ -159,6 +230,37 @@ mod inbound {
             ),
             vec![make_candidate(peer2, 234)]
         );
+    }
+
+    #[test]
+    fn test_ping_extreme_values_do_not_overflow() {
+        let peer_fast = PeerId::new();
+        let peer_huge = PeerId::new();
+        let peer_unknown = PeerId::new();
+
+        let make_candidate = |peer_id, ping_min| EvictionCandidate {
+            age: Duration::ZERO,
+            peer_id,
+            net_group_keyed: NetGroupKeyed(1),
+            ping_min,
+            peer_role: PeerRole::Inbound,
+            last_tip_block_time: None,
+            last_tx_time: None,
+            expecting_blocks_since: None,
+            is_banned_or_discouraged: false,
+        };
+
+        let candidates = vec![
+            make_candidate(peer_unknown, u128::MAX),
+            make_candidate(peer_huge, Duration::from_secs(u64::MAX).as_micros()),
+            make_candidate(peer_fast, 50),
+        ];
+
+        // The two lowest-latency peers (`peer_fast` and `peer_huge`) are preserved;
+        // `peer_unknown` (`u128::MAX`) remains a candidate for eviction without overflowing.
+        let remaining = filter_fast_ping(candidates, 2);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].peer_id, peer_unknown);
     }
 
     #[tracing::instrument(skip(seed))]
@@ -341,7 +443,7 @@ mod inbound {
         config: &PeerManagerConfig,
     ) -> bool {
         // Check that `preserved_inbound_count_ping` peers with the lowest ping times are preserved
-        candidate.ping_min = index as i64;
+        candidate.ping_min = index as u128;
         index < *config.preserved_inbound_count_ping
     }
 

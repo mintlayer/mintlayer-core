@@ -277,6 +277,43 @@ impl<V> AccountKeyChainImpl<V> {
     }
 }
 
+type StandaloneKeysMaps = (
+    BTreeMap<Destination, StandaloneWatchOnlyKey>,
+    BTreeMap<Destination, StandaloneMultisig>,
+    BTreeMap<Destination, (Option<String>, AccountPublicKey)>,
+);
+
+fn load_standalone_keys(
+    db_tx: &impl WalletStorageReadLocked,
+    account_id: &AccountId,
+) -> KeyChainResult<StandaloneKeysMaps> {
+    let standalone_watch_only_keys = db_tx.get_account_standalone_watch_only_keys(account_id)?;
+    let standalone_multisig_keys = db_tx.get_account_standalone_multisig_keys(account_id)?;
+    let standalone_private_keys = db_tx
+        .get_account_standalone_private_keys(account_id)?
+        .into_iter()
+        .flat_map(|(acc_public_key, label)| {
+            let public_key = acc_public_key.clone().into_item_id();
+            let public_key_hash = (&public_key).into();
+            [
+                (
+                    Destination::PublicKey(public_key),
+                    (label.clone(), acc_public_key.clone()),
+                ),
+                (
+                    Destination::PublicKeyHash(public_key_hash),
+                    (label, acc_public_key),
+                ),
+            ]
+        })
+        .collect();
+    Ok((
+        standalone_watch_only_keys,
+        standalone_multisig_keys,
+        standalone_private_keys,
+    ))
+}
+
 impl<V: VrfKeyChain> AccountKeyChains for AccountKeyChainImpl<V> {
     /// Load the key chain from the database
     fn load_from_database(
@@ -301,35 +338,9 @@ impl<V: VrfKeyChain> AccountKeyChains for AccountKeyChainImpl<V> {
             account_info.lookahead_size(),
         )?;
 
-        let standalone_watch_only_keys = db_tx.get_account_standalone_watch_only_keys(
-            &AccountId::new_from_xpub(account_info.account_key()),
-        )?;
-
-        let standalone_multisig_keys = db_tx.get_account_standalone_multisig_keys(
-            &AccountId::new_from_xpub(account_info.account_key()),
-        )?;
-
-        let standalone_private_keys = db_tx.get_account_standalone_private_keys(
-            &AccountId::new_from_xpub(account_info.account_key()),
-        )?;
-
-        let standalone_private_keys = standalone_private_keys
-            .into_iter()
-            .flat_map(|(acc_public_key, label)| {
-                let public_key = acc_public_key.clone().into_item_id();
-                let public_key_hash = (&public_key).into();
-                [
-                    (
-                        Destination::PublicKey(public_key),
-                        (label.clone(), acc_public_key.clone()),
-                    ),
-                    (
-                        Destination::PublicKeyHash(public_key_hash),
-                        (label, acc_public_key),
-                    ),
-                ]
-            })
-            .collect();
+        let account_id = AccountId::new_from_xpub(account_info.account_key());
+        let (standalone_watch_only_keys, standalone_multisig_keys, standalone_private_keys) =
+            load_standalone_keys(db_tx, &account_id)?;
 
         Ok(Self {
             chain_config,
@@ -412,22 +423,28 @@ impl<V: VrfKeyChain> AccountKeyChains for AccountKeyChainImpl<V> {
         Ok(key)
     }
 
-    /// Reload the sub chain keys from DB to restore the cache
-    /// Should be called after issuing a new key but not using committing it to the DB
+    /// Reload the keys and standalone entries from DB to restore the cache after a rolled-back write.
     fn reload_keys(&mut self, db_tx: &impl WalletStorageReadLocked) -> KeyChainResult<()> {
+        let account_id = self.get_account_id();
         self.sub_chains = LeafKeySoftChain::load_leaf_keys(
             self.chain_config.clone(),
             &self.account_public_key,
             db_tx,
-            &self.get_account_id(),
+            &account_id,
         )?;
 
         self.vrf_chain = V::load_from_database(
             self.chain_config.clone(),
             db_tx,
-            &self.get_account_id(),
+            &account_id,
             self.lookahead_size(),
         )?;
+
+        let (standalone_watch_only_keys, standalone_multisig_keys, standalone_private_keys) =
+            load_standalone_keys(db_tx, &account_id)?;
+        self.standalone_watch_only_keys = standalone_watch_only_keys;
+        self.standalone_multisig_keys = standalone_multisig_keys;
+        self.standalone_private_keys = standalone_private_keys;
 
         Ok(())
     }

@@ -29,6 +29,15 @@ use blockprod::rpc::BlockProductionRpcServer;
 use chainstate::{ChainstateError, InitializationError, rpc::ChainstateRpcServer};
 use chainstate_launcher::{ChainConfig, StorageBackendConfig};
 use common::chain::config::{ChainType, assert_no_ignore_consensus_in_chain_config};
+
+const RECKLESS_MODE_WARNING_BODY: &str = concat!(
+    "a system crash while the initial block download is in progress can ",
+    "corrupt the chainstate db (the corruption may not be detectable by the ",
+    "db engine), in which case the db must be deleted and the node re-synced; ",
+    "also note that the db stays unsynced for the whole duration of the ",
+    "initial block download, so a slow or attacker-delayed sync extends the ",
+    "at-risk window"
+);
 use logging::log;
 use mempool::{MempoolInit, rpc::MempoolRpcServer};
 use p2p::{error::P2pError, rpc::P2pRpcServer};
@@ -48,11 +57,6 @@ use crate::{
 const LOCK_FILE_NAME: &str = ".lock";
 const DEFAULT_LOG_FILE_NAME: &str = "mintlayer.log";
 
-pub enum NodeType {
-    NodeDaemon,
-    NodeGui,
-}
-
 pub enum NodeSetupResult {
     RunNode(Node),
     Bootstrap(Node, PathBuf),
@@ -70,7 +74,7 @@ impl Node {
         // The subsystems inherit the span that is current when the manager starts them, so the
         // manager itself has to run inside the enrichment root span. Entering the span on the
         // thread running the setup is not enough: this future may be polled on another thread,
-        // as it is in node-gui, where the setup runs on an executor thread.
+        // depending on how the executable drives the setup future.
         self.manager.main().instrument(logging::root_span()).await;
         drop(self.lock_file);
     }
@@ -101,12 +105,20 @@ async fn initialize(
     // user configured it explicitly. The library default remains opt-in, so
     // this branch's behavior cannot leak through cherry-picked library code.
     let mut chainstate_config = node_config.chainstate.clone().unwrap_or_default();
-    if chainstate_config.chainstate_config.enable_db_reckless_mode_in_ibd.is_none() {
-        log::info!(
-            "db reckless mode enabled by default during IBD (db sync disabled); \
-             set --enable-db-reckless-mode-in-ibd=false to opt out"
-        );
-        chainstate_config.chainstate_config.enable_db_reckless_mode_in_ibd = Some(true);
+    match chainstate_config.chainstate_config.enable_db_reckless_mode_in_ibd {
+        None => {
+            log::warn!(
+                "db reckless mode is enabled by default during IBD (db sync disabled): {RECKLESS_MODE_WARNING_BODY}; \
+                 set --enable-db-reckless-mode-in-ibd=false to opt out"
+            );
+            chainstate_config.chainstate_config.enable_db_reckless_mode_in_ibd = Some(true);
+        }
+        Some(true) => {
+            log::warn!(
+                "db reckless mode is explicitly enabled during IBD (db sync disabled): {RECKLESS_MODE_WARNING_BODY}"
+            );
+        }
+        Some(false) => {}
     }
     let chainstate_maker = chainstate_launcher::create_chainstate_maker(
         data_dir,
@@ -375,7 +387,7 @@ fn collect_log_permission_fix_errors(
 ///
 /// `default_log_filter` is the stderr filter that applies when `RUST_LOG` is not set;
 /// `default_log_to_file` is whether the node logs to a file when neither the command line
-/// nor the config file says (node-gui passes `true`).
+/// nor the config file says.
 pub async fn setup(
     options: OptionsWithResolvedCommand,
     default_log_filter: &str,
@@ -389,7 +401,7 @@ pub async fn setup(
         options.top_level.data_dir.as_ref(),
         options.top_level.create_data_dir_if_missing,
     )
-    .expect("Failed to prepare data directory");
+    .context("Failed to prepare data directory")?;
 
     // Lock data dir
     let lock_file = lock_data_dir(&data_dir)?;
@@ -620,6 +632,18 @@ fn file_writer_settings(
     // reopens the file by path (applying the mode again at creation, and at every rotation),
     // so a path swapped in between redirects the stream: accepted, because swapping requires
     // write access to the operator-controlled log directory.
+    // Two processes writing to the same path would also race the rotation (each renaming and
+    // recreating the file independently), so the path is claimed with a cross-process lock
+    // before the file is opened; a contested path fails the startup instead of corrupting
+    // the output of both writers.
+    let log_lock = lock_log_file(&log_file_path)?;
+    // The lock has to live as long as the process writes to the file, and the rotating writer
+    // is kept alive by the logging subscriber, which is never torn down, so the lock file
+    // handle is leaked to match that lifetime (a single descriptor, like the span guard in
+    // `logging::enrichment`). A `--clean-data` run unlinks the lock file together with the
+    // logs directory while it is held, which is safe: the lock stays with the unlinked inode,
+    // and such a run excludes concurrent instances through the data-dir lock anyway.
+    std::mem::forget(log_lock);
     let log_file = open_options
         .open(&log_file_path)
         .with_context(|| format!("Failed to open the log file {:?}", log_file_path))?;
@@ -685,6 +709,40 @@ fn lock_data_dir(data_dir: &PathBuf) -> Result<std::fs::File> {
     Ok(lock)
 }
 
+/// Creates and exclusively locks the lock file of the log file `log_file_path`.
+///
+/// The data-dir lock cannot keep two processes from sharing a log file: a custom log file
+/// path may be used by processes with different data directories, and the rotating writer
+/// renames and recreates the file independently in each process, racing the rotation and
+/// interleaving the writes. The lock file lives next to the log file (`<log file>.lock`),
+/// so the contention happens on the shared path itself. Same advisory locking as the
+/// data-dir lock ([`fs4`]); the lock is granted at most once at a time, whether the
+/// contenders are in the same or in different processes.
+fn lock_log_file(log_file_path: &Path) -> Result<File> {
+    let mut lock_path = log_file_path.to_path_buf().into_os_string();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+
+    let mut open_options = OpenOptions::new();
+    open_options.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // The mode only applies to a file created here; the lock file holds no data,
+        // so an existing file is left as it is.
+        open_options.mode(0o600);
+    }
+    let lock = open_options
+        .open(&lock_path)
+        .with_context(|| format!("Failed to create the log lock file {lock_path:?}"))?;
+    fs4::fs_std::FileExt::try_lock_exclusive(&lock).map_err(|e| {
+        anyhow!(
+            "Cannot lock the log file {log_file_path:?}: another process is already using it ({e})"
+        )
+    })?;
+    Ok(lock)
+}
+
 fn clean_data_dir(data_dir: &Path, exclude: &[&Path]) -> Result<()> {
     for entry in std::fs::read_dir(data_dir)? {
         let entry_path = entry?.path();
@@ -746,8 +804,9 @@ async fn start(
                 if let Some(storage_subdir_name) = storage_config.subdirectory_name() {
                     let path = datadir_path.join(storage_subdir_name);
                     if path.exists() {
-                        std::fs::remove_dir_all(path)
-                            .expect("Removing chainstate storage directory must succeed");
+                        std::fs::remove_dir_all(path).context(
+                            "Failed to remove incompatible chainstate storage directory",
+                        )?;
                     }
                 }
 
@@ -758,4 +817,28 @@ async fn start(
     };
 
     Ok((manager, controller))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The guard of [`file_writer_settings`]: a log file claimed by one instance must not
+    // be claimable by a second one, and the claim must be released with the handle.
+    #[test]
+    fn log_file_lock_is_exclusive_and_released_with_the_handle() {
+        let log_dir = tempfile::TempDir::new().unwrap();
+        let log_path = log_dir.path().join("logs").join("node.log");
+        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+
+        let first = lock_log_file(&log_path).unwrap();
+        assert!(
+            lock_log_file(&log_path).is_err(),
+            "a second lock on the same log file path must fail while the first one is held"
+        );
+
+        drop(first);
+        let second = lock_log_file(&log_path).unwrap();
+        drop(second);
+    }
 }

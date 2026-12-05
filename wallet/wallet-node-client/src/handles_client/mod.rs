@@ -145,9 +145,13 @@ impl NodeInterfaceError for WalletHandlesClientError {
                 | BlockProductionError::JobManagerError(_)
                 | BlockProductionError::MempoolBlockConstruction(_)
                 | BlockProductionError::E2eError(_)
+                | BlockProductionError::InvalidE2EPublicKey
                 | BlockProductionError::TimestampOverflow(_, _)
                 | BlockProductionError::ChainstateError(_)
                 | BlockProductionError::WrongHeightRange(_, _)
+                | BlockProductionError::HeightRangeTooLarge(_, _)
+                | BlockProductionError::SecondsToCheckTooLarge(_)
+                | BlockProductionError::UnexpectedHeight(_)
                 | BlockProductionError::NoBlockForHeight(_)
                 | BlockProductionError::InconsistentDbMissingBlockIndex(_)
                 | BlockProductionError::UnexpectedConsensusTypeNone
@@ -157,7 +161,11 @@ impl NodeInterfaceError for WalletHandlesClientError {
                 | BlockProductionError::PoSAccountingError(_)
                 | BlockProductionError::PoSInputDataProvidedWhenIgnoringConsensus
                 | BlockProductionError::PoWInputDataProvidedWhenIgnoringConsensus
-                | BlockProductionError::TaskExitedPrematurely => false,
+                | BlockProductionError::TaskExitedPrematurely
+                | BlockProductionError::SealedEpochDataMissing(_)
+                | BlockProductionError::BlockTimestampNotAfterPrevious(_, _, _)
+                | BlockProductionError::TimestampSearchDataTooManyHeights(_)
+                | BlockProductionError::TimestampSearchDataTooManySeconds(_) => false,
             },
 
             WalletHandlesClientError::CallError(_)

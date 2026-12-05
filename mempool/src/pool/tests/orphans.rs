@@ -13,7 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::tx_origin::LocalTxOrigin;
+use crate::tx_origin::{LocalTxOrigin, RemoteTxOrigin};
+use chainstate::BlockSource;
 use common::primitives::id::hash_encoded;
 
 use super::*;
@@ -610,4 +611,78 @@ async fn local_orphan_capacity_limit(#[case] seed: Seed) {
         }
         other => panic!("Expected LocalCapacityExceeded error, got {other:?}"),
     }
+}
+
+// A parked orphan whose missing parent gets mined must be promoted right away: processing
+// the new tip feeds the connected (mined) transactions into the orphan promotion path, the
+// same mechanism used for mempool additions. The test doesn't advance time, so the orphan
+// cannot have been promoted by expiry or any other external trigger.
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orphan_promoted_when_parent_mined(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let mut tf = TestFramework::builder(&mut rng).build();
+    let genesis_id = tf.genesis().get_id();
+
+    let tx0 = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(genesis_id.into(), 0),
+            empty_witness(&mut rng),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(100_000_000)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx0_id = tx0.transaction().get_id();
+
+    let tx1 = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(tx0_id.into(), 0),
+            empty_witness(&mut rng),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(90_000_000)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx1_id = tx1.transaction().get_id();
+
+    // Build the block that mines the parent, but don't process it yet.
+    let block = tf.make_block_builder().add_transaction(tx0).build(&mut rng);
+    let block_id = block.get_id();
+
+    let mut mempool = setup_with_chainstate(tf.chainstate());
+    let chainstate = mempool.chainstate_handle().shallow_clone();
+
+    // The child arrives before its parent and is parked in the orphan pool.
+    mempool.add_transaction_test(tx1).unwrap().assert_in_orphan_pool();
+    assert!(mempool.contains_orphan_transaction(&tx1_id));
+
+    // The parent gets mined.
+    chainstate
+        .call_mut(move |c| c.process_block(block, BlockSource::Local))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Notifying the mempool about the new tip must re-check the orphan children of the
+    // mined transaction immediately.
+    mempool
+        .process_chainstate_event(ChainstateEvent::NewTip {
+            id: block_id.into(),
+            height: BlockHeight::new(1),
+            is_initial_block_download: false,
+        })
+        .unwrap();
+
+    assert!(mempool.contains_transaction(&tx1_id));
+    assert!(!mempool.contains_orphan_transaction(&tx1_id));
+    assert_eq!(mempool.orphans_count(), 0);
+    assert_eq!(mempool.work_queue_total_len(), 0);
+
+    // The mined parent is in the chain, not in the mempool.
+    assert!(!mempool.contains_transaction(&tx0_id));
 }

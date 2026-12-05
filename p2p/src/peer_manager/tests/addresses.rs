@@ -20,7 +20,7 @@ use std::{
 };
 
 use rstest::rstest;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, error::TryRecvError};
+use tokio::sync::mpsc::{Receiver, UnboundedSender, error::TryRecvError};
 
 use common::{
     chain::{self, ChainConfig, config},
@@ -34,7 +34,7 @@ use networking::{
     transport::{MpscChannelTransport, TcpTransportSocket},
     types::ConnectionDirection,
 };
-use p2p_test_utils::{expect_future_val, expect_no_recv};
+use p2p_test_utils::{expect_future_val, expect_no_recv, expect_recv};
 use p2p_types::{
     peer_address::PeerAddress, socket_addr_ext::SocketAddrExt, socket_address::SocketAddress,
 };
@@ -47,7 +47,9 @@ use utils::tokio_spawn_in_current_tracing_span;
 
 use crate::{
     PeerManagerEvent,
+    ban_config::BanConfig,
     config::{NodeType, P2pConfig},
+    disconnection_reason::DisconnectionReason,
     error::{DialError, P2pError},
     message::{AddrListRequest, AnnounceAddrRequest, PeerManagerMessage},
     net::{
@@ -61,11 +63,17 @@ use crate::{
     peer_manager::{
         self, DNS_SEED_QUERY_INTERVAL, OutboundConnectType, PeerManager,
         tests::{
-            make_peer_manager_custom,
-            utils::{cmd_to_peer_man_msg, expect_cmd_connect_to, make_full_relay_peer_info},
+            make_peer_manager_custom, make_standalone_peer_manager,
+            utils::{
+                cmd_to_peer_man_msg, expect_cmd_connect_to,
+                inbound_full_relay_peer_accepted_by_backend, make_full_relay_peer_info,
+            },
         },
     },
-    test_helpers::{TEST_PROTOCOL_VERSION, peerdb_inmemory_store, test_p2p_config},
+    test_helpers::{
+        TEST_PROTOCOL_VERSION, peerdb_inmemory_store, test_p2p_config,
+        test_p2p_config_with_ban_config,
+    },
     tests::helpers::TestDnsSeed,
     types::peer_id::PeerId,
     utils::oneshot_nofail,
@@ -171,7 +179,7 @@ fn test_addr_list_handling_inbound(#[case] seed: Seed) {
     let bind_address = TestTransportTcp::make_address().into();
     let chain_config = Arc::new(config::create_unit_test_config());
     let p2p_config = Arc::new(test_p2p_config());
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (_conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (_peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -234,7 +242,8 @@ fn test_addr_list_handling_inbound(#[case] seed: Seed) {
         v => panic!("unexpected result: {v:?}"),
     }
 
-    // Other requests are ignored but the peer is not scored
+    // A stray repeated request is ignored and the peer is not scored (it's absorbed by the
+    // repeated requests rate limiter)
     pm.handle_addr_list_request(peer_id_1);
     // No more messages
     match cmd_receiver.try_recv() {
@@ -243,12 +252,112 @@ fn test_addr_list_handling_inbound(#[case] seed: Seed) {
     }
     assert_eq!(pm.peers.get(&peer_id_1).unwrap().score, 0);
 
+    // Check that the peer is scored for repeated requests that exceed the tolerated rate
+    loop {
+        pm.handle_addr_list_request(peer_id_1);
+        if pm.peers.get(&peer_id_1).unwrap().score != 0 {
+            break;
+        }
+    }
+
     // Check that the peer is scored if it tries to send an unexpected address list response
     pm.handle_addr_list_response(
         peer_id_1,
         vec![TestAddressMaker::new_random_address(&mut rng).as_peer_address()],
     );
     assert_ne!(pm.peers.get(&peer_id_1).unwrap().score, 0);
+}
+
+// Check that a peer that keeps sending address list requests after the first one gets
+// discouraged (instead of being able to produce a log entry per request indefinitely).
+#[tracing::instrument(skip(seed))]
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test]
+async fn repeated_addr_list_requests_discourage_peer(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let chain_config = Arc::new(config::create_unit_test_config());
+    let ban_config = BanConfig {
+        discouragement_threshold: 100.into(),
+        discouragement_duration: Duration::from_secs(60 * 60).into(),
+    };
+    let p2p_config = Arc::new(test_p2p_config_with_ban_config(ban_config.clone()));
+
+    let time_getter = BasicTestTimeGetter::new();
+    let bind_addr = TestTransportTcp::make_address().into();
+
+    let (
+        peer_mgr,
+        conn_event_sender,
+        _peer_mgr_event_sender,
+        mut cmd_receiver,
+        _peer_mgr_notification_receiver,
+    ) = make_standalone_peer_manager(
+        Arc::clone(&chain_config),
+        Arc::clone(&p2p_config),
+        vec![bind_addr],
+        time_getter.get_time_getter(),
+        make_seedable_rng(rng.random()),
+    );
+
+    let peer_mgr_join_handle = tokio_spawn_in_current_tracing_span(
+        async move {
+            let mut peer_mgr = peer_mgr;
+            let _ = peer_mgr.run_internal(None).await;
+            peer_mgr
+        },
+        "",
+    );
+
+    let peer_addr = TestAddressMaker::new_random_address(&mut rng).into();
+    let peer_id = inbound_full_relay_peer_accepted_by_backend(
+        &conn_event_sender,
+        peer_addr,
+        bind_addr,
+        &chain_config,
+    );
+
+    let cmd = expect_recv!(cmd_receiver);
+    assert_eq!(cmd, Command::Accept { peer_id });
+
+    let send_addr_list_request = |conn_event_sender: &UnboundedSender<ConnectivityEvent>| {
+        conn_event_sender
+            .send(ConnectivityEvent::Message {
+                peer_id,
+                message: PeerManagerMessage::AddrListRequest(AddrListRequest {}).into(),
+            })
+            .unwrap();
+    };
+
+    // The first request is answered normally.
+    send_addr_list_request(&conn_event_sender);
+    let cmd = expect_recv!(cmd_receiver);
+    let (msg_peer_id, peer_msg) = cmd_to_peer_man_msg(cmd);
+    assert_eq!(msg_peer_id, peer_id);
+    assert_matches!(peer_msg, PeerManagerMessage::AddrListResponse(_));
+
+    // The first repeated request is absorbed by the rate limiter's initial budget, the
+    // following ones accrue ban score, and enough of them reach the discouragement
+    // threshold. Send a fixed batch of repeats and expect the peer to get discouraged
+    // and disconnected.
+    for _ in 0..10 {
+        send_addr_list_request(&conn_event_sender);
+    }
+
+    let cmd = expect_recv!(cmd_receiver);
+    assert_eq!(
+        cmd,
+        Command::Disconnect {
+            peer_id,
+            reason: Some(DisconnectionReason::AddressDiscouraged)
+        }
+    );
+
+    drop(conn_event_sender);
+
+    let _peer_mgr = peer_mgr_join_handle.await.unwrap();
 }
 
 #[tracing::instrument(skip(seed))]
@@ -263,7 +372,7 @@ fn test_addr_list_handling_outbound(#[case] seed: Seed) {
     let bind_address = TestTransportTcp::make_address().into();
     let chain_config = Arc::new(config::create_unit_test_config());
     let p2p_config = Arc::new(test_p2p_config());
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (_conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (_peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -378,7 +487,7 @@ async fn resend_own_addresses(#[case] seed: Seed) {
 
     let chain_config = Arc::new(config::create_unit_test_config());
     let p2p_config = Arc::new(test_p2p_config());
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (_conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (_peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -493,7 +602,7 @@ async fn connect_to_predefined_address_if_dns_seed_is_empty(#[case] seed: Seed) 
     );
 
     let p2p_config = Arc::new(test_p2p_config());
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -562,7 +671,7 @@ async fn dont_connect_to_predefined_address_if_dns_seed_is_non_empty(#[case] see
     );
 
     let p2p_config = Arc::new(test_p2p_config());
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -636,7 +745,7 @@ async fn connect_to_predefined_address_if_dns_seed_returned_bogus_address(#[case
     );
 
     let p2p_config = Arc::new(test_p2p_config());
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -738,7 +847,7 @@ async fn dont_use_dns_seed_if_connections_exist(#[case] seed: Seed) {
         backend_config: Default::default(),
         custom_disconnection_reason_for_banning: Default::default(),
     });
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -808,7 +917,7 @@ async fn dont_use_dns_seed_if_connections_exist(#[case] seed: Seed) {
 }
 
 async fn recv_command_advance_time(
-    cmd_receiver: &mut UnboundedReceiver<Command>,
+    cmd_receiver: &mut Receiver<Command>,
     time_getter: &BasicTestTimeGetter,
 ) -> Result<Command, TryRecvError> {
     super::utils::recv_command_advance_time(
@@ -821,7 +930,7 @@ async fn recv_command_advance_time(
 
 async fn accept_outbound_connection(
     conn_event_sender: &UnboundedSender<ConnectivityEvent>,
-    cmd_receiver: &mut UnboundedReceiver<Command>,
+    cmd_receiver: &mut Receiver<Command>,
     peer_address: &SocketAddress,
     local_bind_address: &SocketAddress,
     chain_config: &ChainConfig,

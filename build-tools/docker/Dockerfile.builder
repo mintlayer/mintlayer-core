@@ -11,7 +11,7 @@
 
 # Note: the base image here doesn't really matter, we just use the same one as in the "builder"
 # stage below.
-FROM rust:bookworm AS source
+FROM rust:1.92-bookworm AS source
 COPY . /src
 RUN rm -r /src/build-tools
 
@@ -20,7 +20,10 @@ RUN rm -r /src/build-tools
 # a chance to get a dependency on a newer version of some GLIBC symbol that is not present
 # in the runner's GLIBC, and the executables won't work.
 # TODO: consider producing musl-based executables instead.
-FROM rust:bookworm AS builder
+# Note: the rust version is pinned (unlike the floating "rust:bookworm" tag, which moves with
+# every rust release); keep it in sync with the workspace "rust-version" in Cargo.toml.
+# Follow-up: pin the image by digest for fully reproducible builds.
+FROM rust:1.92-bookworm AS builder
 
 WORKDIR /usr/src/
 
@@ -31,4 +34,7 @@ RUN apt-get update && \
 COPY --from=source /src/ /usr/src/
 
 ARG NUM_JOBS=1
-RUN cargo build --release -j${NUM_JOBS}
+# --locked pins the dependency graph to Cargo.lock, so published images are
+# reproducible and a stale lockfile fails the build instead of silently
+# pulling newer crates.
+RUN cargo build --release --locked -j${NUM_JOBS}

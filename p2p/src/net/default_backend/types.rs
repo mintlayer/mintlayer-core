@@ -395,7 +395,9 @@ impl<'a> std::fmt::Display for MessageDebugLogSummary<'a> {
                 msg.addresses.first().as_displayable(),
                 msg.addresses.len()
             ),
-            Message::WillDisconnect(msg) => write!(f, "WillDisconnect(reason='{}')", msg.reason),
+            Message::WillDisconnect(msg) => {
+                write!(f, "WillDisconnect(reason='{}')", msg.reason_for_log())
+            }
             #[cfg(test)]
             Message::TestBlockSyncMsgSentinel(id) => {
                 write!(f, "TestBlockSyncMsgSentinel(id={id:x})")
@@ -590,5 +592,17 @@ mod tests {
         }
 
         assert!(receiver.is_empty());
+    }
+
+    #[test]
+    fn will_disconnect_debug_summary_is_truncated() {
+        let truncated_chars = 500;
+        let oversized_len = WillDisconnectMessage::REASON_MAX_CHARS + truncated_chars;
+        let msg = Message::WillDisconnect(WillDisconnectMessage {
+            reason: "x".repeat(oversized_len),
+        });
+        let formatted = MessageDebugLogSummary(&msg).to_string();
+        assert!(formatted.contains("500 characters truncated"));
+        assert!(formatted.len() < oversized_len);
     }
 }

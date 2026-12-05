@@ -1387,33 +1387,35 @@ impl WalletInterface for ClientWalletRpc {
         config: ControllerConfig,
     ) -> Result<SignRawTransactionResult, Self::Error> {
         let options = TransactionRequestOptions::from_controller_config(&config);
-        ColdWalletRpcClient::sign_raw_transaction(
+        let result = ColdWalletRpcClient::sign_raw_transaction(
             &self.http_client,
             account_index.into(),
             raw_tx.parse()?,
             options,
         )
         .await
-        .map(|result| {
-            let bytes = hex::decode(result.hex).expect("valid hex");
-            let tx = if result.is_complete {
-                PartialOrSignedTx::Signed(
-                    SignedTransaction::decode_all(&mut bytes.as_slice()).expect("valid singed tx"),
-                )
-            } else {
-                PartialOrSignedTx::Partial(
-                    PartiallySignedTransaction::decode_all(&mut bytes.as_slice())
-                        .expect("valid partially signed tx"),
-                )
-            };
+        .map_err(WalletRpcError::ResponseError)?;
 
-            SignRawTransactionResult {
-                transaction: tx,
-                current_signatures: result.current_signatures,
-                previous_signatures: result.previous_signatures,
-            }
+        let bytes = hex::decode(result.hex)
+            .map_err(|err| WalletRpcError::MalformedDaemonResponse(err.to_string()))?;
+        let decode_error =
+            |err: serialization::Error| WalletRpcError::MalformedDaemonResponse(err.to_string());
+        let transaction = if result.is_complete {
+            PartialOrSignedTx::Signed(
+                SignedTransaction::decode_all(&mut bytes.as_slice()).map_err(decode_error)?,
+            )
+        } else {
+            PartialOrSignedTx::Partial(
+                PartiallySignedTransaction::decode_all(&mut bytes.as_slice())
+                    .map_err(decode_error)?,
+            )
+        };
+
+        Ok(SignRawTransactionResult {
+            transaction,
+            current_signatures: result.current_signatures,
+            previous_signatures: result.previous_signatures,
         })
-        .map_err(WalletRpcError::ResponseError)
     }
 
     async fn sign_challenge(
