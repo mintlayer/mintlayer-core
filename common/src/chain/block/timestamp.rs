@@ -53,6 +53,12 @@ impl BlockTimestamp {
         Self { timestamp }
     }
 
+    pub const fn max() -> BlockTimestamp {
+        Self {
+            timestamp: BlockTimestampInternalType::MAX,
+        }
+    }
+
     pub const fn from_duration_since_epoch(duration: Duration) -> Self {
         Self {
             timestamp: duration.as_secs(),

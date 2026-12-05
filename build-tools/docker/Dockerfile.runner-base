@@ -1,5 +1,6 @@
 # Note: this must be consistent with the builder image's base image, see the corresponding comment
-# in Dockerfile.builder.
+# in Dockerfile.builder. The tag is anchored to the bookworm release; a dated snapshot or, better,
+# a digest pin would also cover the in-release updates, which is left as a follow-up.
 FROM debian:bookworm-slim
 
 RUN apt-get update && \

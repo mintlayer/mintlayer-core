@@ -450,6 +450,12 @@ pub struct RunOptions {
     /// end up having a malfunctioning node. Therefore, if you are using the reckless mode and
     /// the system crashes in the process, always delete the db and re-sync, just in case.
     ///
+    /// Note: the risk window is the whole duration of the initial block download, because the
+    /// db stays unsynced until it completes. The download can be slowed down or stalled by the
+    /// peers it downloads from, so the window can be extended from the outside (e.g. by an
+    /// attacker feeding a slow or bogus sync); consider the reliability of your storage and the
+    /// power stability of the machine when leaving this enabled.
+    ///
     /// Note: the value must be explicit (`true`/`false`) because the node daemon enables the
     /// reckless mode by default when this option is not set anywhere; a value-less boolean
     /// flag would make the flag's absence look like an explicit opt-out.

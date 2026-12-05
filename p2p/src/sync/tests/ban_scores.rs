@@ -32,7 +32,7 @@ use test_utils::random::{Seed, make_seedable_rng};
 use utils::tokio_spawn_in_current_tracing_span;
 
 use crate::{
-    error::{P2pError, PeerError, ProtocolError},
+    error::{P2pError, PeerError, ProtocolError, SyncError},
     message::{BlockSyncMessage, HeaderList},
     sync::{peer_common, tests::helpers::TestNode},
     test_helpers::for_each_protocol_version,
@@ -89,6 +89,9 @@ async fn peer_handle_result() {
             MempoolPolicyError::MempoolFull,
         )),
         P2pError::MempoolError(mempool::error::Error::TipMoved),
+        P2pError::SyncError(SyncError::BlockDataMissingInSendBlock(
+            Id::new(H256::zero()),
+        )),
     ] {
         let handle_res = peer_common::handle_message_processing_result(
             &peer_mgr_event_sender,

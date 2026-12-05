@@ -46,6 +46,24 @@ pub trait ReadOps {
         map_id: DbMapId,
         key: &[u8],
     ) -> crate::Result<impl Iterator<Item = (Data, Data)> + use<'a, Self>>;
+
+    /// Fallible variant of [`Self::prefix_iter`] that propagates backend iteration errors.
+    fn try_prefix_iter<'a>(
+        &'a self,
+        map_id: DbMapId,
+        prefix: &[u8],
+    ) -> crate::Result<impl Iterator<Item = crate::Result<(Data, Data)>> + use<'a, Self>> {
+        self.prefix_iter(map_id, prefix).map(|iter| iter.map(Ok))
+    }
+
+    /// Fallible variant of [`Self::greater_equal_iter`] that propagates backend iteration errors.
+    fn try_greater_equal_iter<'a>(
+        &'a self,
+        map_id: DbMapId,
+        key: &[u8],
+    ) -> crate::Result<impl Iterator<Item = crate::Result<(Data, Data)>> + use<'a, Self>> {
+        self.greater_equal_iter(map_id, key).map(|iter| iter.map(Ok))
+    }
 }
 
 /// Write database operation
@@ -98,6 +116,16 @@ pub trait BackendImpl: Send + Sync + 'static {
 
     /// Start a read-write transaction, borrowing `self` as mutable.
     fn transaction_rw(&mut self, size: Option<usize>) -> crate::Result<Self::TxRw<'_>>;
+
+    /// Compact the underlying storage, e.g. scrub the free pages of the underlying file, so
+    /// that the contents of deleted records cannot be recovered from it.
+    ///
+    /// Must not be called while a transaction on the same storage is active. The default
+    /// implementation does nothing, which is appropriate for backends that don't store the
+    /// data in files or don't support such an operation.
+    fn vacuum(&self) -> crate::Result<()> {
+        Ok(())
+    }
 }
 
 /// The "shared" storage backend type.

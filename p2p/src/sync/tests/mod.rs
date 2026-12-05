@@ -26,3 +26,4 @@ mod network_sync;
 mod no_discouragement_after_tx_reorg;
 mod peer_events;
 mod tx_announcement;
+mod tx_request;

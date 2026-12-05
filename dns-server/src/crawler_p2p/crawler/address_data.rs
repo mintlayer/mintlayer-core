@@ -133,7 +133,7 @@ pub struct AddressData {
 }
 
 impl AddressState {
-    fn fail_count(&self) -> u32 {
+    pub fn fail_count(&self) -> u32 {
         match self {
             AddressState::Connecting {
                 fail_count,
@@ -281,7 +281,7 @@ impl AddressData {
                 last_connection_info,
                 disconnected_at,
             } => {
-                let age = (now - *disconnected_at).expect("Must work");
+                let age = now.saturating_sub(*disconnected_at);
                 if *self.reserved {
                     // Try to connect to the reserved nodes more often
                     match fail_count {
@@ -312,12 +312,12 @@ impl AddressData {
     /// Returns true if the address should be kept in memory
     pub fn retain(&self, now: Time) -> bool {
         match self.state {
-            // Always keep user added addresses
+            // Erase non-persistent unreachable addresses once their negative-cache TTL expires.
             AddressState::Unreachable {
                 erase_after,
                 fail_count: _,
                 last_connection_info: _,
-            } if erase_after >= now => false,
+            } if now >= erase_after => false,
             _ => true,
         }
     }
@@ -385,8 +385,7 @@ impl AddressData {
                     (false, false) => AddressState::Unreachable {
                         fail_count: self.state.fail_count() + 1,
                         last_connection_info: self.state.connection_info().cloned(),
-                        erase_after: (now + PURGE_UNREACHABLE_TIME)
-                            .expect("All from local clocks; cannot fail"),
+                        erase_after: now.saturating_duration_add(PURGE_UNREACHABLE_TIME),
                     },
                     _ => AddressState::Disconnected {
                         fail_count: self.state.fail_count() + 1,

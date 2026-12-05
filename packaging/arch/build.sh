@@ -114,10 +114,12 @@ if [ "$PACKAGE" = node ]; then
     install -D -m 0644 "$PKG_ROOT/common/udev/51-mintlayer.rules" \
         "$BR/usr/lib/udev/rules.d/51-mintlayer.rules"
 
+    # Owner-only mode: the templates are meant to be edited with RPC passwords
+    # and database credentials, which must not be world-readable.
     for chain in mainnet testnet; do
         for env in node.env wallet-rpc.env api-web-server.env \
                    api-blockchain-scanner.env dns-server.env; do
-            install -D -m 0644 "$PKG_ROOT/common/env/$env" \
+            install -D -m 0600 "$PKG_ROOT/common/env/$env" \
                 "$BR/etc/mintlayer/$chain/$env"
         done
     done

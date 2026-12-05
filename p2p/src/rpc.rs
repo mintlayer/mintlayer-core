@@ -184,6 +184,10 @@ impl P2pRpcServer for super::P2pHandle {
         tx: HexEncoded<SignedTransaction>,
         options: TxOptionsOverrides,
     ) -> RpcResult<()> {
+        // The documented-but-unimplemented Trusted policy is rejected at the boundary
+        // instead of silently applying the standard checks.
+        rpc::handle_result::<_, (), _>(options.reject_unsupported_trust_policy())?;
+
         let res = self
             .call_async_mut(move |this| this.submit_transaction(tx.take(), options))
             .await;

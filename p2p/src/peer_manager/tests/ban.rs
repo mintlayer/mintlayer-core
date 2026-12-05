@@ -16,10 +16,12 @@
 use std::{sync::Arc, time::Duration};
 
 use rstest::rstest;
+use tokio::sync::mpsc::UnboundedSender;
 
 use common::{chain::config, primitives::user_agent::mintlayer_core_user_agent};
 use networking::test_helpers::{TestAddressMaker, TestTransportMaker, TestTransportTcp};
 use p2p_test_utils::{expect_no_recv, expect_recv, wait_for_no_recv};
+use p2p_types::PeerId;
 use randomness::RngExt as _;
 use test_utils::{
     BasicTestTimeGetter,
@@ -31,19 +33,22 @@ use crate::{
     ban_config::BanConfig,
     config::P2pConfig,
     disconnection_reason::DisconnectionReason,
-    message::{AddrListRequest, AddrListResponse, AnnounceAddrRequest, PeerManagerMessage},
+    message::{
+        AddrListRequest, AddrListResponse, AnnounceAddrRequest, PeerManagerMessage,
+        WillDisconnectMessage,
+    },
     net::{
         default_backend::types::{Command, Message},
         types::ConnectivityEvent,
     },
     peer_manager::{
-        MAX_ADDR_RATE_PER_SECOND,
+        MAX_ADDR_RATE_PER_SECOND, WILL_DISCONNECT_OVERSIZED_REASON_BAN_SCORE,
         config::PeerManagerConfig,
         peerdb::test_utils::make_non_colliding_addresses_for_peer_db_in_distinct_addr_groups,
         tests::{
             make_standalone_peer_manager,
             utils::{
-                adjust_peer_score, ban_peer_manually, expect_cmd_connect_to,
+                adjust_peer_score, ban_peer_manually, connection_closed, expect_cmd_connect_to,
                 inbound_block_relay_peer_accepted_by_backend,
                 inbound_full_relay_peer_accepted_by_backend,
                 outbound_block_relay_peer_accepted_by_backend, query_peer_manager,
@@ -610,6 +615,148 @@ async fn banned_address_not_in_addr_response(#[case] seed: Seed) {
         }
     );
 
+    expect_no_recv!(cmd_receiver);
+
+    drop(conn_event_sender);
+    drop(peer_mgr_event_sender);
+
+    let _peer_mgr = peer_mgr_join_handle.await.unwrap();
+}
+
+// Check that a WillDisconnect reason longer than the protocol bound (see
+// `WillDisconnectMessage::REASON_MAX_CHARS`) is treated as a protocol abuse: each such
+// message accrues a ban score that is remembered for the peer's address across
+// reconnects and eventually leads to the peer's discouragement, while a reason within
+// the bound is not scored at all.
+#[tracing::instrument(skip(seed))]
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test]
+async fn oversized_will_disconnect_reason_discourages_peer(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let chain_config = Arc::new(config::create_unit_test_config());
+    let ban_config = BanConfig {
+        discouragement_threshold: 100.into(),
+        discouragement_duration: Duration::from_secs(60 * 60).into(),
+    };
+    let p2p_config = Arc::new(test_p2p_config_with_ban_config(ban_config.clone()));
+
+    let time_getter = BasicTestTimeGetter::new();
+    let bind_addr = TestTransportTcp::make_address().into();
+
+    let (
+        peer_mgr,
+        conn_event_sender,
+        peer_mgr_event_sender,
+        mut cmd_receiver,
+        _peer_mgr_notification_receiver,
+    ) = make_standalone_peer_manager(
+        Arc::clone(&chain_config),
+        Arc::clone(&p2p_config),
+        vec![bind_addr],
+        time_getter.get_time_getter(),
+        make_seedable_rng(rng.random()),
+    );
+
+    let peer_mgr_join_handle = tokio_spawn_in_current_tracing_span(
+        async move {
+            let mut peer_mgr = peer_mgr;
+            let _ = peer_mgr.run_internal(None).await;
+            peer_mgr
+        },
+        "",
+    );
+
+    let peer_addr = TestAddressMaker::new_random_address(&mut rng).into();
+
+    let send_will_disconnect = |conn_event_sender: &UnboundedSender<ConnectivityEvent>,
+                                peer_id: PeerId,
+                                reason: String| {
+        conn_event_sender
+            .send(ConnectivityEvent::Message {
+                peer_id,
+                message: PeerManagerMessage::WillDisconnect(WillDisconnectMessage { reason })
+                    .into(),
+            })
+            .unwrap();
+    };
+
+    // A reason within the protocol bound is not scored: the peer is disconnected (every
+    // WillDisconnect ends the connection), but the address gains no offense.
+    {
+        let peer_id = inbound_full_relay_peer_accepted_by_backend(
+            &conn_event_sender,
+            peer_addr,
+            bind_addr,
+            &chain_config,
+        );
+        let cmd = expect_recv!(cmd_receiver);
+        assert_eq!(cmd, Command::Accept { peer_id });
+
+        send_will_disconnect(
+            &conn_event_sender,
+            peer_id,
+            "a".repeat(WillDisconnectMessage::REASON_MAX_CHARS),
+        );
+        let cmd = expect_recv!(cmd_receiver);
+        assert_eq!(
+            cmd,
+            Command::Disconnect {
+                peer_id,
+                reason: None
+            }
+        );
+
+        connection_closed(&conn_event_sender, peer_id);
+    }
+
+    // Each oversized reason accrues a ban score of
+    // `WILL_DISCONNECT_OVERSIZED_REASON_BAN_SCORE`, which is remembered for the address
+    // when the connection closes (see `PeerManager::connection_closed`) and inherited by
+    // the next connection from the same address, so the last one reaches the
+    // discouragement threshold and the peer gets discouraged instead of just
+    // disconnected.
+    let discouraged_attempts =
+        *ban_config.discouragement_threshold / WILL_DISCONNECT_OVERSIZED_REASON_BAN_SCORE;
+    for attempt in 0..discouraged_attempts {
+        let peer_id = inbound_full_relay_peer_accepted_by_backend(
+            &conn_event_sender,
+            peer_addr,
+            bind_addr,
+            &chain_config,
+        );
+        let cmd = expect_recv!(cmd_receiver);
+        assert_eq!(cmd, Command::Accept { peer_id });
+
+        send_will_disconnect(
+            &conn_event_sender,
+            peer_id,
+            "a".repeat(WillDisconnectMessage::REASON_MAX_CHARS + 1),
+        );
+
+        let is_last_attempt = attempt + 1 == discouraged_attempts;
+        let cmd = expect_recv!(cmd_receiver);
+        assert_eq!(
+            cmd,
+            Command::Disconnect {
+                peer_id,
+                reason: is_last_attempt.then_some(DisconnectionReason::AddressDiscouraged),
+            }
+        );
+
+        connection_closed(&conn_event_sender, peer_id);
+    }
+
+    let is_discouraged = query_peer_manager(&peer_mgr_event_sender, move |peer_mgr| {
+        peer_mgr.peer_db().is_address_discouraged(&peer_addr.as_bannable())
+    })
+    .await;
+    assert!(is_discouraged);
+
+    // The discouragement replaced the plain disconnection of the last attempt, so no
+    // extra disconnection commands are expected.
     expect_no_recv!(cmd_receiver);
 
     drop(conn_event_sender);

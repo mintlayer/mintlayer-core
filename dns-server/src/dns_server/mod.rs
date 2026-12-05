@@ -186,20 +186,28 @@ impl AuthorityImpl {
     ) -> BTreeMap<Addr, String> {
         addrs_to_include
             .iter()
-            .map(|addr| {
-                let software_info = all_addrs.get(addr).expect("Address must be known");
-                let software_info_str =
-                    format!("{}-{}", software_info.user_agent, software_info.version);
-                (addr.clone(), software_info_str)
+            .filter_map(|addr| {
+                all_addrs.get(addr).map(|software_info| {
+                    let software_info_str =
+                        format!("{}-{}", software_info.user_agent, software_info.version);
+                    (addr.clone(), software_info_str)
+                })
             })
             .collect()
     }
 
     fn create_records(&self, rng: &mut impl Rng) -> Option<BTreeMap<RrKey, Arc<RecordSet>>> {
-        let new_serial = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("valid time expected")
-            .as_secs() as u32;
+        // A clock error would otherwise reset the serial to 0, which secondaries
+        // read as a zone rollback; keep serving the previous serial instead.
+        let new_serial = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(elapsed) => elapsed.as_secs() as u32,
+            Err(_) => {
+                log::warn!(
+                    "System clock is before the unix epoch; keeping the previous DNS serial"
+                );
+                return None;
+            }
+        };
         let old_serial = self.serial.swap(new_serial);
         if old_serial == new_serial {
             return None;
@@ -295,6 +303,10 @@ impl AuthorityImpl {
         count: usize,
         rng: &mut impl Rng,
     ) -> Vec<Addr> {
+        if addrs.is_empty() || count == 0 {
+            return Vec::new();
+        }
+
         let same_software_info = SoftwareInfo::current(&self.chain_config);
 
         let (same_version_addrs, other_version_addrs): (Vec<_>, Vec<_>) =

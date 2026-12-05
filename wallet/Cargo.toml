@@ -43,6 +43,7 @@ tokio = { workspace = true, default-features = false, features = [
   "macros",
   "rt",
   "sync",
+  "time",
 ] }
 trezor-client = { workspace = true, optional = true }
 ledger-lib = { workspace = true, optional = true }
@@ -71,6 +72,7 @@ tokio = { workspace = true, default-features = false, features = [
   "net",
   "rt",
   "sync",
+  "test-util",
 ] }
 tracing = { workspace = true }
 
@@ -81,6 +83,8 @@ trezor = [
   "wallet-types/trezor"
 ]
 enable-trezor-device-tests = ["trezor"]
+# The emulator must never answer a production device search; enable only for local development.
+trezor-emulator = ["trezor"]
 
 ledger = [
   "dep:ledger-lib",

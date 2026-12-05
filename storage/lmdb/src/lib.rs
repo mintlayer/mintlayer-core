@@ -61,6 +61,39 @@ impl<'tx, C: Cursor<'tx>> Iterator for PrefixIter<'tx, C> {
     }
 }
 
+/// Fallible LMDB iterator over entries with given key prefix
+pub struct TryPrefixIter<'tx, C> {
+    /// Underlying iterator
+    iter: lmdb::Iter<'tx, C>,
+
+    /// Prefix to iterate over
+    prefix: Data,
+}
+
+impl<'tx, C> TryPrefixIter<'tx, C> {
+    fn new(iter: lmdb::Iter<'tx, C>, prefix: Data) -> Self {
+        TryPrefixIter { iter, prefix }
+    }
+}
+
+impl<'tx, C: Cursor<'tx>> Iterator for TryPrefixIter<'tx, C> {
+    type Item = storage_core::Result<(Data, Data)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let next = self.iter.next()?;
+        match next {
+            Ok((k, v)) => {
+                utils::ensure!(k.starts_with(&self.prefix));
+                Some(Ok((k.to_vec(), v.to_vec())))
+            }
+            Err(err) => Some(Err(match error::process_with_err::<()>(err) {
+                Err(storage_err) => storage_err,
+                Ok(()) => storage_core::error::Fatal::DatabaseCorrupted.into(),
+            })),
+        }
+    }
+}
+
 pub struct DbTx<'m, Tx> {
     tx: Tx,
     backend: &'m LmdbImpl,
@@ -113,6 +146,36 @@ impl<'tx, Tx: lmdb::Transaction> backend::ReadOps for DbTx<'tx, Tx> {
         let iter = self.greater_equal_iter_impl(map_id, key)?.map(|result| {
             let (k, v) = result.expect("iteration to proceed");
             (k.to_vec(), v.to_vec())
+        });
+
+        Ok(iter)
+    }
+
+    fn try_prefix_iter<'a>(
+        &'a self,
+        map_id: DbMapId,
+        prefix: &[u8],
+    ) -> storage_core::Result<
+        impl Iterator<Item = storage_core::Result<(Data, Data)>> + use<'a, 'tx, Tx>,
+    > {
+        let iter = self.greater_equal_iter_impl(map_id, prefix)?;
+        Ok(TryPrefixIter::new(iter, prefix.to_vec()))
+    }
+
+    fn try_greater_equal_iter<'a>(
+        &'a self,
+        map_id: DbMapId,
+        key: &[u8],
+    ) -> storage_core::Result<
+        impl Iterator<Item = storage_core::Result<(Data, Data)>> + use<'a, 'tx, Tx>,
+    > {
+        let iter = self.greater_equal_iter_impl(map_id, key)?.map(|result| {
+            result.map(|(k, v)| (k.to_vec(), v.to_vec())).map_err(|err| {
+                match error::process_with_err::<()>(err) {
+                    Err(storage_err) => storage_err,
+                    Ok(()) => storage_core::error::Fatal::DatabaseCorrupted.into(),
+                }
+            })
         });
 
         Ok(iter)
@@ -190,8 +253,9 @@ impl LmdbImpl {
             .map_resize_scheduled
             .compare_exchange(true, false, Ordering::Acquire, Ordering::Relaxed)
             .unwrap_or(false)
+            && let Err(err) = self.env.do_resize(None)
         {
-            self.env.do_resize(None).expect("Failed to resize after a trigger to resize");
+            logging::log::error!("Failed to resize LMDB map after resize trigger: {err}");
         }
     }
 
@@ -200,9 +264,10 @@ impl LmdbImpl {
     /// retrying one or more times
     fn resize_if_map_full(&self, err: lmdb::Error) -> lmdb::Error {
         if err == lmdb::Error::MapFull {
-            self.env
-                .do_resize(None)
-                .expect("Failed to resize after a write/commit failed with MDB_MAP_FULL");
+            if let Err(resize_err) = self.env.do_resize(None) {
+                logging::log::error!("Failed to resize LMDB map after MDB_MAP_FULL: {resize_err}");
+                return err;
+            }
             self.unschedule_map_resize();
         }
         err

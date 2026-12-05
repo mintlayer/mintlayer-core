@@ -22,8 +22,8 @@ use chainstate_test_framework::{
 };
 use common::{
     chain::{
-        Block, GenBlock, OutPointSourceId, SignedTransaction, Transaction, TxInput, TxOutput,
-        UtxoOutPoint,
+        Block, Destination, GenBlock, OutPointSourceId, SignedTransaction, Transaction, TxInput,
+        TxOutput, UtxoOutPoint,
         block::{BlockReward, ConsensusData, timestamp::BlockTimestamp},
         config::create_unit_test_config,
         output_value::OutputValue,
@@ -41,7 +41,7 @@ use mempool::{
 use randomness::{CryptoRng, IndexedRandom as _, RngExt as _, SliceRandom};
 use serialization::Encode;
 use test_utils::{
-    BasicTestTimeGetter,
+    BasicTestTimeGetter, assert_matches_return_val,
     random::{Seed, make_seedable_rng},
 };
 use utils::exp_rand::EXPONENTIAL_RAND_UPPER_LIMIT;
@@ -55,7 +55,9 @@ use crate::{
     sync::{
         UNCONFIRMED_TX_REQUEUE_MAX_DELAY,
         peer::requested_transactions::REQUESTED_TX_EXPIRY_PERIOD,
-        peer::transaction_manager::TX_RELAY_DELAY_INTERVAL_OUTBOUND,
+        peer::transaction_manager::{
+            TX_RELAY_DELAY_INTERVAL_OUTBOUND, UNSOLICITED_TX_RESPONSES_INITIAL_TOKENS,
+        },
         tests::helpers::{PeerManagerEventDesc, SyncManagerNotification, TestNode, TestPeer},
     },
     test_helpers::{for_each_protocol_version, test_p2p_config},
@@ -378,6 +380,104 @@ async fn duplicated_announcement(#[case] seed: Seed) {
         node.assert_no_peer_manager_event().await;
         // Still, the node shouldn't react to this announcement.
         node.assert_no_sync_message().await;
+
+        node.join_subsystem_manager().await;
+    })
+    .await;
+}
+
+// Unsolicited transaction responses are tolerated at a low rate, but a flood of them
+// accrues ban score, eventually leading to the peer's discouragement.
+#[tracing::instrument(skip(seed))]
+#[rstest::rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsolicited_transaction_response_flood(#[case] seed: Seed) {
+    for_each_protocol_version(|protocol_version| async move {
+        let mut rng = test_utils::random::make_seedable_rng(seed);
+
+        let chain_config = Arc::new(create_unit_test_config());
+        let mut tf = TestFramework::builder(&mut rng)
+            .with_chain_config(chain_config.as_ref().clone())
+            .build();
+        // Process a block to finish the initial block download.
+        tf.make_block_builder().build_and_process(&mut rng).unwrap().unwrap();
+
+        let p2p_config = Arc::new(test_p2p_config());
+        let mut node = TestNode::builder(protocol_version)
+            .with_chain_config(Arc::clone(&chain_config))
+            .with_p2p_config(Arc::clone(&p2p_config))
+            .with_chainstate(tf.into_chainstate())
+            .build()
+            .await;
+
+        let peer = node.connect_peer(PeerId::new(), protocol_version).await;
+
+        let unsolicited_id = |counter: u32| {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[0..4].copy_from_slice(&counter.to_le_bytes());
+            let id: Id<Transaction> = common::primitives::H256(id_bytes).into();
+            id
+        };
+
+        // Unsolicited responses are tolerated up to the initial budget of the rate
+        // limiter (the first response below also covers the sporadic unsolicited response
+        // case) and none of them accrues ban score.
+        let tolerated_count = UNSOLICITED_TX_RESPONSES_INITIAL_TOKENS;
+        for counter in 1..=tolerated_count {
+            peer.send_transaction_sync_message(TransactionSyncMessage::TransactionResponse(
+                TransactionResponse::NotFound(unsolicited_id(counter)),
+            ))
+            .await;
+        }
+
+        // Flush barrier: the peer's messages are processed in order, so the node asking for
+        // this extra announcement proves all the responses above have been handled.
+        let barrier_tx = transaction_with_amount(&mut rng, chain_config.genesis_block_id(), 1);
+        let barrier_tx_id = barrier_tx.transaction().get_id();
+        peer.send_transaction_sync_message(TransactionSyncMessage::NewTransaction(barrier_tx_id))
+            .await;
+        let (_, message) = node.get_sent_transaction_sync_message().await;
+        assert_eq!(
+            message,
+            TransactionSyncMessage::TransactionRequest(barrier_tx_id)
+        );
+
+        node.assert_no_peer_manager_event().await;
+
+        // The next unsolicited response crosses the tolerated rate and accrues ban score.
+        let punished_tx_id = unsolicited_id(tolerated_count + 1);
+        peer.send_transaction_sync_message(TransactionSyncMessage::TransactionResponse(
+            TransactionResponse::NotFound(punished_tx_id),
+        ))
+        .await;
+
+        let (adjusted_peer, score) = node.receive_adjust_peer_score_event().await;
+        assert_eq!(peer.get_id(), adjusted_peer);
+        assert_eq!(
+            score,
+            P2pError::ProtocolError(ProtocolError::UnsolicitedTransactionResponse(
+                punished_tx_id
+            ))
+            .ban_score()
+        );
+
+        // Flush barrier: proves the punished response above has been fully handled.
+        // Note: a tx with a different amount is used, so that this announcement isn't
+        // considered a duplicate of the previous one.
+        let barrier_tx2 = transaction_with_amount(&mut rng, chain_config.genesis_block_id(), 2);
+        let barrier_tx2_id = barrier_tx2.transaction().get_id();
+        peer.send_transaction_sync_message(TransactionSyncMessage::NewTransaction(barrier_tx2_id))
+            .await;
+        let (_, message) = node.get_sent_transaction_sync_message().await;
+        assert_eq!(
+            message,
+            TransactionSyncMessage::TransactionRequest(barrier_tx2_id)
+        );
+
+        node.assert_no_peer_manager_event().await;
+        node.assert_no_error().await;
 
         node.join_subsystem_manager().await;
     })
@@ -1330,6 +1430,117 @@ async fn unconfirmed_local_transactions_reannouncement(
             assert_eq!(sent_to, peer2_id);
             assert_eq!(msg, TransactionSyncMessage::NewTransaction(*expected_tx_id));
         }
+        node.assert_no_sent_transaction_sync_message().await;
+
+        node.join_subsystem_manager().await;
+    })
+    .await;
+}
+
+#[tracing::instrument(skip(seed))]
+#[rstest::rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_tx_backlog_is_announced_in_bounded_batches(#[case] seed: Seed) {
+    for_each_protocol_version(|protocol_version| async move {
+        let mut rng = make_seedable_rng(seed);
+        let chain_config = Arc::new(create_unit_test_config());
+        let mut tf = TestFramework::builder(&mut rng)
+            .with_chain_config(chain_config.as_ref().clone())
+            .build();
+        let tx_count = crate::sync::peer::transaction_manager::MAX_TX_ANNOUNCEMENTS_PER_BATCH + 15;
+        let funding_tx = {
+            let mut b = TransactionBuilder::new().add_input(
+                TxInput::from_utxo(
+                    OutPointSourceId::BlockReward(tf.genesis().get_id().into()),
+                    0,
+                ),
+                empty_witness(&mut rng),
+            );
+            for _ in 0..tx_count {
+                b = b.add_output(TxOutput::Transfer(
+                    OutputValue::Coin(Amount::from_atoms(1000)),
+                    Destination::AnyoneCanSpend,
+                ));
+            }
+            b.build()
+        };
+        let funding_tx_id = funding_tx.transaction().get_id();
+        tf.make_block_builder()
+            .with_transactions(vec![funding_tx])
+            .build_and_process(&mut rng)
+            .unwrap();
+
+        let p2p_config = Arc::new(test_p2p_config());
+        let time_getter = BasicTestTimeGetter::new();
+        let mut node = TestNode::builder(protocol_version)
+            .with_chain_config(chain_config)
+            .with_p2p_config(Arc::clone(&p2p_config))
+            .with_mempool_config(MempoolConfig {
+                min_tx_relay_fee_rate: FeeRate::from_amount_per_kb(Amount::ZERO).into(),
+                ..Default::default()
+            })
+            .with_chainstate(tf.into_chainstate())
+            .with_common_time_getter(&time_getter)
+            .build()
+            .await;
+
+        let peer = node.connect_peer(PeerId::new(), protocol_version).await;
+        peer.send_headers(Vec::new()).await;
+
+        let mut expected_ids = BTreeSet::new();
+        for idx in 0..tx_count {
+            let tx = TransactionBuilder::new()
+                .add_input(
+                    TxInput::from_utxo(OutPointSourceId::Transaction(funding_tx_id), idx as u32),
+                    empty_witness(&mut rng),
+                )
+                .add_output(TxOutput::Transfer(
+                    OutputValue::Coin(Amount::from_atoms(900)),
+                    Destination::AnyoneCanSpend,
+                ))
+                .build();
+            expected_ids.insert(tx.transaction().get_id());
+            let status = node.add_local_tx_to_mempool(tx).await;
+            assert_eq!(status, mempool::TransactionDuplicateStatus::New);
+        }
+
+        // Let the tx sync manager queue all local tx events before advancing the clock.
+        for _ in 0..tx_count {
+            node.wait_for_notification(
+                SyncManagerNotification::TxSyncManagerMainLoopIterationCompleted {
+                    peer_id: peer.get_id(),
+                },
+            )
+            .await;
+        }
+
+        time_getter.advance_time(TX_RELAY_DELAY_INTERVAL_OUTBOUND * EXPONENTIAL_RAND_UPPER_LIMIT);
+
+        let mut announced_ids = BTreeSet::new();
+        let mut injected_wakeup = false;
+        while announced_ids.len() < expected_ids.len() {
+            let (sent_to, msg) = node.get_sent_transaction_sync_message().await;
+            assert_eq!(sent_to, peer.get_id());
+            let tx_id =
+                assert_matches_return_val!(msg, TransactionSyncMessage::NewTransaction(id), id);
+            announced_ids.insert(tx_id);
+
+            // Inject an incoming peer message between the first and second batch to ensure
+            // concurrent main_loop wakeups do not break remaining batch delivery.
+            if !injected_wakeup
+                && announced_ids.len()
+                    == crate::sync::peer::transaction_manager::MAX_TX_ANNOUNCEMENTS_PER_BATCH
+            {
+                injected_wakeup = true;
+                peer.send_transaction_sync_message(TransactionSyncMessage::TransactionResponse(
+                    TransactionResponse::NotFound(Id::new(common::primitives::H256([0xee; 32]))),
+                ))
+                .await;
+            }
+        }
+        assert_eq!(announced_ids, expected_ids);
         node.assert_no_sent_transaction_sync_message().await;
 
         node.join_subsystem_manager().await;

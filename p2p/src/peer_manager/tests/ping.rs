@@ -40,10 +40,10 @@ use crate::{
         types::{ConnectivityEvent, PeerInfo},
     },
     peer_manager::{
-        PeerManager,
+        PING_REQUESTS_BUCKET_SIZE, PeerManager,
         tests::{send_and_sync, utils::cmd_to_peer_man_msg},
     },
-    test_helpers::{TEST_PROTOCOL_VERSION, peerdb_inmemory_store},
+    test_helpers::{TEST_PROTOCOL_VERSION, peerdb_inmemory_store, test_p2p_config},
     types::peer_id::PeerId,
 };
 
@@ -82,7 +82,7 @@ async fn ping_timeout(#[case] seed: Seed) {
     let ping_check_period = *p2p_config.ping_check_period;
     let ping_timeout = *p2p_config.ping_timeout;
 
-    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
     let (conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (_peer_mgr_event_sender, peer_mgr_event_receiver) =
         tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
@@ -177,4 +177,104 @@ async fn ping_timeout(#[case] seed: Seed) {
         }
         _ => panic!("unexpected event: {event:?}"),
     }
+}
+
+#[tracing::instrument(skip(seed))]
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+#[tokio::test]
+async fn ping_request_flood_is_rate_limited_and_penalized(#[case] seed: Seed) {
+    type TestNetworkingService = DefaultNetworkingService<TcpTransportSocket>;
+
+    let mut rng = make_seedable_rng(seed);
+    let chain_config = Arc::new(config::create_unit_test_config());
+    let p2p_config = Arc::new(test_p2p_config());
+    let discouragement_threshold = *p2p_config.ban_config.discouragement_threshold;
+
+    let (cmd_sender, mut cmd_receiver) = tokio::sync::mpsc::channel(1024);
+    let (conn_event_sender, conn_event_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (_peer_mgr_event_sender, peer_mgr_event_receiver) =
+        tokio::sync::mpsc::unbounded_channel::<PeerManagerEvent>();
+    let time_getter = BasicTestTimeGetter::new();
+    let bind_address = TestTransportTcp::make_address().into();
+    let connectivity_handle = ConnectivityHandle::<TestNetworkingService>::new(
+        vec![bind_address],
+        cmd_sender,
+        conn_event_receiver,
+    );
+
+    let peer_manager = PeerManager::<TestNetworkingService, _>::new(
+        true,
+        Arc::clone(&chain_config),
+        Arc::clone(&p2p_config),
+        connectivity_handle,
+        peer_mgr_event_receiver,
+        time_getter.get_time_getter(),
+        peerdb_inmemory_store(),
+        make_seedable_rng(rng.random()),
+    )
+    .unwrap();
+
+    tokio_spawn_in_current_tracing_span(
+        async move {
+            let _ = peer_manager.run().await;
+        },
+        "",
+    );
+
+    let peer_id = PeerId::new();
+    conn_event_sender
+        .send(ConnectivityEvent::InboundAccepted {
+            peer_address: "198.51.100.77:12345".parse().unwrap(),
+            bind_address,
+            peer_info: PeerInfo {
+                peer_id,
+                protocol_version: TEST_PROTOCOL_VERSION,
+                network: *chain_config.magic_bytes(),
+                software_version: *chain_config.software_version(),
+                user_agent: p2p_config.user_agent.clone(),
+                common_services: NodeType::Full.into(),
+            },
+            node_address_as_seen_by_peer: None,
+        })
+        .unwrap();
+
+    assert_matches!(expect_recv!(cmd_receiver), Command::Accept { peer_id: id } if id == peer_id);
+
+    // Within the bucket allowance, every ping receives a PingResponse.
+    for nonce in 0..u64::from(PING_REQUESTS_BUCKET_SIZE) {
+        conn_event_sender
+            .send(ConnectivityEvent::Message {
+                peer_id,
+                message: PeerManagerMessage::PingRequest(PingRequest { nonce }).into(),
+            })
+            .unwrap();
+        let (resp_peer, msg) = cmd_to_peer_man_msg(expect_recv!(cmd_receiver));
+        assert_eq!(resp_peer, peer_id);
+        assert_eq!(
+            msg,
+            PeerManagerMessage::PingResponse(PingResponse { nonce })
+        );
+    }
+
+    // Flooding beyond the bucket limit triggers no PingResponse and eventually discourages the peer.
+    let overflow_count = discouragement_threshold.div_ceil(super::super::PING_REQUESTS_BAN_SCORE);
+    for nonce in 100..100 + u64::from(overflow_count) {
+        conn_event_sender
+            .send(ConnectivityEvent::Message {
+                peer_id,
+                message: PeerManagerMessage::PingRequest(PingRequest { nonce }).into(),
+            })
+            .unwrap();
+    }
+
+    let disconnect_cmd = expect_recv!(cmd_receiver);
+    assert_matches!(
+        disconnect_cmd,
+        Command::Disconnect {
+            peer_id: id,
+            reason: Some(DisconnectionReason::AddressDiscouraged),
+        } if id == peer_id
+    );
 }

@@ -564,3 +564,23 @@ mod same_software_version_addr_selection_test {
             .collect::<BTreeMap<_, _>>()
     }
 }
+
+#[tokio::test]
+async fn select_addresses_empty_input_returns_empty() {
+    let chain_config = Arc::new(chain::config::create_testnet());
+    let config = create_test_config();
+    let inner =
+        InMemoryZoneHandler::empty(config.host.clone(), ZoneType::Primary, AxfrPolicy::Deny);
+    let auth = AuthorityImpl {
+        config,
+        chain_config,
+        serial: Default::default(),
+        inner,
+        ipv4_addrs: Default::default(),
+        ipv6_addrs: Default::default(),
+    };
+
+    let empty: BTreeMap<Ipv4Addr, SoftwareInfo> = BTreeMap::new();
+    let mut rng = test_utils::random::make_seedable_rng(Seed::from_entropy());
+    assert!(auth.select_addresses(&empty, 10, &mut rng).is_empty());
+}

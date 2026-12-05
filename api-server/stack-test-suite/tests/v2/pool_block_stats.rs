@@ -188,10 +188,9 @@ async fn ok(#[case] seed: Seed) {
         .await
         .unwrap();
 
-    // assert_eq!(response.status(), 200);
+    assert_eq!(response.status(), 200);
 
     let body = response.text().await.unwrap();
-    eprint!("body {body}");
     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
     let body = body.as_object().unwrap();
 

@@ -32,13 +32,10 @@ use common::{chain::ChainConfig, time_getter::TimeGetter};
 use logging::log;
 use networking::{
     error::NetworkingError,
-    transport::{
-        ConnectedSocketInfo, MessageReader, MessageWriter, PeerStream, TransportSocket,
-        new_message_stream,
-    },
+    transport::{MessageReader, MessageWriter, PeerStream, TransportSocket, new_message_stream},
     types::ConnectionDirection,
 };
-use p2p_types::{peer_address::PeerAddress, services::Services, socket_addr_ext::SocketAddrExt};
+use p2p_types::{peer_address::PeerAddress, services::Services, socket_address::SocketAddress};
 use serialization::Encode as _;
 use utils::tokio_spawn_in_current_tracing_span;
 
@@ -49,6 +46,7 @@ use crate::{
     message::{BlockSyncMessage, TransactionSyncMessage, WillDisconnectMessage},
     net::{
         default_backend::{
+            egress_byte_budget::EgressByteBudget,
             peer::handshake_handler::HandshakeHandler,
             types::{BackendEvent, BackendObserver, MessageDebugLogSummary, MessageTag, PeerEvent},
         },
@@ -59,6 +57,18 @@ use crate::{
 };
 
 use super::types::{CategorizedMessage, HandshakeNonce, Message, can_send_will_disconnect};
+
+/// The capacity of the queue of messages waiting to be written to the peer's socket.
+///
+/// This bounds the amount of data the node buffers for a peer (every queued message can
+/// be as large as the maximum message size; in practice such messages are mostly block
+/// responses). When the queue is full, the peer task awaits its capacity, so the
+/// resulting backpressure throttles the message producers (e.g. block serving) to the
+/// rate at which the peer reads from its socket, instead of buffering messages
+/// indefinitely or punishing a peer that is merely slow. A peer that stops reading from
+/// its socket altogether is punished by the socket write timeout instead (see
+/// `writer_loop`).
+pub(crate) const WRITER_MSG_QUEUE_CAPACITY: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionInfo {
@@ -92,6 +102,11 @@ pub struct Peer<T: TransportSocket> {
     /// Peer's remote address
     peer_address: PeerAddress,
 
+    /// The node-wide budget of the egress bytes queued for the peers, shared with the
+    /// backend that accounts the bytes when enqueuing a message; the socket writer task
+    /// releases the bytes once the message is written out.
+    egress_byte_budget: Arc<EgressByteBudget>,
+
     /// Chain config
     chain_config: Arc<ChainConfig>,
 
@@ -107,7 +122,7 @@ pub struct Peer<T: TransportSocket> {
     peer_event_sender: mpsc::Sender<PeerEvent>,
 
     /// Channel receiver for receiving events from Backend.
-    backend_event_receiver: mpsc::UnboundedReceiver<BackendEvent>,
+    backend_event_receiver: mpsc::Receiver<BackendEvent>,
 
     /// The protocol version that this node is running. Normally this will be
     /// equal to default_networking_service::PREFERRED_PROTOCOL_VERSION, but it can be
@@ -128,24 +143,31 @@ where
     #![allow(clippy::too_many_arguments)]
     pub fn new(
         peer_id: PeerId,
+        peer_address: SocketAddress,
         connection_info: ConnectionInfo,
+        egress_byte_budget: Arc<EgressByteBudget>,
         chain_config: Arc<ChainConfig>,
         p2p_config: Arc<P2pConfig>,
         socket: T::Stream,
         peer_event_sender: mpsc::Sender<PeerEvent>,
-        backend_event_receiver: mpsc::UnboundedReceiver<BackendEvent>,
+        backend_event_receiver: mpsc::Receiver<BackendEvent>,
         node_protocol_version: ProtocolVersion,
         time_getter: TimeGetter,
         observer: Option<Arc<dyn BackendObserver + Send + Sync>>,
-    ) -> crate::Result<Self> {
-        let peer_address = socket.remote_address()?.as_peer_address();
+    ) -> Self {
+        // The peer address is the one captured when the connection was established;
+        // the socket is not queried here, as a peer-triggerable failure (e.g. a
+        // connection reset right after the handshake) must not fail the peer's
+        // creation.
+        let peer_address = peer_address.as_peer_address();
 
         let (socket_reader, socket_writer) =
             new_message_stream(socket, Some(*p2p_config.protocol_config.max_message_size));
 
-        Ok(Self {
+        Self {
             peer_id,
             peer_address,
+            egress_byte_budget,
             connection_info,
             chain_config,
             p2p_config,
@@ -156,7 +178,7 @@ where
             node_protocol_version,
             time_getter,
             observer,
-        })
+        }
     }
 
     // Note: the channels used by this function to propagate messages to other parts of p2p
@@ -172,7 +194,10 @@ where
 
         match msg.categorize() {
             CategorizedMessage::Handshake(_) => {
-                log::error!("Peer sent unexpected handshake message");
+                // Note: this log is at debug level, because a peer can trigger it at
+                // message rate; the per-message ban score sent below (leading to the
+                // peer's discouragement and disconnection) is the actual response.
+                log::debug!("Peer sent unexpected handshake message");
 
                 peer_event_sender
                     .send(PeerEvent::Misbehaved {
@@ -222,6 +247,7 @@ where
         let Self {
             peer_id,
             peer_address,
+            egress_byte_budget,
             chain_config,
             p2p_config,
             connection_info,
@@ -257,15 +283,12 @@ where
         // received from the peer.
         let mut sync_message_received = false;
 
-        let (writer_cmd_sender, writer_cmd_receiver) = unbounded_channel();
-        let (writer_event_sender, mut writer_event_receiver) = unbounded_channel();
-        let writer_join_handle = spawn_writer(
+        let (writer_cmd_sender, mut writer_event_receiver, writer_join_handle) = spawn_writer(
             Arc::clone(&p2p_config),
             peer_id,
             common_protocol_version.0,
+            egress_byte_budget,
             socket_writer,
-            writer_cmd_receiver,
-            writer_event_sender,
             observer.clone(),
         );
 
@@ -286,15 +309,30 @@ where
                     },
                     BackendEvent::SendMessage(message) => {
                         let message_tag: MessageTag = (&*message).into();
-                        let send_result = writer_cmd_sender.send(WriterCommand::SendMessage(message));
-                        if send_result.is_err() {
+                        // Note: await the queue capacity instead of failing on a full queue,
+                        // so that the backpressure throttles the message producers (e.g.
+                        // block serving) to the rate at which the peer reads from its socket.
+                        // Punishing the peer here would penalize honest peers with slow
+                        // links, because the queue bounds the number of buffered messages,
+                        // not the time it takes to drain it. A peer that doesn't read from
+                        // its socket at all is punished by the socket write timeout instead
+                        // (see `writer_loop`).
+                        if writer_cmd_sender
+                            .send(WriterCommand::SendMessage(message))
+                            .await
+                            .is_err()
+                        {
+                            // The writer task drops its command receiver before sending
+                            // its final event, so the event is not buffered yet; awaiting
+                            // it below blocks until it arrives (or yields `None` if the
+                            // writer panicked), just like the `writer_event_receiver`
+                            // branch below does.
                             log::debug!(
-                                "Socket writer task already closed when trying to send a message with tag {:?}",
-                                message_tag
+                                "Socket writer task already closed when trying to send a message with tag {message_tag:?}"
                             );
-                            connection_end = Some(ConnectionEnd::local(format!(
-                                "socket writer task already closed when trying to send a message with tag {message_tag:?}"
-                            )));
+                            let event = writer_event_receiver.recv().await;
+                            connection_end =
+                                Some(handle_writer_event(event, &peer_event_sender).await);
                             break None;
                         }
                     },
@@ -306,31 +344,8 @@ where
                     },
                 },
                 event = writer_event_receiver.recv() => {
-                    match event {
-                        Some(WriterEvent::WriterClosed(result)) => {
-                            match result {
-                                Err(err) => {
-                                    connection_end = Some(ConnectionEnd::from_p2p_error(&err));
-                                }
-                                Ok(()) => {
-                                    // Note: this shouldn't really happen.
-                                    log::warn!("Socket writer task closed without disconnection request");
-                                    connection_end = Some(ConnectionEnd::local(
-                                        "socket writer task closed without disconnection request",
-                                    ));
-                                }
-                            }
-                            break None;
-                        },
-                        None => {
-                            // Note: this can happen if the writer task has panicked.
-                            log::warn!("Socket writer task closed unexpectedly");
-                            connection_end = Some(ConnectionEnd::local(
-                                "socket writer task closed unexpectedly",
-                            ));
-                            break None;
-                        },
-                    }
+                    connection_end = Some(handle_writer_event(event, &peer_event_sender).await);
+                    break None;
                 }
                 event = socket_reader.recv(), if sync_msg_senders_opt.is_some() => match event {
                     Ok(message) => {
@@ -382,7 +397,7 @@ where
         };
 
         if let Some(disconnection_reason) = reason_for_explicit_disconnect {
-            let send_result = writer_cmd_sender.send(WriterCommand::Disconnect {
+            let send_result = writer_cmd_sender.try_send(WriterCommand::Disconnect {
                 reason: disconnection_reason,
             });
             match send_result {
@@ -409,22 +424,33 @@ where
                     }
                 }
                 Err(_) => {
-                    log::debug!("Socket writer task already closed when trying to disconnect");
+                    // Note: this can happen both because the writer task has already closed and
+                    // because its queue is full (in which case sending the disconnection request
+                    // would only add to the backlog of unread messages), so just skip the polite
+                    // disconnection; the writer task is aborted below either way.
+                    log::debug!("Cannot send the disconnection request to the socket writer task");
                 }
             }
         }
 
-        writer_join_handle.abort();
+        drop(writer_join_handle);
 
         if let Some(connection_end) = connection_end {
             // The peer has completed the handshake, so its closing the connection is an
-            // operator-worthy event in both directions.
+            // operator-worthy event; but an inbound connection end is adversary-triggerable
+            // at connection rate, so it is reported at debug (see the logging TODO comment
+            // in the backend's connection accept loop), while the outbound one stays at
+            // info.
+            let level = match connection_info.as_direction() {
+                ConnectionDirection::Inbound => log::Level::Debug,
+                ConnectionDirection::Outbound => log::Level::Info,
+            };
             log_connection_closed(
                 peer_id,
                 &peer_address,
                 connection_info.as_direction(),
                 &connection_end,
-                log::Level::Info,
+                level,
                 Some(connected_at.elapsed()),
             );
         }
@@ -534,7 +560,9 @@ impl ConnectionEnd {
 ///
 /// The peer manager only learns the peer id of a closed connection from the
 /// `ConnectionClosed` event, and the lines inside the message loop are at debug, so this is
-/// the line that carries the reason at the default verbosity.
+/// the line that carries the reason at the default verbosity (for outbound connections; the
+/// inbound ones are reported at debug to keep the adversary-triggerable volume out of the
+/// default logs).
 fn log_connection_closed(
     peer_id: PeerId,
     peer_address: &PeerAddress,
@@ -556,6 +584,43 @@ fn log_connection_closed(
         uptime,
         connection_end.reason,
     );
+}
+
+/// Handle the final (and only) event of the socket writer task.
+///
+/// A writer failure can be the peer's fault (e.g. it may have stopped reading from its
+/// socket, making the write time out), so the peer's misbehavior is reported if the
+/// error carries a ban score. The returned value describes how the connection ended.
+async fn handle_writer_event(
+    event: Option<WriterEvent>,
+    peer_event_sender: &mpsc::Sender<PeerEvent>,
+) -> ConnectionEnd {
+    match event {
+        Some(WriterEvent::WriterClosed(Err(err))) => {
+            let ban_score = err.ban_score();
+            if ban_score > 0 {
+                log::debug!("Socket writer task failed: {err} (ban score: {ban_score})");
+                if peer_event_sender
+                    .send(PeerEvent::Misbehaved { error: err.clone() })
+                    .await
+                    .is_err()
+                {
+                    log::warn!("Cannot send PeerEvent::Misbehaved");
+                }
+            }
+            ConnectionEnd::from_p2p_error(&err)
+        }
+        Some(WriterEvent::WriterClosed(Ok(()))) => {
+            // Note: this shouldn't really happen.
+            log::warn!("Socket writer task closed without disconnection request");
+            ConnectionEnd::local("socket writer task closed without disconnection request")
+        }
+        None => {
+            // Note: this can happen if the writer task has panicked.
+            log::warn!("Socket writer task closed unexpectedly");
+            ConnectionEnd::local("socket writer task closed unexpectedly")
+        }
+    }
 }
 
 async fn maybe_send_will_disconnect<S: PeerStream>(
@@ -586,21 +651,36 @@ enum WriterEvent {
     WriterClosed(crate::Result<()>),
 }
 
+/// Aborts the spawned writer task when `Peer::run_impl` is dropped or aborted.
+struct AbortWriterOnDrop(JoinHandle<()>);
+
+impl Drop for AbortWriterOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 fn spawn_writer<S: PeerStream + 'static>(
     p2p_config: Arc<P2pConfig>,
     peer_id: PeerId,
     common_protocol_version: SupportedProtocolVersion,
+    egress_byte_budget: Arc<EgressByteBudget>,
     socket_writer: MessageWriter<S, Message>,
-    cmd_receiver: mpsc::UnboundedReceiver<WriterCommand>,
-    event_sender: mpsc::UnboundedSender<WriterEvent>,
     observer: Option<Arc<dyn BackendObserver + Send + Sync>>,
-) -> JoinHandle<()> {
-    tokio_spawn_in_current_tracing_span(
+) -> (
+    mpsc::Sender<WriterCommand>,
+    mpsc::UnboundedReceiver<WriterEvent>,
+    AbortWriterOnDrop,
+) {
+    let (cmd_sender, cmd_receiver) = mpsc::channel(WRITER_MSG_QUEUE_CAPACITY);
+    let (event_sender, event_receiver) = unbounded_channel();
+    let handle = tokio_spawn_in_current_tracing_span(
         async move {
             let writer_result = writer_loop(
                 &p2p_config,
                 peer_id,
                 common_protocol_version,
+                &egress_byte_budget,
                 socket_writer,
                 cmd_receiver,
                 observer,
@@ -613,15 +693,18 @@ fn spawn_writer<S: PeerStream + 'static>(
             }
         },
         &format!("PeerSocketWriter[id={peer_id}]"),
-    )
+    );
+
+    (cmd_sender, event_receiver, AbortWriterOnDrop(handle))
 }
 
 async fn writer_loop<S: PeerStream>(
     p2p_config: &P2pConfig,
     peer_id: PeerId,
     common_protocol_version: SupportedProtocolVersion,
+    egress_byte_budget: &EgressByteBudget,
     mut socket_writer: MessageWriter<S, Message>,
-    mut cmd_receiver: mpsc::UnboundedReceiver<WriterCommand>,
+    mut cmd_receiver: mpsc::Receiver<WriterCommand>,
     observer: Option<Arc<dyn BackendObserver + Send + Sync>>,
 ) -> crate::Result<()> {
     while let Some(cmd) = cmd_receiver.recv().await {
@@ -637,12 +720,25 @@ async fn writer_loop<S: PeerStream>(
                     observer.on_message_write(peer_id, &message);
                 }
 
-                tokio::time::timeout(
+                let message_bytes = u64::try_from(message.encoded_size()).unwrap_or(u64::MAX);
+                let write_result = tokio::time::timeout(
                     *p2p_config.backend_config.socket_write_timeout,
                     socket_writer.send(*message),
                 )
-                .await
-                .map_err(|_| P2pError::NetworkingError(NetworkingError::SocketWriteTimedOut))??;
+                .await;
+
+                // The message has left the node's egress queues, so its bytes are released
+                // from the node-wide egress budget (the backend accounted them when
+                // enqueuing the message; see `egress_byte_budget`). The bytes of a message
+                // that could not be written out are dropped along with the connection and
+                // released by the teardown accounting in `Backend::destroy_peer`.
+                if matches!(&write_result, Ok(Ok(()))) {
+                    egress_byte_budget.release(peer_id, message_bytes);
+                }
+
+                write_result.map_err(|_| {
+                    P2pError::NetworkingError(NetworkingError::SocketWriteTimedOut)
+                })??;
             }
             WriterCommand::Disconnect { reason } => {
                 log::debug!("Disconnection requested, the reason is {:?}", reason);

@@ -22,6 +22,7 @@ mod block;
 mod block_header;
 mod block_reward;
 mod block_transaction_ids;
+mod browser_origin;
 mod chain_at_height;
 mod chain_tip;
 mod feerate;
@@ -59,6 +60,7 @@ use api_server_common::storage::{
 use api_web_server::{
     ApiServerWebServerState, CachedValues, MempoolQueryClient,
     api::{
+        cursor::Cursor,
         json_helpers::{TokenDecimals, txoutput_to_json},
         web_server,
     },

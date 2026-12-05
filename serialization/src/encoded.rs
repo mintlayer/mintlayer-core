@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Decode, DecodeAll, Encode, EncodeLike};
+use super::{Decode, DecodeAll, Encode, EncodeLike, Error};
 
 /// A valid SCALE-encoded representation of some type T
 ///
@@ -36,12 +36,31 @@ impl<T: Encode> Encoded<Vec<u8>, T> {
 }
 
 impl<E: AsRef<[u8]>, T: Decode> Encoded<E, T> {
+    /// Create `Encoded` from raw bytes, verifying that they constitute a valid encoding of
+    /// an object of type `T`.
+    ///
+    /// Unlike [Self::from_bytes_unchecked], this constructor reports undecodable input
+    /// (e.g. a corrupted database row) as an error instead of aborting the process later,
+    /// and the check runs in release builds too.
+    pub fn from_bytes(bytes: E) -> Result<Self, Error> {
+        let _phantom = Default::default();
+        let this = Self { bytes, _phantom };
+        T::decode_all(&mut this.bytes())?;
+        Ok(this)
+    }
+
     /// Create `Encoded` from raw encoding. It is responsibility of the caller to ensure the byte
     /// sequence constitutes a valid encoding of an object of type `T`.
+    ///
+    /// The bytes are validated unconditionally (debug and release builds alike), so misuse
+    /// aborts here with a clear message instead of inside [Self::decode] later.
     pub fn from_bytes_unchecked(bytes: E) -> Self {
         let _phantom = Default::default();
         let this = Self { bytes, _phantom };
-        debug_assert!(T::decode_all(&mut this.bytes()).is_ok());
+        assert!(
+            T::decode_all(&mut this.bytes()).is_ok(),
+            "from_bytes_unchecked called with an invalid encoding"
+        );
         this
     }
 
@@ -56,6 +75,9 @@ impl<E: AsRef<[u8]>, T: Decode> Encoded<E, T> {
     }
 
     /// Get the decoded object
+    ///
+    /// Infallible for `Encoded` values created through [Self::new], [Self::from_bytes] or
+    /// [Self::from_bytes_unchecked], all of which validate the encoding.
     pub fn decode(&self) -> T {
         T::decode_all(&mut self.bytes()).expect("to be a valid encoding")
     }
@@ -64,5 +86,25 @@ impl<E: AsRef<[u8]>, T: Decode> Encoded<E, T> {
 impl<E: AsRef<[u8]>, T> AsRef<[u8]> for Encoded<E, T> {
     fn as_ref(&self) -> &[u8] {
         self.bytes.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_bytes_accepts_valid_encoding() {
+        let encoded = Encoded::<Vec<u8>, u64>::new(1337u64);
+        let decoded = Encoded::<Vec<u8>, u64>::from_bytes(encoded.take_bytes())
+            .expect("valid encoding must be accepted");
+        assert_eq!(decoded.decode(), 1337);
+    }
+
+    #[test]
+    fn from_bytes_rejects_undecodable_bytes_in_release_too() {
+        // Not enough input for a u64; this must fail unconditionally (debug and release).
+        let bytes = vec![0x01u8, 0x02];
+        assert!(Encoded::<Vec<u8>, u64>::from_bytes(bytes).is_err());
     }
 }

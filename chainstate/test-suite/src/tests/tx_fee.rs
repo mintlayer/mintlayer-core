@@ -86,7 +86,7 @@ fn simple_fee_from_coin_transfer(#[case] seed: Seed) {
             .with_outputs(outputs)
             .build();
 
-        let mut verifier = TransactionVerifier::new(&storage, &chain_config);
+        let mut verifier = TransactionVerifier::new(&storage, &chain_config).unwrap();
 
         let tx_source = TransactionSourceForConnect::Mempool {
             current_best: &tf.best_block_index(),
@@ -158,7 +158,7 @@ fn transfer_lock_and_burn_outputs_fee(#[case] seed: Seed) {
             .with_outputs(outputs)
             .build();
 
-        let mut verifier = TransactionVerifier::new(&storage, &chain_config);
+        let mut verifier = TransactionVerifier::new(&storage, &chain_config).unwrap();
 
         let tx_source = TransactionSourceForConnect::Mempool {
             current_best: &tf.best_block_index(),
@@ -229,7 +229,7 @@ fn locked_outputs_can_go_to_fee(#[case] seed: Seed) {
             .with_outputs(not_locked_outputs)
             .build();
 
-        let mut verifier = TransactionVerifier::new(&storage, &chain_config);
+        let mut verifier = TransactionVerifier::new(&storage, &chain_config).unwrap();
 
         let tx_source = TransactionSourceForConnect::Mempool {
             current_best: &tf.best_block_index(),
@@ -282,7 +282,7 @@ fn create_stake_pool(#[case] seed: Seed) {
             ))
             .build();
 
-        let mut verifier = TransactionVerifier::new(&storage, &chain_config);
+        let mut verifier = TransactionVerifier::new(&storage, &chain_config).unwrap();
 
         let tx_source = TransactionSourceForConnect::Mempool {
             current_best: &tf.best_block_index(),
@@ -369,7 +369,7 @@ fn delegate_staking(#[case] seed: Seed) {
             .with_outputs(delegation_outputs)
             .build();
 
-        let mut verifier = TransactionVerifier::new(&storage, &chain_config);
+        let mut verifier = TransactionVerifier::new(&storage, &chain_config).unwrap();
 
         let tx_source = TransactionSourceForConnect::Mempool {
             current_best: &tf.best_block_index(),
@@ -450,7 +450,7 @@ fn fee_from_decommissioning_stake_pool(#[case] seed: Seed) {
             .with_outputs(decommission_outputs)
             .build();
 
-        let mut verifier = TransactionVerifier::new(&storage, &chain_config);
+        let mut verifier = TransactionVerifier::new(&storage, &chain_config).unwrap();
 
         let tx_source = TransactionSourceForConnect::Mempool {
             current_best: &tf.best_block_index(),
@@ -540,7 +540,7 @@ fn fee_from_spending_delegation_share(#[case] seed: Seed) {
             .with_outputs(spend_share_outputs)
             .build();
 
-        let mut verifier = TransactionVerifier::new(&storage, &chain_config);
+        let mut verifier = TransactionVerifier::new(&storage, &chain_config).unwrap();
 
         let tx_source = TransactionSourceForConnect::Mempool {
             current_best: &tf.best_block_index(),
@@ -610,7 +610,7 @@ fn issue_fungible_token_v0(#[case] seed: Seed) {
             .add_output(TxOutput::Burn(OutputValue::Coin(token_issuance_fee)))
             .build();
 
-        let mut verifier = TransactionVerifier::new(&storage, tf.chain_config().as_ref());
+        let mut verifier = TransactionVerifier::new(&storage, tf.chain_config().as_ref()).unwrap();
 
         let tx_source = TransactionSourceForConnect::Mempool {
             current_best: &tf.best_block_index(),
@@ -658,7 +658,7 @@ fn issue_fungible_token_v1(#[case] seed: Seed) {
             .add_output(TxOutput::IssueFungibleToken(Box::new(issuance)))
             .build();
 
-        let mut verifier = TransactionVerifier::new(&storage, &chain_config);
+        let mut verifier = TransactionVerifier::new(&storage, &chain_config).unwrap();
 
         let tx_source = TransactionSourceForConnect::Mempool {
             current_best: &tf.best_block_index(),
@@ -752,7 +752,7 @@ fn tokens_cannot_be_used_in_fee(#[case] seed: Seed) {
             )
             .build();
 
-        let mut verifier = TransactionVerifier::new(&storage, &chain_config);
+        let mut verifier = TransactionVerifier::new(&storage, &chain_config).unwrap();
 
         let tx_source = TransactionSourceForConnect::Mempool {
             current_best: &tf.best_block_index(),

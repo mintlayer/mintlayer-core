@@ -19,7 +19,7 @@ use chainstate_types::pos_randomness::PoSRandomnessError;
 use common::{
     UintConversionError,
     chain::{Block, PoolId, block::timestamp::BlockTimestamp},
-    primitives::{Compact, Id},
+    primitives::{BlockHeight, Compact, Id},
 };
 
 use crate::ChainstateError;
@@ -115,4 +115,19 @@ pub enum ConsensusPoSError {
         kernel_utxo_pool_id: PoolId,
         pos_data_pool_id: PoolId,
     },
+    #[error(
+        "Number of kernel witnesses ({kernel_witness_count}) doesn't match the number of kernel inputs ({kernel_inputs_count})"
+    )]
+    KernelWitnessesAndInputsCountMismatch {
+        kernel_inputs_count: usize,
+        kernel_witness_count: usize,
+    },
+    #[error(
+        "Previous block at height {0} does not require PoS consensus while the current block does"
+    )]
+    PrevBlockConsensusNotPoS(BlockHeight),
+    #[error(
+        "Previous block {0} does not carry PoS consensus data while the current block requires PoS consensus"
+    )]
+    PrevBlockConsensusDataNotPoS(Id<Block>),
 }

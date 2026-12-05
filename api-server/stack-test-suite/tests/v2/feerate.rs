@@ -205,3 +205,49 @@ async fn ok_reload_feerate(#[case] seed: Seed) {
 
     shutdown_task(task).await;
 }
+
+/// The endpoint must not panic on the data of the node: a refresh that receives no fee
+/// rate points at all is reported as a typed "unavailable" the client can retry, instead
+/// of unwrapping the empty set into a panic (surfaced as an internal server error).
+#[tokio::test]
+async fn empty_feerate_points_are_reported_as_unavailable() {
+    use common::primitives::time::Time;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let mut task = tokio::spawn(async move {
+        let web_server_state = {
+            let chain_config = Arc::new(create_unit_test_config());
+            let storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+
+            ApiServerWebServerState {
+                db: Arc::new(storage),
+                chain_config: Arc::clone(&chain_config),
+                // Note: `DummyRPC` serves no fee rate points at all.
+                rpc: Arc::new(DummyRPC {}),
+                cached_values: Arc::new(CachedValues {
+                    // A stale (epoch) cache time forces a refresh, which receives the
+                    // empty points of `DummyRPC`.
+                    feerate_points: RwLock::new((Time::from_secs_since_epoch(0), vec![])),
+                }),
+                time_getter: Default::default(),
+                stream_events: Default::default(),
+            }
+        };
+
+        web_server(listener, web_server_state, true).await.unwrap();
+    });
+
+    let response = wait_for_web_server(&mut task, addr, "/api/v2/feerate").await;
+    assert_eq!(response.status(), 503);
+
+    let body = response.text().await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body["error"].as_str().unwrap(),
+        "Feerate estimation is unavailable"
+    );
+
+    shutdown_task(task).await;
+}

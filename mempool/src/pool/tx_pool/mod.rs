@@ -74,6 +74,7 @@ use self::{
     store::{Conflicts, DescendantScore, MempoolRemovalReason, MempoolStore, TxMempoolEntry},
 };
 
+pub use reorg::ReorgTxOutcome;
 pub use store::AncestorScore;
 
 pub struct TxPool<M> {
@@ -102,15 +103,15 @@ impl<M> TxPool<M> {
         chainstate_handle: chainstate::ChainstateHandle,
         clock: TimeGetter,
         memory_usage_estimator: M,
-    ) -> Self {
+    ) -> Result<Self, tx_verifier::Error> {
         let tx_verifier = tx_verifier::create(
             chain_config.shallow_clone(),
             chainstate_handle.shallow_clone(),
-        );
+        )?;
         let mempool_config = Arc::new(mempool_config);
         let store = MempoolStore::new(Arc::clone(&mempool_config));
 
-        Self {
+        Ok(Self {
             chain_config,
             mempool_config,
             store,
@@ -121,7 +122,7 @@ impl<M> TxPool<M> {
             clock,
             memory_usage_estimator,
             tx_verifier,
-        }
+        })
     }
 
     pub fn initial_max_size() -> config::MempoolMaxSize {
@@ -139,8 +140,7 @@ impl<M> TxPool<M> {
     }
 
     pub fn best_block_id(&self) -> Id<GenBlock> {
-        utxo::UtxosStorageRead::get_best_block_for_utxos(&self.tx_verifier)
-            .expect("best block to exist")
+        self.tx_verifier.best_block()
     }
 
     pub fn mempool_config(&self) -> &MempoolConfig {
@@ -152,28 +152,55 @@ impl<M> TxPool<M> {
     }
 
     // Reset the mempool state, returning the list of transactions previously stored in mempool
-    pub fn reset(&mut self) -> impl Iterator<Item = TxEntry> + use<M> {
+    pub fn reset(&mut self) -> Result<impl Iterator<Item = TxEntry> + use<M>, tx_verifier::Error> {
         // Discard the old tx verifier and replace it with a fresh one
         self.tx_verifier = tx_verifier::create(
             self.chain_config.shallow_clone(),
             self.chainstate_handle.shallow_clone(),
-        );
+        )?;
 
-        std::mem::replace(
+        Ok(std::mem::replace(
             &mut self.store,
             MempoolStore::new(Arc::clone(&self.mempool_config)),
         )
-        .into_transactions()
+        .into_transactions())
     }
 
-    pub fn is_ibd(&self) -> bool {
-        self.blocking_chainstate_handle()
-            .call(|chainstate| chainstate.is_initial_block_download())
-            .expect("IBD state query failed")
+    pub fn is_ibd(&self) -> Result<bool, Error> {
+        Ok(self
+            .blocking_chainstate_handle()
+            .call(|chainstate| chainstate.is_initial_block_download())?)
     }
 
     pub fn get_all_in_insertion_order(&self) -> Vec<SignedTransaction> {
-        self.store.txs_iter_in_insertion_order().cloned().collect()
+        self.store.txs_iter_in_insertion_order(None).cloned().collect()
+    }
+
+    /// Return up to `max_count` transactions in the insertion order, starting strictly
+    /// after `after` (from the beginning when `after` is `None`). The transactions are
+    /// cloned page by page, so a single page of a large pool never clones the whole
+    /// pool. A cursor transaction that is no longer in the pool (confirmed, evicted or
+    /// replaced) fails with [`crate::rpc::MempoolRpcError::CursorExpired`] instead of
+    /// yielding an empty page, which would silently hide all the transactions inserted
+    /// after the cursor left the pool.
+    pub fn get_in_insertion_order(
+        &self,
+        after: Option<&Id<Transaction>>,
+        max_count: usize,
+    ) -> Result<Vec<SignedTransaction>, crate::rpc::MempoolRpcError> {
+        let after_seq_no = match after {
+            Some(tx_id) => match self.store.seq_no_of_tx(tx_id) {
+                Some(seq_no) => Some(seq_no),
+                None => return Err(crate::rpc::MempoolRpcError::CursorExpired { tx_id: *tx_id }),
+            },
+            None => None,
+        };
+        Ok(self
+            .store
+            .txs_iter_in_insertion_order(after_seq_no)
+            .take(max_count)
+            .cloned()
+            .collect())
     }
 
     pub fn get_all_by_descendant_score(&self) -> Vec<SignedTransaction> {
@@ -218,8 +245,9 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
         {
             return rolling_fee_rate.rolling_minimum_fee_rate();
         } else if self.clock.get_time()
-            > (rolling_fee_rate.last_rolling_fee_update() + config::ROLLING_FEE_DECAY_INTERVAL)
-                .expect("Both times come from the same clock, so this cannot happen")
+            > rolling_fee_rate
+                .last_rolling_fee_update()
+                .saturating_duration_add(config::ROLLING_FEE_DECAY_INTERVAL)
         {
             // Decay the rolling fee
             self.decay_rolling_fee_rate();
@@ -524,8 +552,10 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
             let new = !inputs_spent_by_conflicts.contains(input);
             unconfirmed && new
         });
+        // BIP125 rule 2: a replacement must not spend any new unconfirmed output; spending one
+        // is the pinning-enabling pattern this rule exists to prevent.
         ensure!(
-            spends_new_unconfirmed,
+            !spends_new_unconfirmed,
             MempoolConflictError::SpendsNewUnconfirmed,
         );
         Ok(())
@@ -788,7 +818,7 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
         mut transaction: TxEntry,
         finalizer: impl for<'b> FnOnce(TxAdditionOutcome, &'b Self) -> R,
     ) -> Result<R, Error> {
-        if self.is_ibd() {
+        if self.is_ibd()? {
             // The caller code should have checked for IBD already.
             debug_panic_or_log!("TxPool::add_transaction called during IBD");
             return Err(TxValidationError::AddedDuringIBD.into());
@@ -837,7 +867,7 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
         &mut self,
         transaction: TxEntry,
     ) -> Result<TxAdditionAttemptOutcome, Error> {
-        debug_assert!(!self.is_ibd());
+        debug_assert_ne!(self.is_ibd(), Ok(true));
 
         let (fee, delta) = match self.validate_transaction(&transaction)? {
             TxValidationOutcome::Valid { fee, delta } => (fee, delta),
@@ -877,9 +907,11 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
 
         let (start_tip, current_best) = chainstate_handle.call(|chainstate| {
             let tip = chainstate.get_best_block_id()?;
-            let tip_index = chainstate
-                .get_gen_block_index_for_persisted_block(&tip)?
-                .expect("tip block index to exist");
+            let tip_index = chainstate.get_gen_block_index_for_persisted_block(&tip)?.ok_or(
+                chainstate::ChainstateError::FailedToReadProperty(
+                    chainstate::PropertyQueryError::BestBlockIndexNotFound,
+                ),
+            )?;
             Ok::<_, chainstate::ChainstateError>((tip, tip_index))
         })??;
 
@@ -894,7 +926,7 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
             self.clock.get_time().saturating_duration_add(config::FUTURE_TIMELOCK_TOLERANCE);
         let effective_height = (current_best.block_height()
             + config::FUTURE_TIMELOCK_TOLERANCE_BLOCKS)
-            .expect("Block height overflow");
+            .unwrap_or_else(BlockHeight::max);
 
         let connect_result = tx_verifier.connect_transaction(
             &TransactionSourceForConnect::for_mempool_with_height(&current_best, effective_height),
@@ -952,7 +984,7 @@ impl<M: MemoryUsageEstimator> TxPool<M> {
         &mut self,
         block_id: Id<GenBlock>,
         _block_height: BlockHeight,
-        finalizer: impl for<'b> FnMut(TxAdditionOutcome, &'b Self),
+        finalizer: impl for<'b> FnMut(ReorgTxOutcome<'b>, &'b Self),
     ) -> Result<(), ReorgError> {
         reorg::handle_new_tip(self, block_id, finalizer)
     }

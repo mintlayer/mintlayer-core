@@ -36,11 +36,14 @@ use api_server_common::storage::{
 use chainstate::{BlockSource, ChainInfo};
 use chainstate_test_framework::{TestFramework, TransactionBuilder};
 use common::{
-    address::Address,
+    address::{Address, pubkeyhash::PublicKeyHash},
     chain::{
-        AccountCommand, AccountNonce, AccountOutPoint, AccountSpending, BlockTxFees, CoinUnit,
-        Destination, OrderAccountCommand, OrderData, OrderId, OutPointSourceId, PoolId,
-        SignedTransaction, Transaction, TxInput, TxOutput, UtxoOutPoint,
+        AccountCommand, AccountNonce, AccountOutPoint, AccountSpending, BlockTxFees,
+        ChainstateUpgradeBuilder, CoinUnit, Destination, Genesis, NetUpgrades, OrderAccountCommand,
+        OrderData, OrderId, OrdersVersion, OutPointSourceId, PoolId, SignedTransaction,
+        Transaction, TxInput, TxOutput, UtxoOutPoint,
+        block::timestamp::BlockTimestamp,
+        config::create_unit_test_config_builder,
         htlc::{HashedTimelockContract, HtlcSecret},
         make_delegation_id, make_order_id, make_token_id,
         output_value::OutputValue,
@@ -61,7 +64,7 @@ use common::{
         },
         stakelock::StakePoolData,
         timelock::OutputTimeLock,
-        tokens::{IsTokenUnfreezable, TokenIssuance},
+        tokens::{IsTokenUnfreezable, NftIssuance, TokenId, TokenIssuance},
     },
     primitives::{Amount, CoinOrTokenId, H256, Idable, per_thousand::PerThousand},
 };
@@ -774,12 +777,16 @@ async fn spending_the_genesis_premint_debits_the_address(#[case] seed: Seed) {
     assert_eq!(spend_balance, premint_amount);
 
     // both sides of the spend carry the transaction in their address history
-    let premint_history = db_tx.get_address_transactions(premint_address.as_str()).await.unwrap();
+    let premint_history = db_tx
+        .get_address_transactions(premint_address.as_str(), u32::MAX)
+        .await
+        .unwrap();
     assert!(
         premint_history.contains(&spend_tx_id),
         "the spend is missing from the premint address history: {premint_history:?}"
     );
-    let spend_history = db_tx.get_address_transactions(spend_address.as_str()).await.unwrap();
+    let spend_history =
+        db_tx.get_address_transactions(spend_address.as_str(), u32::MAX).await.unwrap();
     assert!(
         spend_history.contains(&spend_tx_id),
         "the spend is missing from the recipient address history: {spend_history:?}"
@@ -1522,7 +1529,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
     let balance = db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
     assert_eq!(balance, Some(Amount::from_atoms(already_unlocked_coins)));
     // check there are only 2 available utxos
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), already_unlocked_utxos);
     drop(db_tx);
 
@@ -1551,7 +1558,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
         Some(Amount::from_atoms(1 + 2 + already_unlocked_coins))
     );
     // check all of the UTXOs are available
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), 2 + already_unlocked_utxos);
     drop(db_tx);
 
@@ -1632,7 +1639,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
         Some(Amount::from_atoms(3 + 4 + already_unlocked_coins))
     );
     // check all of the UTXOs are available
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), 2 + already_unlocked_utxos);
     drop(db_tx);
 
@@ -1710,7 +1717,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
 
     assert_eq!(balance, Some(Amount::from_atoms(already_unlocked_coins)));
     // check there are no utxos as all are spent
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), already_unlocked_utxos);
     drop(db_tx);
 
@@ -1733,7 +1740,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
         Some(Amount::from_atoms(3 + 4 + already_unlocked_coins))
     );
     // check all of the UTXOs are available
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), 2 + already_unlocked_utxos);
     drop(db_tx);
 
@@ -1760,7 +1767,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
         Some(Amount::from_atoms(1 + 2 + already_unlocked_coins))
     );
     // check all of the UTXOs are available
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), 2 + already_unlocked_utxos);
     drop(db_tx);
 
@@ -1785,7 +1792,7 @@ async fn reorg_locked_balance(#[case] seed: Seed) {
     let balance = db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
     assert_eq!(balance, Some(Amount::from_atoms(already_unlocked_coins)));
     // check there are no available UTXOs as all are locked
-    let utxos = db_tx.get_address_available_utxos(address.as_str()).await.unwrap();
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
     assert_eq!(utxos.len(), already_unlocked_utxos);
     drop(db_tx);
 }
@@ -1927,6 +1934,126 @@ async fn reorg_statistics(#[case] seed: Seed) {
     );
 }
 
+/// The exact list of the transaction ids the storage currently serves in its
+/// listing, newest first.
+async fn served_transaction_ids(
+    local_state: &BlockchainState<TransactionalApiServerInMemoryStorage>,
+) -> Vec<Id<Transaction>> {
+    local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_transactions_with_block_info(u32::MAX, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|tx| tx.tx_info.tx.transaction().get_id())
+        .collect()
+}
+
+/// A reorged-out transaction must stop being served (this is what maps the
+/// web-server transaction endpoint to its not-found path), and a fresh full
+/// scan of the same chain must serve exactly the same listing as the original
+/// scan: the two arms are compared per transaction and position-wise, not
+/// merely as sets.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn reorged_out_transaction_is_not_served(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let mut tf = TestFramework::builder(&mut rng).build();
+
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+    let target_block_time = chain_config.target_block_spacing();
+
+    let transaction = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(
+                OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+                0,
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(1)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_id = transaction.transaction().get_id();
+
+    let common_height = local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_best_block()
+        .await
+        .unwrap()
+        .block_height();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block = tf
+        .make_block_builder()
+        .with_parent(chain_config.genesis_block_id())
+        .with_transactions(vec![transaction])
+        .build(&mut rng);
+
+    tf.process_block(block.clone(), BlockSource::Local).unwrap();
+    local_state.scan_blocks(common_height, vec![block.clone()]).await.unwrap();
+
+    // The input arm: the exact transaction listing served right after the scan.
+    let served_before_reorg = served_transaction_ids(&local_state).await;
+    assert_eq!(served_before_reorg, vec![tx_id]);
+
+    // Reorg the block away.
+    local_state.scan_blocks(common_height, vec![]).await.unwrap();
+
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        // The reorged-out transaction is not served anymore.
+        assert_eq!(db_tx.get_transaction_with_block(tx_id).await.unwrap(), None);
+        assert_eq!(db_tx.get_transaction(tx_id).await.unwrap(), None);
+        // And it disappeared from the listings.
+        assert!(db_tx.get_transactions_with_block_info(10, 0).await.unwrap().is_empty());
+        assert!(
+            db_tx
+                .get_transactions_with_block_info_before_tx_global_index(10, u64::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // A fresh full scan of the same chain: the same block is connected again.
+    local_state.scan_blocks(common_height, vec![block]).await.unwrap();
+
+    // The output arm must reproduce the input arm exactly, element by element.
+    let served_after_rescan = served_transaction_ids(&local_state).await;
+    assert_eq!(served_after_rescan, served_before_reorg);
+    assert_eq!(served_after_rescan, vec![tx_id]);
+
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let (_, tx_info) = db_tx.get_transaction_with_block(tx_id).await.unwrap().unwrap();
+        assert_eq!(tx_info.tx.transaction().get_id(), tx_id);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_block(
     rng: &mut impl CryptoRng,
@@ -1994,7 +2121,7 @@ async fn sync_and_compare(
         .unwrap()
         .unwrap_or_default();
 
-    let scanner_delegations = tx.get_pool_delegations(pool_id).await.unwrap();
+    let scanner_delegations = tx.get_pool_delegations(pool_id, u32::MAX).await.unwrap();
 
     assert_eq!(node_delegations.len(), scanner_delegations.len());
 
@@ -2145,7 +2272,7 @@ async fn check_all_destinations_are_tracked(#[case] seed: Seed) {
 
         assert_eq!(locked_amount, Some(Amount::from_atoms(1)));
 
-        let utxos = db_tx.get_address_all_utxos(address.as_str()).await.unwrap();
+        let utxos = db_tx.get_address_all_utxos(address.as_str(), u32::MAX).await.unwrap();
         // check we have 2 utxos one locked and one unlocked
         assert_eq!(utxos.len(), 2);
     }
@@ -2670,7 +2797,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     // Check Spend Address Transactions
     let spend_address = Address::new(&chain_config, spend_dest).unwrap();
     let spend_txs = db_tx
-        .get_address_transactions(spend_address.as_str())
+        .get_address_transactions(spend_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2680,7 +2807,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     // Check Refund Address Transactions
     let refund_address = Address::new(&chain_config, refund_dest).unwrap();
     let refund_txs = db_tx
-        .get_address_transactions(refund_address.as_str())
+        .get_address_transactions(refund_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2693,7 +2820,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     ]);
 
     let utxos = db_tx
-        .get_address_available_utxos(spend_address.as_str())
+        .get_address_available_utxos(spend_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2701,7 +2828,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
         .collect::<BTreeSet<_>>();
     assert_eq!(utxos, expected_utxso);
     let utxos = db_tx
-        .get_address_available_utxos(refund_address.as_str())
+        .get_address_available_utxos(refund_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2848,7 +2975,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     expected_spend_address_txs.insert(tx_spend_id);
 
     let spend_txs = db_tx
-        .get_address_transactions(spend_address.as_str())
+        .get_address_transactions(spend_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2867,7 +2994,7 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
     // Should see Refund Tx (because it refunded the input using the key)
     expected_refund_address_txs.insert(tx_refund_id);
     let refund_txs = db_tx
-        .get_address_transactions(refund_address.as_str())
+        .get_address_transactions(refund_address.as_str(), u32::MAX)
         .await
         .unwrap()
         .into_iter()
@@ -2879,10 +3006,1357 @@ async fn htlc_addresses_storage_check(#[case] seed: Seed) {
         "Refund address has spend tx"
     );
 
-    let utxos = db_tx.get_address_available_utxos(spend_address.as_str()).await.unwrap();
+    let utxos = db_tx
+        .get_address_available_utxos(spend_address.as_str(), u32::MAX)
+        .await
+        .unwrap();
     assert!(utxos.is_empty());
-    let utxos = db_tx.get_address_available_utxos(refund_address.as_str()).await.unwrap();
+    let utxos = db_tx
+        .get_address_available_utxos(refund_address.as_str(), u32::MAX)
+        .await
+        .unwrap();
     assert!(utxos.is_empty());
+}
+
+/// The `OpenHtlc` coin statistic of the scanner state: the value currently
+/// credited to open HTLC outputs.
+async fn open_htlc_statistic(
+    local_state: &BlockchainState<TransactionalApiServerInMemoryStorage>,
+) -> Amount {
+    let stats = local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_all_statistic(CoinOrTokenId::Coin)
+        .await
+        .unwrap();
+    statistic_value(&stats, CoinOrTokenStatistic::OpenHtlc)
+}
+
+/// The coin reconciliation gap: circulating supply minus the sum of the
+/// balance buckets the value can sit in (address balances, staked, open
+/// HTLCs). This chain has no locked or staked balances, so a stable gap
+/// across an HTLC lifecycle means every HTLC credit/debit kept the served
+/// balances reconciled with the supply statistics. (The gap itself can be
+/// negative on this chain: spending a block-reward-sourced input leaves the
+/// pre-existing premint phantom, which is out of this change's scope; the
+/// test only requires the HTLC flows to not move the gap.)
+async fn coin_reconciliation_gap(
+    local_state: &BlockchainState<TransactionalApiServerInMemoryStorage>,
+) -> i128 {
+    let db_tx = local_state.storage().transaction_ro().await.unwrap();
+    let stats = db_tx.get_all_statistic(CoinOrTokenId::Coin).await.unwrap();
+    let circulating_supply = statistic_value(&stats, CoinOrTokenStatistic::CirculatingSupply);
+    let staked = statistic_value(&stats, CoinOrTokenStatistic::Staked);
+    let open_htlc = statistic_value(&stats, CoinOrTokenStatistic::OpenHtlc);
+
+    let mut address_balances = Amount::ZERO;
+    for (_, amount) in
+        db_tx.get_top_address_amounts(CoinOrTokenId::Coin, 10_000, None).await.unwrap()
+    {
+        address_balances = (address_balances + amount).unwrap();
+    }
+
+    i128::try_from(circulating_supply.into_atoms()).expect("no overflow in test amounts")
+        - i128::try_from(address_balances.into_atoms()).expect("no overflow in test amounts")
+        - i128::try_from(staked.into_atoms()).expect("no overflow in test amounts")
+        - i128::try_from(open_htlc.into_atoms()).expect("no overflow in test amounts")
+}
+
+/// The `OpenOrder` statistic of the scanner state: the value currently
+/// credited to open order accounts, in the given currency dimension.
+async fn open_order_statistic(
+    local_state: &BlockchainState<TransactionalApiServerInMemoryStorage>,
+    coin_or_token: CoinOrTokenId,
+) -> Amount {
+    let stats = local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_all_statistic(coin_or_token)
+        .await
+        .unwrap();
+    statistic_value(&stats, CoinOrTokenStatistic::OpenOrder)
+}
+
+/// The reconciliation gap of `coin_or_token`: circulating supply minus the
+/// sum of the balance buckets the value can sit in (address balances, staked,
+/// open HTLCs and open orders). This chain has no locked balances, so a gap
+/// that stays put across an order lifecycle means every order credit/debit
+/// kept the served balances reconciled with the supply statistics. (Like
+/// `coin_reconciliation_gap`, the gap itself can be non-zero from the
+/// pre-existing block-reward-sourced premint phantom; the order steps must
+/// not move it.)
+async fn open_order_reconciliation_gap(
+    local_state: &BlockchainState<TransactionalApiServerInMemoryStorage>,
+    coin_or_token: CoinOrTokenId,
+) -> i128 {
+    let db_tx = local_state.storage().transaction_ro().await.unwrap();
+    let stats = db_tx.get_all_statistic(coin_or_token).await.unwrap();
+    let circulating_supply = statistic_value(&stats, CoinOrTokenStatistic::CirculatingSupply);
+    let staked = statistic_value(&stats, CoinOrTokenStatistic::Staked);
+    let open_htlc = statistic_value(&stats, CoinOrTokenStatistic::OpenHtlc);
+    let open_order = statistic_value(&stats, CoinOrTokenStatistic::OpenOrder);
+
+    let mut address_balances = Amount::ZERO;
+    for (_, amount) in db_tx.get_top_address_amounts(coin_or_token, 10_000, None).await.unwrap() {
+        address_balances = (address_balances + amount).unwrap();
+    }
+
+    i128::try_from(circulating_supply.into_atoms()).expect("no overflow in test amounts")
+        - i128::try_from(address_balances.into_atoms()).expect("no overflow in test amounts")
+        - i128::try_from(staked.into_atoms()).expect("no overflow in test amounts")
+        - i128::try_from(open_htlc.into_atoms()).expect("no overflow in test amounts")
+        - i128::try_from(open_order.into_atoms()).expect("no overflow in test amounts")
+}
+
+/// The open-HTLC statistic must exactly track the value of the open HTLC
+/// outputs through their lifecycle (fund, spend, refund), keep the served
+/// balances reconciled with the circulating supply, and roll back with a
+/// reorg that spans both the spend and the refund.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn open_htlc_statistic_reconciles_and_rolls_back(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let mut tf = TestFramework::builder(&mut rng).build();
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+
+    // Initialize Storage and BlockchainState
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+    let target_block_time = chain_config.target_block_spacing();
+    let genesis_id = chain_config.genesis_block_id();
+
+    let (funder_sk, funder_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let funder_dest = Destination::PublicKey(funder_pk.clone());
+
+    let gap_at_genesis = coin_reconciliation_gap(&local_state).await;
+
+    let (spend_sk, spend_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let spend_dest = Destination::PublicKey(spend_pk.clone());
+
+    let (refund_sk, refund_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let refund_dest = Destination::PublicKey(refund_pk.clone());
+
+    let htlc_amount = Amount::from_atoms(2000);
+    let htlc_data = |secret_hash| HashedTimelockContract {
+        secret_hash,
+        spend_key: spend_dest.clone(),
+        refund_key: refund_dest.clone(),
+        refund_timelock: OutputTimeLock::ForBlockCount(1),
+    };
+
+    // ------------------------------------------------------------------------
+    // Block 1: move coins to the funder with a plain transfer, so the HTLC
+    // funding input below is transaction-sourced (its balance debit is
+    // symmetric with the HTLC output credit).
+    // ------------------------------------------------------------------------
+    let prep_amount = (htlc_amount * 2).unwrap();
+    let tx_prep = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::BlockReward(genesis_id), 0),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(prep_amount),
+            funder_dest.clone(),
+        ))
+        .build();
+    let tx_prep_id = tx_prep.transaction().get_id();
+    let prep_output = tx_prep.transaction().outputs()[0].clone();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block1 = tf
+        .make_block_builder()
+        .with_parent(genesis_id)
+        .with_transactions(vec![tx_prep])
+        .build(&mut rng);
+    tf.process_block(block1.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(1), vec![block1.clone()])
+        .await
+        .unwrap();
+
+    assert_eq!(open_htlc_statistic(&local_state).await, Amount::ZERO);
+    // The baseline after the prep block absorbs the pre-existing asymmetries
+    // (the block-reward-sourced input); every HTLC step below must leave the
+    // gap untouched.
+    let gap_after_prep = coin_reconciliation_gap(&local_state).await;
+
+    // ------------------------------------------------------------------------
+    // Block 2: fund two HTLC outputs of 2000 atoms each.
+    // ------------------------------------------------------------------------
+    let secret = HtlcSecret::new_from_rng(&mut rng);
+    let tx_fund_unsigned = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_prep_id), 0),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Htlc(
+            OutputValue::Coin(htlc_amount),
+            Box::new(htlc_data(secret.hash())),
+        ))
+        .add_output(TxOutput::Htlc(
+            OutputValue::Coin(htlc_amount),
+            Box::new(htlc_data(HtlcSecret::new_from_rng(&mut rng).hash())),
+        ))
+        .build();
+    let fund_witness = InputWitness::Standard(
+        StandardInputSignature::produce_uniparty_signature_for_input(
+            &funder_sk,
+            SigHashType::all(),
+            funder_dest.clone(),
+            &tx_fund_unsigned,
+            &[SighashInputCommitment::Utxo(Cow::Borrowed(&prep_output))],
+            0,
+            &mut rng,
+        )
+        .unwrap(),
+    );
+    let tx_fund =
+        SignedTransaction::new(tx_fund_unsigned.take_transaction(), vec![fund_witness]).unwrap();
+    let tx_fund_id = tx_fund.transaction().get_id();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block2 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_fund.clone()])
+        .build(&mut rng);
+    tf.process_block(block2.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(2), vec![block2.clone()])
+        .await
+        .unwrap();
+
+    // Both HTLC outputs are open: the bucket holds exactly their value and
+    // the reconciliation identity still holds (the funder's debit matched
+    // the HTLC credit).
+    assert_eq!(
+        open_htlc_statistic(&local_state).await,
+        (htlc_amount * 2).unwrap()
+    );
+    assert_eq!(coin_reconciliation_gap(&local_state).await, gap_after_prep);
+
+    // ------------------------------------------------------------------------
+    // Block 3: spend HTLC 1 with the secret.
+    // ------------------------------------------------------------------------
+    let utxo1 = local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_utxo(UtxoOutPoint::new(
+            OutPointSourceId::Transaction(tx_fund_id),
+            0,
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let tx_spend_unsigned = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_fund_id), 0),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(htlc_amount),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let sighash = signature_hash(
+        SigHashType::try_from(SigHashType::ALL).unwrap(),
+        &tx_spend_unsigned,
+        &[SighashInputCommitment::Utxo(Cow::Owned(utxo1.output().clone()))],
+        0,
+    )
+    .unwrap();
+    let spend_sig = sign_public_key_spending(&spend_sk, &spend_pk, &sighash, &mut rng).unwrap();
+    let spend_witness = InputWitness::Standard(StandardInputSignature::new(
+        SigHashType::try_from(SigHashType::ALL).unwrap(),
+        AuthorizedHashedTimelockContractSpend::Spend(secret, spend_sig.encode()).encode(),
+    ));
+    let tx_spend =
+        SignedTransaction::new(tx_spend_unsigned.take_transaction(), vec![spend_witness]).unwrap();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block3 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_spend])
+        .build(&mut rng);
+    tf.process_block(block3.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(3), vec![block3.clone()])
+        .await
+        .unwrap();
+
+    assert_eq!(open_htlc_statistic(&local_state).await, htlc_amount);
+    assert_eq!(coin_reconciliation_gap(&local_state).await, gap_after_prep);
+
+    // ------------------------------------------------------------------------
+    // Block 4: refund HTLC 2 after the timelock.
+    // ------------------------------------------------------------------------
+    let utxo2 = local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_utxo(UtxoOutPoint::new(
+            OutPointSourceId::Transaction(tx_fund_id),
+            1,
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let tx_refund_unsigned = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_fund_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(htlc_amount),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let sighash = signature_hash(
+        SigHashType::try_from(SigHashType::ALL).unwrap(),
+        &tx_refund_unsigned,
+        &[SighashInputCommitment::Utxo(Cow::Owned(utxo2.output().clone()))],
+        0,
+    )
+    .unwrap();
+    let refund_sig = sign_public_key_spending(&refund_sk, &refund_pk, &sighash, &mut rng).unwrap();
+    let refund_witness = InputWitness::Standard(StandardInputSignature::new(
+        SigHashType::try_from(SigHashType::ALL).unwrap(),
+        AuthorizedHashedTimelockContractSpend::Refund(refund_sig.encode()).encode(),
+    ));
+    let tx_refund =
+        SignedTransaction::new(tx_refund_unsigned.take_transaction(), vec![refund_witness])
+            .unwrap();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block4 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_refund])
+        .build(&mut rng);
+    tf.process_block(block4.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(4), vec![block4.clone()])
+        .await
+        .unwrap();
+
+    // Both HTLCs closed: the bucket is empty and the identity is intact.
+    assert_eq!(open_htlc_statistic(&local_state).await, Amount::ZERO);
+    assert_eq!(coin_reconciliation_gap(&local_state).await, gap_after_prep);
+
+    // ------------------------------------------------------------------------
+    // Reorg across both the spend and the refund: the bucket must roll back
+    // with the disconnected blocks and be restored by the re-scan.
+    // ------------------------------------------------------------------------
+    local_state.scan_blocks(BlockHeight::new(1), vec![]).await.unwrap();
+
+    // Back at genesis: no HTLC output exists, the bucket is empty and the
+    // state (including the block-reward-sourced input phantom, which lives
+    // in the disconnected block) is exactly the genesis one.
+    assert_eq!(open_htlc_statistic(&local_state).await, Amount::ZERO);
+    assert_eq!(coin_reconciliation_gap(&local_state).await, gap_at_genesis);
+
+    // Partial rollback across the refund only leaves the open HTLC credited.
+    local_state
+        .scan_blocks(BlockHeight::new(1), vec![block1.clone()])
+        .await
+        .unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(2), vec![block2.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        open_htlc_statistic(&local_state).await,
+        (htlc_amount * 2).unwrap()
+    );
+    assert_eq!(coin_reconciliation_gap(&local_state).await, gap_after_prep);
+
+    // Re-scan the spend and the refund: the end state matches the pre-reorg
+    // one (bucket empty, identity restored).
+    local_state.scan_blocks(BlockHeight::new(3), vec![block3]).await.unwrap();
+    local_state.scan_blocks(BlockHeight::new(4), vec![block4]).await.unwrap();
+
+    assert_eq!(open_htlc_statistic(&local_state).await, Amount::ZERO);
+    assert_eq!(coin_reconciliation_gap(&local_state).await, gap_after_prep);
+}
+
+/// The open-order statistic must exactly track the value locked in the open
+/// order account through its lifecycle (create, partial fill, full fill,
+/// conclusion) in both currency dimensions (the token give amount and the
+/// coin ask payments of the takers), keep the served balances reconciled with
+/// the circulating supply, and roll back with a reorg that spans the whole
+/// lifecycle.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn open_order_statistic_reconciles_and_rolls_back(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let mut tf = TestFramework::builder(&mut rng).build();
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+
+    // Initialize Storage and BlockchainState
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+    let target_block_time = chain_config.target_block_spacing();
+    let genesis_id = chain_config.genesis_block_id();
+
+    let gap_at_genesis = open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await;
+
+    // ------------------------------------------------------------------------
+    // Block 1: issue the token the order trades in.
+    // ------------------------------------------------------------------------
+    let tx_issue = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::BlockReward(genesis_id), 0),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::IssueFungibleToken(Box::new(TokenIssuance::V1(
+            common::chain::tokens::TokenIssuanceV1 {
+                token_ticker: "TEST".as_bytes().to_vec(),
+                number_of_decimals: 2,
+                metadata_uri: "http://uri".as_bytes().to_vec(),
+                total_supply: common::chain::tokens::TokenTotalSupply::Unlimited,
+                authority: Destination::AnyoneCanSpend,
+                is_freezable: common::chain::tokens::IsTokenFreezable::Yes,
+            },
+        ))))
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(100_000_000_000_000)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+
+    let token_id = make_token_id(&chain_config, BlockHeight::one(), tx_issue.inputs()).unwrap();
+    let tx_issue_id = tx_issue.transaction().get_id();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block1 = tf
+        .make_block_builder()
+        .with_parent(genesis_id)
+        .with_transactions(vec![tx_issue])
+        .build(&mut rng);
+    tf.process_block(block1.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(1), vec![block1.clone()])
+        .await
+        .unwrap();
+
+    // ------------------------------------------------------------------------
+    // Block 2: mint 500 tokens and move coins to the taker, so the order
+    // funding input below is transaction-sourced (its balance debit is
+    // symmetric with the order credit) and the fills are paid from
+    // transaction-sourced inputs too.
+    // ------------------------------------------------------------------------
+    let token_amount = Amount::from_atoms(500);
+    let taker_coins = Amount::from_atoms(90_000_000_000_000);
+    let tx_mint = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_issue_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_input(
+            TxInput::AccountCommand(
+                AccountNonce::new(0),
+                AccountCommand::MintTokens(token_id, token_amount),
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(taker_coins),
+            Destination::AnyoneCanSpend,
+        ))
+        .add_output(TxOutput::Transfer(
+            OutputValue::TokenV1(token_id, token_amount),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_mint_id = tx_mint.transaction().get_id();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block2 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_mint])
+        .build(&mut rng);
+    tf.process_block(block2.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(2), vec![block2.clone()])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        Amount::ZERO
+    );
+    // The baselines after the prep blocks absorb the pre-existing asymmetries
+    // (the block-reward-sourced inputs); every order step below must leave
+    // both gaps untouched.
+    let gap_after_prep = open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await;
+    let token_gap_after_prep =
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await;
+
+    // ------------------------------------------------------------------------
+    // Block 3: create the order giving 500 tokens for 500 coins; the maker
+    // funds it with the minted tokens (only the give amount is locked).
+    // ------------------------------------------------------------------------
+    let ask_amount = Amount::from_atoms(500);
+    let order_data = OrderData::new(
+        Destination::AnyoneCanSpend,
+        OutputValue::Coin(ask_amount),
+        OutputValue::TokenV1(token_id, token_amount),
+    );
+    let tx_create_order = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_mint_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::CreateOrder(Box::new(order_data)))
+        .build();
+    let order_id = make_order_id(tx_create_order.inputs()).unwrap();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block3 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_create_order])
+        .build(&mut rng);
+    tf.process_block(block3.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(3), vec![block3.clone()])
+        .await
+        .unwrap();
+
+    // The whole give amount is open; the identity holds (the maker's token
+    // debit matched the order credit).
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_amount
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+
+    // ------------------------------------------------------------------------
+    // Block 4: partially fill the order with 100 coins; the fill pays out 100
+    // tokens (the prices match) and locks the paid coins in the order.
+    // ------------------------------------------------------------------------
+    let first_fill = Amount::from_atoms(100);
+    let tx_fill_1 = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_mint_id), 0),
+            InputWitness::NoSignature(None),
+        )
+        .add_input(
+            TxInput::OrderAccountCommand(OrderAccountCommand::FillOrder(order_id, first_fill)),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::TokenV1(token_id, first_fill),
+            Destination::AnyoneCanSpend,
+        ))
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin((taker_coins - first_fill).unwrap()),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_fill_1_id = tx_fill_1.transaction().get_id();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block4 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_fill_1])
+        .build(&mut rng);
+    tf.process_block(block4.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(4), vec![block4.clone()])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        (token_amount - first_fill).unwrap()
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        first_fill
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+
+    // ------------------------------------------------------------------------
+    // Block 5: fill the remaining 400 coins of the ask.
+    // ------------------------------------------------------------------------
+    let second_fill = (ask_amount - first_fill).unwrap();
+    let coins_after_first_fill = (taker_coins - first_fill).unwrap();
+    let tx_fill_2 = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_fill_1_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_input(
+            TxInput::OrderAccountCommand(OrderAccountCommand::FillOrder(order_id, second_fill)),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::TokenV1(token_id, second_fill),
+            Destination::AnyoneCanSpend,
+        ))
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin((coins_after_first_fill - second_fill).unwrap()),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_fill_2_id = tx_fill_2.transaction().get_id();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block5 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_fill_2])
+        .build(&mut rng);
+    tf.process_block(block5.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(5), vec![block5.clone()])
+        .await
+        .unwrap();
+
+    // The order is fully filled: the give dimension is empty and the bucket
+    // holds the takers' accumulated coin payments.
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        ask_amount
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+
+    // ------------------------------------------------------------------------
+    // Block 6: conclude the order; the maker withdraws the accumulated coin
+    // payments (there is no give balance left).
+    // ------------------------------------------------------------------------
+    let coins_after_second_fill = (coins_after_first_fill - second_fill).unwrap();
+    let tx_conclude = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_fill_2_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_input(
+            TxInput::OrderAccountCommand(OrderAccountCommand::ConcludeOrder(order_id)),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin((coins_after_second_fill + ask_amount).unwrap()),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block6 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_conclude])
+        .build(&mut rng);
+    tf.process_block(block6.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(6), vec![block6.clone()])
+        .await
+        .unwrap();
+
+    // The order is closed: the bucket is empty and both identities are intact.
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+
+    // ------------------------------------------------------------------------
+    // Reorg across the whole lifecycle: the bucket must roll back with the
+    // disconnected blocks and be restored by the re-scan.
+    // ------------------------------------------------------------------------
+    local_state.scan_blocks(BlockHeight::new(1), vec![]).await.unwrap();
+
+    // Back at the post-issuance state: no order exists, the bucket is empty
+    // and the state is exactly the pre-mint one.
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_at_genesis
+    );
+
+    // Re-scan the prep blocks: the baselines return.
+    local_state.scan_blocks(BlockHeight::new(1), vec![block1]).await.unwrap();
+    local_state.scan_blocks(BlockHeight::new(2), vec![block2]).await.unwrap();
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+
+    // Re-scan the order lifecycle: the end state matches the pre-reorg one
+    // (bucket empty, both identities restored).
+    local_state.scan_blocks(BlockHeight::new(3), vec![block3]).await.unwrap();
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_amount
+    );
+    local_state.scan_blocks(BlockHeight::new(4), vec![block4]).await.unwrap();
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        (token_amount - first_fill).unwrap()
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        first_fill
+    );
+    local_state.scan_blocks(BlockHeight::new(5), vec![block5]).await.unwrap();
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        ask_amount
+    );
+    local_state.scan_blocks(BlockHeight::new(6), vec![block6]).await.unwrap();
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+}
+
+/// The open-order statistic must track the value locked in an open order
+/// account through its lifecycle even when the fills and the conclusion come
+/// in through the deprecated V0 order commands (`TxInput::AccountCommand`, the
+/// only wiring live on pre-upgrade mainnet history): RandomTxMaker only ever
+/// produces V1 `OrderAccountCommand`s, so without a V0 chain config these arms
+/// would run on no test at all. (The V0 pricing runs on the remaining
+/// balances; the ask and give amounts are equal here, so the expected values
+/// coincide with the V1 lifecycle of
+/// `open_order_statistic_reconciles_and_rolls_back`.)
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn open_order_statistic_tracks_deprecated_v0_order_commands(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    // The unit-test config pins the orders V1 upgrade from genesis; replace
+    // the chainstate upgrades with the identical V0 ones, so the deprecated
+    // `AccountCommand` fill/conclude wiring is active at the test heights.
+    let chain_config = create_unit_test_config_builder()
+        .chainstate_upgrades(
+            NetUpgrades::initialize(vec![(
+                BlockHeight::zero(),
+                ChainstateUpgradeBuilder::latest().orders_version(OrdersVersion::V0).build(),
+            )])
+            .expect("cannot fail"),
+        )
+        .build();
+    let mut tf = TestFramework::builder(&mut rng).with_chain_config(chain_config).build();
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+
+    // Initialize Storage and BlockchainState
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+    let target_block_time = chain_config.target_block_spacing();
+    let genesis_id = chain_config.genesis_block_id();
+
+    // ------------------------------------------------------------------------
+    // Block 1: issue the token the order trades in.
+    // ------------------------------------------------------------------------
+    let tx_issue = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::BlockReward(genesis_id), 0),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::IssueFungibleToken(Box::new(TokenIssuance::V1(
+            common::chain::tokens::TokenIssuanceV1 {
+                token_ticker: "TEST".as_bytes().to_vec(),
+                number_of_decimals: 2,
+                metadata_uri: "http://uri".as_bytes().to_vec(),
+                total_supply: common::chain::tokens::TokenTotalSupply::Unlimited,
+                authority: Destination::AnyoneCanSpend,
+                is_freezable: common::chain::tokens::IsTokenFreezable::Yes,
+            },
+        ))))
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(100_000_000_000_000)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+
+    let token_id = make_token_id(&chain_config, BlockHeight::one(), tx_issue.inputs()).unwrap();
+    let tx_issue_id = tx_issue.transaction().get_id();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block1 = tf
+        .make_block_builder()
+        .with_parent(genesis_id)
+        .with_transactions(vec![tx_issue])
+        .build(&mut rng);
+    tf.process_block(block1.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(1), vec![block1.clone()])
+        .await
+        .unwrap();
+
+    // ------------------------------------------------------------------------
+    // Block 2: mint 500 tokens and move coins to the taker, so the order
+    // funding input below is transaction-sourced and the fills are paid from
+    // transaction-sourced inputs too.
+    // ------------------------------------------------------------------------
+    let token_amount = Amount::from_atoms(500);
+    let taker_coins = Amount::from_atoms(90_000_000_000_000);
+    let tx_mint = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_issue_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_input(
+            TxInput::AccountCommand(
+                AccountNonce::new(0),
+                AccountCommand::MintTokens(token_id, token_amount),
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(taker_coins),
+            Destination::AnyoneCanSpend,
+        ))
+        .add_output(TxOutput::Transfer(
+            OutputValue::TokenV1(token_id, token_amount),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_mint_id = tx_mint.transaction().get_id();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block2 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_mint])
+        .build(&mut rng);
+    tf.process_block(block2.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(2), vec![block2.clone()])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        Amount::ZERO
+    );
+    let gap_after_prep = open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await;
+    let token_gap_after_prep =
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await;
+
+    // ------------------------------------------------------------------------
+    // Block 3: create the order giving 500 tokens for 500 coins; the maker
+    // funds it with the minted tokens (only the give amount is locked).
+    // ------------------------------------------------------------------------
+    let ask_amount = Amount::from_atoms(500);
+    let order_data = OrderData::new(
+        Destination::AnyoneCanSpend,
+        OutputValue::Coin(ask_amount),
+        OutputValue::TokenV1(token_id, token_amount),
+    );
+    let tx_create_order = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_mint_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::CreateOrder(Box::new(order_data)))
+        .build();
+    let order_id = make_order_id(tx_create_order.inputs()).unwrap();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block3 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_create_order])
+        .build(&mut rng);
+    tf.process_block(block3.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(3), vec![block3.clone()])
+        .await
+        .unwrap();
+
+    // The whole give amount is open; the identity holds (the maker's token
+    // debit matched the order credit).
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_amount
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+
+    // ------------------------------------------------------------------------
+    // Block 4: partially fill the order with 100 coins through the deprecated
+    // V0 command; the fill pays out 100 tokens (the V0 pricing runs on the
+    // remaining balances, which still match the initial ones) and locks the
+    // paid coins in the order.
+    // ------------------------------------------------------------------------
+    let first_fill = Amount::from_atoms(100);
+    let tx_fill_1 = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_mint_id), 0),
+            InputWitness::NoSignature(None),
+        )
+        .add_input(
+            TxInput::AccountCommand(
+                AccountNonce::new(0),
+                AccountCommand::FillOrder(order_id, first_fill, Destination::AnyoneCanSpend),
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::TokenV1(token_id, first_fill),
+            Destination::AnyoneCanSpend,
+        ))
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin((taker_coins - first_fill).unwrap()),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_fill_1_id = tx_fill_1.transaction().get_id();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block4 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_fill_1])
+        .build(&mut rng);
+    tf.process_block(block4.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(4), vec![block4.clone()])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        (token_amount - first_fill).unwrap()
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        first_fill
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+
+    // ------------------------------------------------------------------------
+    // Block 5: fill the remaining 400 coins of the ask through the V0 command
+    // (the account nonce of the order account has moved to 1).
+    // ------------------------------------------------------------------------
+    let second_fill = (ask_amount - first_fill).unwrap();
+    let coins_after_first_fill = (taker_coins - first_fill).unwrap();
+    let tx_fill_2 = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_fill_1_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_input(
+            TxInput::AccountCommand(
+                AccountNonce::new(1),
+                AccountCommand::FillOrder(order_id, second_fill, Destination::AnyoneCanSpend),
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::TokenV1(token_id, second_fill),
+            Destination::AnyoneCanSpend,
+        ))
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin((coins_after_first_fill - second_fill).unwrap()),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx_fill_2_id = tx_fill_2.transaction().get_id();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block5 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_fill_2])
+        .build(&mut rng);
+    tf.process_block(block5.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(5), vec![block5.clone()])
+        .await
+        .unwrap();
+
+    // The order is fully filled: the give dimension is empty and the bucket
+    // holds the takers' accumulated coin payments.
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        ask_amount
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+
+    // ------------------------------------------------------------------------
+    // Block 6: conclude the order through the deprecated V0 command; the maker
+    // withdraws the accumulated coin payments (there is no give balance left).
+    // ------------------------------------------------------------------------
+    let coins_after_second_fill = (coins_after_first_fill - second_fill).unwrap();
+    let tx_conclude = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::Transaction(tx_fill_2_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_input(
+            TxInput::AccountCommand(
+                AccountNonce::new(2),
+                AccountCommand::ConcludeOrder(order_id),
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin((coins_after_second_fill + ask_amount).unwrap()),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let best_block_id = tf.best_block_id();
+    let block6 = tf
+        .make_block_builder()
+        .with_parent(best_block_id)
+        .with_transactions(vec![tx_conclude])
+        .build(&mut rng);
+    tf.process_block(block6.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(6), vec![block6.clone()])
+        .await
+        .unwrap();
+
+    // The order is closed: the bucket is empty and both identities are intact.
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::Coin).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_statistic(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        Amount::ZERO
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::Coin).await,
+        gap_after_prep
+    );
+    assert_eq!(
+        open_order_reconciliation_gap(&local_state, CoinOrTokenId::TokenId(token_id)).await,
+        token_gap_after_prep
+    );
+}
+
+/// A genesis Burn output must be counted in the Burned statistic (and removed
+/// from the circulating supply) exactly like a transaction burn output, so
+/// the supply statistics of a chain whose genesis burns value stay
+/// reconciled with the served balances.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn genesis_burn_counts_in_burned_statistic(#[case] _seed: Seed) {
+    let mint_amount = Amount::from_atoms(1_000_000);
+    let burned_amount = Amount::from_atoms(5_000);
+    let genesis = Genesis::new(
+        String::new(),
+        BlockTimestamp::from_int_seconds(1639975460),
+        vec![
+            TxOutput::Transfer(OutputValue::Coin(mint_amount), Destination::AnyoneCanSpend),
+            TxOutput::Burn(OutputValue::Coin(burned_amount)),
+        ],
+    );
+    let chain_config = Arc::new(create_unit_test_config_builder().genesis_custom(genesis).build());
+
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+    let stats = local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_all_statistic(CoinOrTokenId::Coin)
+        .await
+        .unwrap();
+
+    // The genesis burn is counted in the Burned statistic; it never entered
+    // the circulating supply (nothing was credited for it), so the supply is
+    // the premint alone and the total keeps reconciling as circulating plus
+    // burned (which is also how chain_total_supply counts the mint).
+    assert_eq!(
+        statistic_value(&stats, CoinOrTokenStatistic::Burned),
+        burned_amount
+    );
+    assert_eq!(
+        statistic_value(&stats, CoinOrTokenStatistic::CirculatingSupply),
+        mint_amount
+    );
+
+    // The burned output is not a spendable balance, so the served balances
+    // (the premint only) still reconcile exactly with the circulating supply.
+    let db_tx = local_state.storage().transaction_ro().await.unwrap();
+    let premint_balance = db_tx
+        .get_address_balance(
+            Address::new(&chain_config, Destination::AnyoneCanSpend).unwrap().as_str(),
+            CoinOrTokenId::Coin,
+        )
+        .await
+        .unwrap()
+        .expect("the premint destination must have a balance");
+    drop(db_tx);
+    assert_eq!(premint_balance, mint_amount);
+    assert_eq!(coin_reconciliation_gap(&local_state).await, 0);
+}
+
+/// Spending an exotic genesis output (one of the output types the scan does
+/// not index) must fail the batch with a typed error instead of panicking,
+/// so the daemon skips and re-fetches the batch with a loud log rather than
+/// dying and crash-looping on the same block.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn spending_unindexed_genesis_output_fails_the_batch_without_panicking(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+
+    let (refund_sk, refund_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let refund_dest = Destination::PublicKey(refund_pk.clone());
+
+    // The genesis carries an HTLC output, which the scan does not index as a
+    // spendable UTXO row (full genesis indexing is out of scope).
+    let genesis = Genesis::new(
+        String::new(),
+        BlockTimestamp::from_int_seconds(1639975460),
+        vec![
+            TxOutput::Transfer(
+                OutputValue::Coin(Amount::from_atoms(1_000_000)),
+                Destination::AnyoneCanSpend,
+            ),
+            TxOutput::Htlc(
+                OutputValue::Coin(Amount::from_atoms(7_000)),
+                Box::new(HashedTimelockContract {
+                    secret_hash: HtlcSecret::new_from_rng(&mut rng).hash(),
+                    spend_key: Destination::AnyoneCanSpend,
+                    refund_key: refund_dest.clone(),
+                    refund_timelock: OutputTimeLock::ForBlockCount(1),
+                }),
+            ),
+        ],
+    );
+    let chain_config = Arc::new(create_unit_test_config_builder().genesis_custom(genesis).build());
+    let genesis_id = chain_config.genesis_block_id();
+
+    let mut tf = TestFramework::builder(&mut rng)
+        .with_chain_config((*chain_config).clone())
+        .build();
+
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+    // Build a transaction that refund-spends the unindexed genesis HTLC
+    // output; the node accepts it (the chainstate indexed the genesis UTXO),
+    // but the scanner has no UTXO row for it.
+    let htlc_outpoint = UtxoOutPoint::new(OutPointSourceId::BlockReward(genesis_id), 1);
+    let htlc_output = tf
+        .chainstate
+        .utxo(&htlc_outpoint)
+        .unwrap()
+        .expect("the chainstate must know the genesis output")
+        .take_output();
+
+    let tx_unsigned = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(OutPointSourceId::BlockReward(genesis_id), 1),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(7_000)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let sighash = signature_hash(
+        SigHashType::try_from(SigHashType::ALL).unwrap(),
+        &tx_unsigned,
+        &[SighashInputCommitment::Utxo(Cow::Owned(htlc_output))],
+        0,
+    )
+    .unwrap();
+    let refund_sig = sign_public_key_spending(&refund_sk, &refund_pk, &sighash, &mut rng).unwrap();
+    let refund_witness = InputWitness::Standard(StandardInputSignature::new(
+        SigHashType::try_from(SigHashType::ALL).unwrap(),
+        AuthorizedHashedTimelockContractSpend::Refund(refund_sig.encode()).encode(),
+    ));
+    let tx = SignedTransaction::new(tx_unsigned.take_transaction(), vec![refund_witness]).unwrap();
+
+    tf.progress_time_seconds_since_epoch(chain_config.target_block_spacing().as_secs());
+    let block = tf
+        .make_block_builder()
+        .with_parent(genesis_id)
+        .with_transactions(vec![tx])
+        .build(&mut rng);
+    tf.process_block(block.clone(), BlockSource::Local).unwrap();
+
+    // The scan must surface a typed batch error (loudly logged and retried
+    // with backoff by the daemon), not panic.
+    let err = local_state.scan_blocks(BlockHeight::new(1), vec![block]).await.unwrap_err();
+    let err = err.to_string();
+    assert!(
+        err.contains("missing from the storage"),
+        "unexpected scan error: {err}"
+    );
 }
 
 fn create_command_tx(
@@ -2905,4 +4379,473 @@ fn create_command_tx(
             Destination::AnyoneCanSpend,
         ))
         .build()
+}
+
+/// Builds a signed single-input transfer of an NFT UTXO (output 0 of the
+/// given source) to `destination`.
+fn signed_nft_transfer(
+    spent_source: OutPointSourceId,
+    spent_output: &TxOutput,
+    token_id: TokenId,
+    destination: Destination,
+    signing_sk: &PrivateKey,
+    signing_destination: Destination,
+    rng: &mut impl CryptoRng,
+) -> SignedTransaction {
+    let tx = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(spent_source, 0),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::TokenV1(token_id, Amount::from_atoms(1)),
+            destination,
+        ))
+        .build();
+    let witness = InputWitness::Standard(
+        StandardInputSignature::produce_uniparty_signature_for_input(
+            signing_sk,
+            SigHashType::all(),
+            signing_destination,
+            &tx,
+            &[SighashInputCommitment::Utxo(Cow::Borrowed(spent_output))],
+            0,
+            rng,
+        )
+        .unwrap(),
+    );
+    SignedTransaction::new(tx.take_transaction(), vec![witness]).unwrap()
+}
+
+/// Generates a pubkey-hash destination whose address string sorts before
+/// `before`, so the balance-flush aggregation order (address strings) is
+/// deterministic in tests that assert on the flush-independent behavior.
+fn pubkey_destination_sorting_before(
+    rng: &mut impl CryptoRng,
+    chain_config: &ChainConfig,
+    before: &[Address<Destination>],
+) -> (PrivateKey, Address<Destination>) {
+    loop {
+        let (sk, pk) = PrivateKey::new_from_rng(rng, KeyKind::Secp256k1Schnorr);
+        let destination = Destination::PublicKeyHash(PublicKeyHash::from(&pk));
+        let address = Address::new(chain_config, destination).unwrap();
+        if before.iter().all(|other| address.as_str() < other.as_str()) {
+            return (sk, address);
+        }
+    }
+}
+
+async fn scanner_state(
+    tf: &TestFramework,
+) -> BlockchainState<TransactionalApiServerInMemoryStorage> {
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+    let storage = {
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.reinitialize_storage(&chain_config).await.unwrap();
+        db_tx.commit().await.unwrap();
+
+        storage
+    };
+    let mut local_state = BlockchainState::new(chain_config.clone(), storage);
+    local_state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+    local_state
+}
+
+async fn scanned_nft_owner(
+    local_state: &BlockchainState<TransactionalApiServerInMemoryStorage>,
+    token_id: TokenId,
+) -> Option<Destination> {
+    local_state
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_nft_token_issuance(token_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .owner
+}
+
+/// The NFT owner must follow the transaction/output order, not the
+/// address-sorted aggregation flush: a same-block transfer through two
+/// addresses (issuance -> A -> B in one block) must serve B as the final
+/// owner. Both transfer addresses deliberately sort before the issuer's so
+/// that the old flush-derived owner (the last flushed balance write) would
+/// have ended up NULL instead.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn nft_owner_tracks_same_block_transfer(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let mut tf = TestFramework::builder(&mut rng).build();
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+    let mut local_state = scanner_state(&tf).await;
+
+    let target_block_time = chain_config.target_block_spacing();
+
+    let (issuer_sk, issuer_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let issuer_address = Address::new(
+        &chain_config,
+        Destination::PublicKeyHash(PublicKeyHash::from(&issuer_pk)),
+    )
+    .unwrap();
+    let (a_sk, a_address) = pubkey_destination_sorting_before(
+        &mut rng,
+        &chain_config,
+        std::slice::from_ref(&issuer_address),
+    );
+    let (_b_sk, b_address) = pubkey_destination_sorting_before(
+        &mut rng,
+        &chain_config,
+        &[issuer_address.clone(), a_address.clone()],
+    );
+
+    // Block 1: issue the NFT to the issuer (the genesis premine funds the
+    // issuance fee).
+    let issue_input = TxInput::from_utxo(
+        OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+        0,
+    );
+    let token_id = make_token_id(
+        &chain_config,
+        tf.next_block_height(),
+        std::slice::from_ref(&issue_input),
+    )
+    .unwrap();
+    let nft = test_utils::token_utils::random_nft_issuance(&chain_config, &mut rng);
+    let issue_tx = TransactionBuilder::new()
+        .add_input(issue_input, InputWitness::NoSignature(None))
+        .add_output(TxOutput::IssueNft(
+            token_id,
+            Box::new(NftIssuance::V0(nft)),
+            issuer_address.as_object().clone(),
+        ))
+        .build();
+    let issue_tx_id = issue_tx.transaction().get_id();
+    let issue_output = issue_tx.transaction().outputs()[0].clone();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block1 = tf
+        .make_block_builder()
+        .with_parent(chain_config.genesis_block_id())
+        .with_transactions(vec![issue_tx])
+        .build(&mut rng);
+    let block1_id = block1.get_id();
+    tf.process_block(block1.clone(), BlockSource::Local).unwrap();
+    local_state.scan_blocks(BlockHeight::new(0), vec![block1]).await.unwrap();
+
+    assert_eq!(
+        scanned_nft_owner(&local_state, token_id).await,
+        Some(issuer_address.as_object().clone())
+    );
+
+    // Block 2: two transfers inside one block: issuer -> A -> B. The whole
+    // point: the block's final NFT owner must be B, no matter how the
+    // address balances happen to aggregate.
+    let transfer_to_a = signed_nft_transfer(
+        OutPointSourceId::Transaction(issue_tx_id),
+        &issue_output,
+        token_id,
+        a_address.as_object().clone(),
+        &issuer_sk,
+        issuer_address.as_object().clone(),
+        &mut rng,
+    );
+    let transfer_to_a_output = transfer_to_a.transaction().outputs()[0].clone();
+    let transfer_a_to_b = signed_nft_transfer(
+        OutPointSourceId::Transaction(transfer_to_a.transaction().get_id()),
+        &transfer_to_a_output,
+        token_id,
+        b_address.as_object().clone(),
+        &a_sk,
+        a_address.as_object().clone(),
+        &mut rng,
+    );
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block2 = tf
+        .make_block_builder()
+        .with_parent(block1_id.into())
+        .with_transactions(vec![transfer_to_a, transfer_a_to_b])
+        .build(&mut rng);
+    tf.process_block(block2.clone(), BlockSource::Local).unwrap();
+    local_state.scan_blocks(BlockHeight::new(1), vec![block2]).await.unwrap();
+
+    assert_eq!(
+        scanned_nft_owner(&local_state, token_id).await,
+        Some(b_address.as_object().clone())
+    );
+
+    // The final holder's token balance backs the ownership claim.
+    let db_tx = local_state.storage().transaction_ro().await.unwrap();
+    let balance = db_tx
+        .get_address_balance(b_address.as_str(), CoinOrTokenId::TokenId(token_id))
+        .await
+        .unwrap();
+    assert_eq!(balance, Some(Amount::from_atoms(1)));
+}
+
+/// An NFT received under a block-count lock keeps its owner through the
+/// unlock: the expiry moves the locked balance to the available one, and
+/// neither write may reset the owner recorded at the output site (the old
+/// flush-derived owner always ended up NULL here because the locked-balance
+/// write ran after the available-balance write).
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn nft_owner_survives_timelock_expiry(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let mut tf = TestFramework::builder(&mut rng).build();
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+    let mut local_state = scanner_state(&tf).await;
+
+    let target_block_time = chain_config.target_block_spacing();
+
+    let (issuer_sk, issuer_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let issuer_destination = Destination::PublicKeyHash(PublicKeyHash::from(&issuer_pk));
+    let (_recipient_sk, recipient_pk) =
+        PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let recipient_address = Address::new(
+        &chain_config,
+        Destination::PublicKeyHash(PublicKeyHash::from(&recipient_pk)),
+    )
+    .unwrap();
+
+    // Block 1: issue the NFT and immediately hand it to the recipient under
+    // a two-block lock.
+    let issue_input = TxInput::from_utxo(
+        OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+        0,
+    );
+    let token_id = make_token_id(
+        &chain_config,
+        tf.next_block_height(),
+        std::slice::from_ref(&issue_input),
+    )
+    .unwrap();
+    let nft = test_utils::token_utils::random_nft_issuance(&chain_config, &mut rng);
+    let issue_tx = TransactionBuilder::new()
+        .add_input(issue_input, InputWitness::NoSignature(None))
+        .add_output(TxOutput::IssueNft(
+            token_id,
+            Box::new(NftIssuance::V0(nft)),
+            issuer_destination.clone(),
+        ))
+        .build();
+    let issue_output = issue_tx.transaction().outputs()[0].clone();
+    let lock_tx = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(
+                OutPointSourceId::Transaction(issue_tx.transaction().get_id()),
+                0,
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::LockThenTransfer(
+            OutputValue::TokenV1(token_id, Amount::from_atoms(1)),
+            recipient_address.as_object().clone(),
+            OutputTimeLock::ForBlockCount(2),
+        ))
+        .build();
+    let lock_tx = {
+        let witness = InputWitness::Standard(
+            StandardInputSignature::produce_uniparty_signature_for_input(
+                &issuer_sk,
+                SigHashType::all(),
+                issuer_destination.clone(),
+                &lock_tx,
+                &[SighashInputCommitment::Utxo(Cow::Borrowed(&issue_output))],
+                0,
+                &mut rng,
+            )
+            .unwrap(),
+        );
+        SignedTransaction::new(lock_tx.take_transaction(), vec![witness]).unwrap()
+    };
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block1 = tf
+        .make_block_builder()
+        .with_parent(chain_config.genesis_block_id())
+        .with_transactions(vec![issue_tx, lock_tx])
+        .build(&mut rng);
+    tf.process_block(block1.clone(), BlockSource::Local).unwrap();
+    local_state.scan_blocks(BlockHeight::new(0), vec![block1]).await.unwrap();
+
+    // The recipient owns the NFT even while it is locked.
+    assert_eq!(
+        scanned_nft_owner(&local_state, token_id).await,
+        Some(recipient_address.as_object().clone())
+    );
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let locked = db_tx
+            .get_address_locked_balance(
+                recipient_address.as_str(),
+                CoinOrTokenId::TokenId(token_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked, Some(Amount::from_atoms(1)));
+    }
+
+    // Blocks 2 and 3: the lock (creation height 1 + 2) expires at height 3.
+    let mut prev_block_id = tf.best_block_id();
+    for height in 2..=3 {
+        tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+        let block = tf.make_block_builder().with_parent(prev_block_id).build(&mut rng);
+        prev_block_id = block.get_id().into();
+        tf.process_block(block.clone(), BlockSource::Local).unwrap();
+        local_state
+            .scan_blocks(BlockHeight::new(height - 1), vec![block])
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        scanned_nft_owner(&local_state, token_id).await,
+        Some(recipient_address.as_object().clone())
+    );
+    let db_tx = local_state.storage().transaction_ro().await.unwrap();
+    let balance = db_tx
+        .get_address_balance(recipient_address.as_str(), CoinOrTokenId::TokenId(token_id))
+        .await
+        .unwrap();
+    assert_eq!(balance, Some(Amount::from_atoms(1)));
+    let locked = db_tx
+        .get_address_locked_balance(recipient_address.as_str(), CoinOrTokenId::TokenId(token_id))
+        .await
+        .unwrap();
+    assert_eq!(locked, Some(Amount::ZERO));
+    // The unlocked NFT UTXO is now spendable by the owner.
+    let utxos = db_tx
+        .get_address_available_utxos(recipient_address.as_str(), u32::MAX)
+        .await
+        .unwrap();
+    assert_eq!(utxos.len(), 1);
+}
+
+/// Expired locked UTXO rows are retained (never purged at expiry) because
+/// they are the replay source for the unlock transition: this test reorgs
+/// across the expiry height and proves the retained row re-drives the
+/// unlock on reconnect. Purging the row at expiry would permanently lose the
+/// unlock here (the balance would stay locked and the UTXO unservable).
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn reorg_across_lock_expiry_replays_from_retained_locked_row(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let mut tf = TestFramework::builder(&mut rng).build();
+    let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+    let mut local_state = scanner_state(&tf).await;
+
+    let target_block_time = chain_config.target_block_spacing();
+
+    let (_sk, pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let destination = Destination::PublicKeyHash(PublicKeyHash::from(&pk));
+    let address = Address::new(&chain_config, destination.clone()).unwrap();
+
+    // Block 1 (height 1): a coin locked for one block, so it expires when
+    // height 2 connects.
+    let tx = TransactionBuilder::new()
+        .add_input(
+            TxInput::from_utxo(
+                OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+                0,
+            ),
+            InputWitness::NoSignature(None),
+        )
+        .add_output(TxOutput::LockThenTransfer(
+            OutputValue::Coin(Amount::from_atoms(1_000)),
+            destination,
+            OutputTimeLock::ForBlockCount(1),
+        ))
+        .build();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block1 = tf
+        .make_block_builder()
+        .with_parent(chain_config.genesis_block_id())
+        .with_transactions(vec![tx])
+        .build(&mut rng);
+    let block1_id = block1.get_id();
+    tf.process_block(block1.clone(), BlockSource::Local).unwrap();
+    local_state.scan_blocks(BlockHeight::new(0), vec![block1]).await.unwrap();
+
+    tf.progress_time_seconds_since_epoch(target_block_time.as_secs());
+    let block2 = tf.make_block_builder().with_parent(block1_id.into()).build(&mut rng);
+    tf.process_block(block2.clone(), BlockSource::Local).unwrap();
+    local_state
+        .scan_blocks(BlockHeight::new(1), vec![block2.clone()])
+        .await
+        .unwrap();
+
+    // The expiry applied: the balance is available and the expired row is
+    // retained in the locked-utxo table.
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let balance =
+            db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
+        assert_eq!(balance, Some(Amount::from_atoms(1_000)));
+        let locked = db_tx
+            .get_address_locked_balance(address.as_str(), CoinOrTokenId::Coin)
+            .await
+            .unwrap();
+        assert_eq!(locked, Some(Amount::ZERO));
+        let genesis_timestamp = chain_config.genesis_block().timestamp();
+        let expired_rows = db_tx
+            .get_locked_utxos_until_now(BlockHeight::new(2), (genesis_timestamp, genesis_timestamp))
+            .await
+            .unwrap();
+        assert_eq!(
+            expired_rows.len(),
+            1,
+            "the expired locked row must be retained as the replay source"
+        );
+    }
+
+    // Reorg the expiry block away: the lock is in force again.
+    local_state.scan_blocks(BlockHeight::new(1), vec![]).await.unwrap();
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let balance =
+            db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
+        assert_eq!(balance, None, "the unlocked balance is rolled back");
+        let locked = db_tx
+            .get_address_locked_balance(address.as_str(), CoinOrTokenId::Coin)
+            .await
+            .unwrap();
+        assert_eq!(locked, Some(Amount::from_atoms(1_000)));
+        assert!(
+            db_tx
+                .get_address_available_utxos(address.as_str(), u32::MAX)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the UTXO is locked again"
+        );
+    }
+
+    // Reconnect the expiry block: the retained locked row re-drives the
+    // unlock, restoring the balance and the spendable UTXO.
+    local_state.scan_blocks(BlockHeight::new(1), vec![block2]).await.unwrap();
+    {
+        let db_tx = local_state.storage().transaction_ro().await.unwrap();
+        let balance =
+            db_tx.get_address_balance(address.as_str(), CoinOrTokenId::Coin).await.unwrap();
+        assert_eq!(balance, Some(Amount::from_atoms(1_000)));
+        let locked = db_tx
+            .get_address_locked_balance(address.as_str(), CoinOrTokenId::Coin)
+            .await
+            .unwrap();
+        assert_eq!(locked, Some(Amount::ZERO));
+        let utxos = db_tx.get_address_available_utxos(address.as_str(), u32::MAX).await.unwrap();
+        assert_eq!(utxos.len(), 1);
+    }
 }

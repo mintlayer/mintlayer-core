@@ -268,8 +268,22 @@ impl MempoolStore {
         &self.txs_by_creation_time
     }
 
-    pub fn txs_iter_in_insertion_order(&self) -> impl Iterator<Item = &'_ SignedTransaction> {
-        self.txs_by_seq_no.values().filter_map(move |tx_id| {
+    /// Iterate the transactions in insertion order, starting strictly after
+    /// `after_seq_no` (from the beginning when it is `None`). The iterator is lazy, so
+    /// a caller that only drains a page of transactions never walks (and clones) the
+    /// whole pool.
+    pub fn txs_iter_in_insertion_order(
+        &self,
+        after_seq_no: Option<usize>,
+    ) -> impl Iterator<Item = &'_ SignedTransaction> {
+        let txs = match after_seq_no {
+            Some(seq_no) => self.txs_by_seq_no.range((
+                std::ops::Bound::Excluded(seq_no),
+                std::ops::Bound::Unbounded,
+            )),
+            None => self.txs_by_seq_no.range(..),
+        };
+        txs.filter_map(move |(_, tx_id)| {
             if let Some(entry) = self.txs_by_id.get(tx_id) {
                 Some(entry.transaction())
             } else {
@@ -277,6 +291,11 @@ impl MempoolStore {
                 None
             }
         })
+    }
+
+    /// The insertion-order sequence number of a transaction in the pool.
+    pub fn seq_no_of_tx(&self, tx_id: &Id<Transaction>) -> Option<usize> {
+        self.seq_nos_by_tx.get(tx_id).copied()
     }
 
     pub fn txs_iter_by_descendant_score(&self) -> impl Iterator<Item = &'_ SignedTransaction> {

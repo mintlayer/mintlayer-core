@@ -139,6 +139,14 @@ impl MempoolInterface for Mempool {
         self.get_all_in_insertion_order()
     }
 
+    fn get_transactions_in_insertion_order(
+        &self,
+        after: Option<&Id<Transaction>>,
+        max_count: usize,
+    ) -> Result<Vec<SignedTransaction>, crate::rpc::MempoolRpcError> {
+        self.get_in_insertion_order(after, max_count)
+    }
+
     fn contains_transaction(&self, tx_id: &Id<Transaction>) -> bool {
         self.contains_transaction(tx_id)
     }

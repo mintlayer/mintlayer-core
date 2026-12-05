@@ -29,7 +29,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true }
-tower-http = { workspace = true, features = ["cors"] }
+tower-http = { workspace = true, features = ["cors", "catch-panic"] }
 
 [dev-dependencies]
 chainstate-test-framework = { path = "../../chainstate/test-framework" }
@@ -37,6 +37,7 @@ randomness = { path = "../../randomness" }
 rstest.workspace = true
 strum.workspace = true
 test-utils = { path = "../../test-utils" }
+tower = { workspace = true, features = ["util"] }
 utils = { path = "../../utils", features = ["test-util"] }
 
 [build-dependencies]

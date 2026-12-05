@@ -189,8 +189,9 @@ async fn fetch_new_blocks<R: RemoteNode>(
     )
     .await?;
 
+    let next_height = common_block_height.checked_add(1).ok_or(SyncError::NotEnoughBlockHeight)?;
     let blocks = rpc_client
-        .mainchain_blocks(common_block_height.next_height(), MAX_FETCH_BLOCK_COUNT)
+        .mainchain_blocks(next_height, MAX_FETCH_BLOCK_COUNT)
         .await
         .map_err(|e| remote_node_error::<R>(e))?;
     match blocks.first() {

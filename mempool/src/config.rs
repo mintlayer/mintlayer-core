@@ -117,19 +117,27 @@ pub const DEFAULT_MEMPOOL_EXPIRY: Duration = Duration::new(336 * 60 * 60, 0);
 
 pub const ROLLING_FEE_DECAY_INTERVAL: Duration = Duration::new(10, 0);
 
+/// Upper bound for the wall-clock span honored in a single rolling-fee decay event.
+/// A large forward wall-clock step (NTP correction, VM pause/resume) is clamped to
+/// this window, so one decay event reduces the rolling minimum fee rate by at most
+/// one base half-life instead of collapsing it to zero.
+pub const ROLLING_FEE_MAX_DECAY_WINDOW: Duration = ROLLING_FEE_BASE_HALFLIFE;
+
 pub const DEFAULT_ORPHAN_POOL_CAPACITY: usize = 100;
 
 /// A separate, smaller cap for local-origin orphans, so that they cannot starve remote peers'
 /// orphans out of the main orphan pool when `AllowLocalOrphans` is enabled.
 pub const DEFAULT_LOCAL_ORPHAN_POOL_CAPACITY: usize = 25;
 
-/// A per-peer cap for remote-origin orphans, so that no single peer can fill the shared orphan
-/// pool and starve other peers' transactions out of it.
+/// A per-address cap for inbound remote-origin orphans: all inbound connections from one
+/// IP address share one reservation, so no single host can fill the shared orphan pool
+/// and starve other peers' transactions out of it by opening fresh connections.
 pub const DEFAULT_REMOTE_ORPHAN_POOL_CAPACITY_PER_PEER: usize = 10;
 
 /// A larger per-peer cap for orphans submitted by outbound (node-selected) peers. Outbound
 /// peers carry the node's main transaction feed, so they get a bigger share of the shared
-/// orphan pool than inbound peers.
+/// orphan pool than inbound peers. Unlike the inbound cap, this one stays keyed by the
+/// peer's connection identity, since outbound peers are node-selected.
 pub const DEFAULT_OUTBOUND_REMOTE_ORPHAN_POOL_CAPACITY_PER_PEER: usize = 40;
 
 pub const DEFAULT_ORPHAN_TX_EXPIRY_INTERVAL: Duration = Duration::from_secs(5 * 10);
@@ -165,8 +173,9 @@ make_config_setting!(
     DEFAULT_LOCAL_ORPHAN_POOL_CAPACITY
 );
 
-// Per-peer cap for remote-origin orphans, so that no single peer can fill the shared orphan
-// pool and starve other peers' transactions out of it.
+// Per-address cap for inbound remote-origin orphans (one reservation per remote IP
+// address, shared by all of that address's connections), so that no single host can fill
+// the shared orphan pool and starve other peers' transactions out of it.
 make_config_setting!(
     RemoteOrphanPoolCapacityPerPeer,
     usize,
@@ -202,7 +211,9 @@ pub struct MempoolConfig {
     /// Capacity for local-origin orphans within the orphan pool.
     pub local_orphan_pool_capacity: LocalOrphanPoolCapacity,
 
-    /// Per-peer capacity for remote-origin orphans within the orphan pool.
+    /// Capacity per remote endpoint for inbound remote-origin orphans within the orphan
+    /// pool: inbound connections from one IP address share it. Outbound peers are capped
+    /// individually by `outbound_remote_orphan_pool_capacity_per_peer`.
     pub remote_orphan_pool_capacity_per_peer: RemoteOrphanPoolCapacityPerPeer,
 
     /// Per-peer capacity for orphans submitted by outbound (node-selected) peers.
@@ -262,7 +273,7 @@ impl MempoolConfig {
             ConfigError::LocalOrphanPoolCapacityCannotBeZero
         );
         // Note: as with the local cap, there is no upper bound relative to the overall orphan
-        // pool capacity (`config::DEFAULT_ORPHAN_POOL_CAPACITY`). If the sum of the per-peer
+        // pool capacity (`config::DEFAULT_ORPHAN_POOL_CAPACITY`). If the sum of the per-endpoint
         // caps exceeds the overall capacity, the overall capacity is what binds; once it is
         // exhausted by peers that are each within their own cap, further admissions are
         // rejected as `Full` until space frees up (expiry, promotion, or peer teardown)

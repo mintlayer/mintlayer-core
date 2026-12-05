@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use serialization::Encode;
 use storage_core::Data;
 
 use utils::sorted::Sorted;
@@ -199,5 +200,142 @@ fn iteration() {
             assert_eq!(items, test_values_sorted);
             dbtx.close();
         }
+    });
+}
+
+decl_schema! {
+    // Schema over the first map index with a typed value.
+    CorruptDst {
+        TypedMap: Map<Data, u64>,
+    }
+}
+
+#[test]
+fn get_errors_on_undecodable_row() {
+    utils::concurrency::model(|| {
+        // Seed the store with raw bytes that do not decode as a u64. The key is stored in
+        // its SCALE encoding, exactly as the typed API would store it.
+        let key: Data = b"key".to_vec().encode();
+        let mut dump: raw::StorageContents<CorruptDst> = std::collections::BTreeMap::new();
+        dump.insert(
+            raw::DbMapId::<CorruptDst>::from_usize(0).unwrap(),
+            std::collections::BTreeMap::from([(key.clone(), vec![0x01, 0x02])]),
+        );
+        let store =
+            Storage::<_, CorruptDst>::new_from_dump(storage_inmemory::InMemory::new(), dump)
+                .unwrap();
+
+        // Reading the corrupted row through the typed schema must produce a database
+        // corruption error instead of aborting the process.
+        let dbtx = store.transaction_ro().unwrap();
+        let map = dbtx.get::<TypedMap, _>();
+        let res = map.get(&b"key".to_vec());
+        assert_eq!(
+            res.map(|value| value.map(|v| v.decode())),
+            Err(Error::Fatal(storage_core::error::Fatal::DatabaseCorrupted)),
+        );
+    });
+}
+
+#[test]
+fn try_iters_error_on_undecodable_row() {
+    utils::concurrency::model(|| {
+        // Seed Map2 = Map<(String, u16), u64> with a key carrying the `"foo"` prefix
+        // without the trailing `u16` bytes so key decoding fails.
+        let corrupt_key: Data = String::from("foo").encode();
+        let mut dump: raw::StorageContents<Compound> = std::collections::BTreeMap::new();
+        dump.insert(
+            raw::DbMapId::<Compound>::from_usize(0).unwrap(),
+            std::collections::BTreeMap::from([(corrupt_key, 42u64.encode())]),
+        );
+        let store =
+            Storage::<_, Compound>::new_from_dump(storage_inmemory::InMemory::new(), dump).unwrap();
+
+        let expected_err = Error::Fatal(storage_core::error::Fatal::DatabaseCorrupted);
+
+        let dbtx = store.transaction_ro().unwrap();
+        let map = dbtx.get::<Map2, _>();
+        assert_eq!(
+            map.try_prefix_iter(&("foo".into(),))
+                .unwrap()
+                .next()
+                .map(|r| r.map(|(k, v)| (k, v.decode()))),
+            Some(Err(expected_err.clone())),
+        );
+        assert_eq!(
+            map.try_prefix_iter_keys(&("foo".into(),)).unwrap().next(),
+            Some(Err(expected_err.clone())),
+        );
+        assert_eq!(
+            map.try_greater_equal_iter(&("".into(), 0))
+                .unwrap()
+                .next()
+                .map(|r| r.map(|(k, v)| (k, v.decode()))),
+            Some(Err(expected_err.clone())),
+        );
+        assert_eq!(
+            map.try_greater_equal_iter_keys(&("".into(), 0)).unwrap().next(),
+            Some(Err(expected_err.clone())),
+        );
+        assert_eq!(
+            map.try_greater_equal_iter_decoded(&("".into(), 0)).unwrap().next(),
+            Some(Err(expected_err.clone())),
+        );
+        dbtx.close();
+
+        let mut dbtx = store.transaction_rw(None).unwrap();
+        let map = dbtx.get_mut::<Map2, _>();
+        assert_eq!(
+            map.try_prefix_iter(&("foo".into(),))
+                .unwrap()
+                .next()
+                .map(|r| r.map(|(k, v)| (k, v.decode()))),
+            Some(Err(expected_err)),
+        );
+    });
+}
+
+#[test]
+fn try_prefix_iter_merges_uncommitted_deltas_and_propagates_corrupt_entry() {
+    utils::concurrency::model(|| {
+        let mut corrupt_key: Data = String::from("foo").encode();
+        corrupt_key.push(0x04);
+
+        let mut dump: raw::StorageContents<Compound> = std::collections::BTreeMap::new();
+        dump.insert(
+            raw::DbMapId::<Compound>::from_usize(0).unwrap(),
+            std::collections::BTreeMap::from([
+                ((String::from("foo"), 1u16).encode(), 10u64.encode()),
+                ((String::from("foo"), 3u16).encode(), 30u64.encode()),
+                (corrupt_key, 40u64.encode()),
+            ]),
+        );
+        let store =
+            Storage::<_, Compound>::new_from_dump(storage_inmemory::InMemory::new(), dump).unwrap();
+
+        let mut dbtx = store.transaction_rw(None).unwrap();
+        {
+            let mut map = dbtx.get_mut::<Map2, _>();
+            map.put((String::from("foo"), 2u16), 20u64).unwrap();
+            map.del((String::from("foo"), 3u16)).unwrap();
+
+            let mut iter = map.try_prefix_iter(&("foo".into(),)).unwrap();
+            assert_eq!(
+                iter.next().map(|r| r.map(|(k, v)| (k, v.decode()))),
+                Some(Ok(((String::from("foo"), 1u16), 10))),
+            );
+            assert_eq!(
+                iter.next().map(|r| r.map(|(k, v)| (k, v.decode()))),
+                Some(Ok(((String::from("foo"), 2u16), 20))),
+            );
+            assert_eq!(
+                iter.next().map(|r| r.map(|(k, v)| (k, v.decode()))),
+                Some(Err(Error::Fatal(
+                    storage_core::error::Fatal::DatabaseCorrupted
+                ))),
+            );
+            assert!(iter.next().is_none());
+        }
+        dbtx.abort();
     });
 }

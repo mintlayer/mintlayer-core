@@ -66,6 +66,9 @@ pub enum TranslationError {
 
     #[error("Order with id {0} does not exist")]
     OrderNotFound(OrderId),
+
+    #[error("Unsupported input translation")]
+    Unsupported,
 }
 
 /// Contextual information about given input
@@ -495,7 +498,7 @@ impl<C: SignatureInfoProvider> TranslateInput<C> for SignatureOnlyReward {
         // Not used anywhere.
         // But it's important to outline that if needed the reward implementation must be different
         // because staking/decommissioning destinations are not the same.
-        unimplemented!()
+        Err(TranslationError::Unsupported)
     }
 }
 

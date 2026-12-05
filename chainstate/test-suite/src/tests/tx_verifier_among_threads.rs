@@ -172,7 +172,8 @@ fn transfer_tx_verifier_to_thread(#[case] seed: Seed) {
             accounting,
             tokens_accounting,
             orders_accounting,
-        );
+        )
+        .unwrap();
 
         std::thread::scope(|s| {
             s.spawn(move || verifier.consume());

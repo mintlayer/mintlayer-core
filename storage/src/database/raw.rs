@@ -140,8 +140,9 @@ pub fn dump_storage<B: Backend, Sch: Schema>(
         .enumerate()
         .map(|(idx, _dbinfo)| {
             let idx = storage_core::DbMapId::new(idx);
-            let items = dbtx.dbtx.prefix_iter(idx, &[])?;
-            Ok((DbMapId::from_idx_unchecked(idx), items.collect()))
+            let items =
+                dbtx.dbtx.try_prefix_iter(idx, &[])?.collect::<crate::Result<MapContents>>()?;
+            Ok((DbMapId::from_idx_unchecked(idx), items))
         })
         .collect::<crate::Result<StorageContents<Sch>>>()
 }

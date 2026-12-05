@@ -180,7 +180,11 @@ macro_rules! impl_read_ops {
             }
 
             fn get_accounts_info(&self) -> crate::Result<BTreeMap<AccountId, AccountInfo>> {
-                Ok(self.storage.get::<db::DBAccounts, _>().prefix_iter_decoded(&())?.collect())
+                Ok(self
+                    .storage
+                    .get::<db::DBAccounts, _>()
+                    .try_prefix_iter_decoded(&())?
+                    .collect::<storage::Result<_>>()?)
             }
 
             fn get_address(&self, id: &AccountDerivationPathId) -> crate::Result<Option<String>> {
@@ -191,26 +195,24 @@ macro_rules! impl_read_ops {
                 &self,
                 account_id: &AccountId,
             ) -> crate::Result<BTreeMap<AccountDerivationPathId, String>> {
-                self.storage
+                Ok(self
+                    .storage
                     .get::<db::DBAddresses, _>()
-                    .prefix_iter_decoded(account_id)
-                    .map_err(crate::Error::from)
-                    .map(Iterator::collect)
+                    .try_prefix_iter_decoded(account_id)?
+                    .collect::<storage::Result<_>>()?)
             }
 
             fn check_root_keys_sanity(&self) -> crate::Result<()> {
-                self.storage
-                    .get::<db::DBRootKeys, _>()
-                    .prefix_iter_decoded(&())
-                    .map_err(crate::Error::from)
-                    .map(Iterator::count)
-                    .and_then(|count| {
-                        ensure!(
-                            count == 1,
-                            crate::Error::WalletSanityErrorInvalidRootKeyCount(count)
-                        );
-                        Ok(())
-                    })
+                let mut count = 0usize;
+                for item in self.storage.get::<db::DBRootKeys, _>().try_prefix_iter_decoded(&())? {
+                    let _ = item?;
+                    count = count.saturating_add(1);
+                }
+                ensure!(
+                    count == 1,
+                    crate::Error::WalletSanityErrorInvalidRootKeyCount(count)
+                );
+                Ok(())
             }
 
             /// Collect and return all transactions from the storage
@@ -218,31 +220,33 @@ macro_rules! impl_read_ops {
                 &self,
                 account_id: &AccountId,
             ) -> crate::Result<Vec<(AccountWalletTxId, WalletTx)>> {
-                self.storage
+                Ok(self
+                    .storage
                     .get::<db::DBTxs, _>()
-                    .prefix_iter_decoded(account_id)
-                    .map_err(crate::Error::from)
-                    .map(Iterator::collect)
+                    .try_prefix_iter_decoded(account_id)?
+                    .collect::<storage::Result<_>>()?)
             }
 
             fn get_user_transactions_for_account(
                 &self,
                 account_id: &AccountId,
             ) -> crate::Result<Vec<SignedTransaction>> {
-                self.storage
+                Ok(self
+                    .storage
                     .get::<db::DBUserTx, _>()
-                    .prefix_iter_decoded(account_id)
-                    .map_err(crate::Error::from)
-                    .map(|items| items.map(|(_, tx)| tx).collect())
+                    .try_prefix_iter_decoded(account_id)?
+                    .map(|item| item.map(|(_, tx)| tx))
+                    .collect::<storage::Result<_>>()?)
             }
 
             /// Collect and return all signed transactions from the storage
             fn get_user_transactions(&self) -> crate::Result<Vec<SignedTransaction>> {
-                self.storage
+                Ok(self
+                    .storage
                     .get::<db::DBUserTx, _>()
-                    .prefix_iter_decoded(&())
-                    .map_err(crate::Error::from)
-                    .map(|item| item.map(|item| item.1).collect())
+                    .try_prefix_iter_decoded(&())?
+                    .map(|item| item.map(|(_, tx)| tx))
+                    .collect::<storage::Result<_>>()?)
             }
 
             fn get_account_unconfirmed_tx_counter(
@@ -263,42 +267,43 @@ macro_rules! impl_read_ops {
                 &self,
                 account_id: &AccountId,
             ) -> crate::Result<BTreeMap<Destination, StandaloneWatchOnlyKey>> {
-                self.storage
+                Ok(self
+                    .storage
                     .get::<db::DBStandaloneWatchOnlyKeys, _>()
-                    .prefix_iter_decoded(account_id)
-                    .map_err(crate::Error::from)
-                    .map(|iter| {
-                        iter.map(|(key, value): (AccountAddress, StandaloneWatchOnlyKey)| {
+                    .try_prefix_iter_decoded(account_id)?
+                    .map(|item| {
+                        item.map(|(key, value): (AccountAddress, StandaloneWatchOnlyKey)| {
                             (key.into_item_id(), value)
                         })
-                        .collect()
                     })
+                    .collect::<storage::Result<_>>()?)
             }
             fn get_account_standalone_multisig_keys(
                 &self,
                 account_id: &AccountId,
             ) -> crate::Result<BTreeMap<Destination, StandaloneMultisig>> {
-                self.storage
+                Ok(self
+                    .storage
                     .get::<db::DBStandaloneMultisigKeys, _>()
-                    .prefix_iter_decoded(account_id)
-                    .map_err(crate::Error::from)
-                    .map(|iter| {
-                        iter.map(|(key, value): (AccountAddress, StandaloneMultisig)| {
+                    .try_prefix_iter_decoded(account_id)?
+                    .map(|item| {
+                        item.map(|(key, value): (AccountAddress, StandaloneMultisig)| {
                             (key.into_item_id(), value)
                         })
-                        .collect()
                     })
+                    .collect::<storage::Result<_>>()?)
             }
 
             fn get_account_standalone_private_keys(
                 &self,
                 account_id: &AccountId,
             ) -> crate::Result<Vec<(AccountPublicKey, Option<String>)>> {
-                self.storage
+                Ok(self
+                    .storage
                     .get::<db::DBStandalonePrivateKeys, _>()
-                    .prefix_iter_decoded(account_id)
-                    .map_err(crate::Error::from)
-                    .map(|iter| iter.map(|(key, value)| (key, value.label)).collect())
+                    .try_prefix_iter_decoded(account_id)?
+                    .map(|item| item.map(|(key, value)| (key, value.label)))
+                    .collect::<storage::Result<_>>()?)
             }
 
             fn get_keychain_usage_state(
@@ -319,11 +324,11 @@ macro_rules! impl_read_ops {
                 &self,
                 account_id: &AccountId,
             ) -> crate::Result<BTreeMap<AccountKeyPurposeId, KeychainUsageState>> {
-                self.storage
+                Ok(self
+                    .storage
                     .get::<db::DBKeychainUsageStates, _>()
-                    .prefix_iter_decoded(account_id)
-                    .map_err(crate::Error::from)
-                    .map(Iterator::collect)
+                    .try_prefix_iter_decoded(account_id)?
+                    .collect::<storage::Result<_>>()?)
             }
 
             fn get_public_key(
@@ -337,11 +342,11 @@ macro_rules! impl_read_ops {
                 &self,
                 account_id: &AccountId,
             ) -> crate::Result<BTreeMap<AccountDerivationPathId, ExtendedPublicKey>> {
-                self.storage
+                Ok(self
+                    .storage
                     .get::<db::DBPubKeys, _>()
-                    .prefix_iter_decoded(account_id)
-                    .map_err(crate::Error::from)
-                    .map(Iterator::collect)
+                    .try_prefix_iter_decoded(account_id)?
+                    .collect::<storage::Result<_>>()?)
             }
 
             fn get_median_time(&self) -> crate::Result<Option<BlockTimestamp>> {
@@ -374,12 +379,15 @@ macro_rules! impl_read_ops {
 
             // Read a value for a well-known entry
             fn read_value<E: well_known::Entry>(&self) -> crate::Result<Option<E::Value>> {
-                self.read::<db::DBValue, _, _>(E::KEY).map(|x| {
-                    x.map(|x| {
-                        E::Value::decode_all(&mut x.as_ref())
-                            .expect("db values to be encoded correctly")
+                self.read::<db::DBValue, _, _>(E::KEY)?
+                    .map(|x| {
+                        E::Value::decode_all(&mut x.as_ref()).map_err(|_| {
+                            crate::Error::StorageError(storage::Error::Fatal(
+                                storage::error::Fatal::DatabaseCorrupted,
+                            ))
+                        })
                     })
-                })
+                    .transpose()
             }
         }
     };
@@ -546,25 +554,17 @@ impl<B: storage::Backend> WalletStorageEncryptionRead for StoreTxRo<'_, B> {
 
     /// Check if the provided encryption_key can decrypt all of the root keys
     fn check_can_decrypt_all_root_keys(&self, encryption_key: &SymmetricKey) -> crate::Result<()> {
-        self.storage
-            .get::<db::DBRootKeys, _>()
-            .prefix_iter_decoded(&())
-            .map_err(crate::Error::from)
-            .map(|mut item| {
-                item.try_for_each(|(_, v)| {
-                    let _decrypted_value =
-                        v.try_decrypt_then_take(encryption_key).map_err(|err| match err {
-                            MaybeEncryptedError::DecryptionError(_) => {
-                                crate::Error::WalletInvalidPassword
-                            }
-                            MaybeEncryptedError::DecodingError(err) => {
-                                panic!("corrupted DB error in decoding of root keys: {}", err)
-                            }
-                        })?;
-
-                    Ok(())
-                })
-            })?
+        for item in self.storage.get::<db::DBRootKeys, _>().try_prefix_iter_decoded(&())? {
+            let (_, v) = item?;
+            let _decrypted_value =
+                v.try_decrypt_then_take(encryption_key).map_err(|err| match err {
+                    MaybeEncryptedError::DecryptionError(_) => crate::Error::WalletInvalidPassword,
+                    MaybeEncryptedError::DecodingError(err) => crate::Error::WalletCorruptedData(
+                        format!("root keys: decoding error {err}"),
+                    ),
+                })?;
+        }
+        Ok(())
     }
 }
 
@@ -573,31 +573,44 @@ macro_rules! impl_read_unlocked_ops {
         /// Wallet data storage transaction
         impl<'st, B: storage::Backend> WalletStorageReadUnlocked for $TxType<'st, B> {
             fn get_root_key(&self) -> crate::Result<Option<RootKeys>> {
-                Ok(
-                    self.read::<db::DBRootKeys, _, _>(&RootKeyConstant {})?.map(|v| {
-                        v.try_take(self.encryption_key).expect("key was checked when unlocked")
-                    }),
-                )
+                match self.read::<db::DBRootKeys, _, _>(&RootKeyConstant {})? {
+                    Some(v) => {
+                        let root_keys = v.try_take(self.encryption_key).map_err(|err| {
+                            crate::Error::WalletCorruptedData(format!("root keys: {err}"))
+                        })?;
+                        Ok(Some(root_keys))
+                    }
+                    None => Ok(None),
+                }
             }
             fn get_seed_phrase(&self) -> crate::Result<Option<SerializableSeedPhrase>> {
-                Ok(
-                    self.read::<db::DBSeedPhrase, _, _>(&SeedPhraseConstant {})?.map(|v| {
-                        v.try_take(self.encryption_key).expect("key was checked when unlocked")
-                    }),
-                )
+                match self.read::<db::DBSeedPhrase, _, _>(&SeedPhraseConstant {})? {
+                    Some(v) => {
+                        let seed_phrase = v.try_take(self.encryption_key).map_err(|err| {
+                            crate::Error::WalletCorruptedData(format!("seed phrase: {err}"))
+                        })?;
+                        Ok(Some(seed_phrase))
+                    }
+                    None => Ok(None),
+                }
             }
 
             fn get_account_standalone_private_key(
                 &self,
                 account_pubkey: &AccountPublicKey,
             ) -> crate::Result<Option<PrivateKey>> {
-                Ok(
-                    self.read::<db::DBStandalonePrivateKeys, _, _>(account_pubkey)?.map(|v| {
-                        v.private_key
-                            .try_take(self.encryption_key)
-                            .expect("key was checked when unlocked")
-                    }),
-                )
+                match self.read::<db::DBStandalonePrivateKeys, _, _>(account_pubkey)? {
+                    Some(v) => {
+                        let private_key =
+                            v.private_key.try_take(self.encryption_key).map_err(|err| {
+                                crate::Error::WalletCorruptedData(format!(
+                                    "standalone private key: {err}"
+                                ))
+                            })?;
+                        Ok(Some(private_key))
+                    }
+                    None => Ok(None),
+                }
             }
         }
     };
@@ -656,15 +669,21 @@ macro_rules! impl_write_ops {
             }
 
             fn clear_transactions(&mut self) -> crate::Result<()> {
-                let transactions: Vec<_> =
-                    self.storage.get::<db::DBTxs, _>().prefix_iter_keys(&())?.collect();
+                let transactions: Vec<_> = self
+                    .storage
+                    .get::<db::DBTxs, _>()
+                    .try_prefix_iter_keys(&())?
+                    .collect::<storage::Result<_>>()?;
 
                 transactions.into_iter().try_for_each(|id| self.del_transaction(&id))
             }
 
             fn clear_public_keys(&mut self) -> crate::Result<()> {
-                let transactions: Vec<_> =
-                    self.storage.get::<db::DBPubKeys, _>().prefix_iter_keys(&())?.collect();
+                let transactions: Vec<_> = self
+                    .storage
+                    .get::<db::DBPubKeys, _>()
+                    .try_prefix_iter_keys(&())?
+                    .collect::<storage::Result<_>>()?;
 
                 transactions.into_iter().try_for_each(|id| {
                     self.storage.get_mut::<db::DBPubKeys, _>().del(id).map_err(Into::into)
@@ -672,8 +691,11 @@ macro_rules! impl_write_ops {
             }
 
             fn clear_addresses(&mut self) -> crate::Result<()> {
-                let transactions: Vec<_> =
-                    self.storage.get::<db::DBAddresses, _>().prefix_iter_keys(&())?.collect();
+                let transactions: Vec<_> = self
+                    .storage
+                    .get::<db::DBAddresses, _>()
+                    .try_prefix_iter_keys(&())?
+                    .collect::<storage::Result<_>>()?;
 
                 transactions.into_iter().try_for_each(|id| {
                     self.storage.get_mut::<db::DBAddresses, _>().del(id).map_err(Into::into)
@@ -836,16 +858,14 @@ impl<B: storage::Backend> WalletStorageEncryptionWrite for StoreTxRwUnlocked<'_,
         &mut self,
         new_encryption_key: &Option<SymmetricKey>,
     ) -> crate::Result<()> {
-        let changed_root_keys: Vec<_> = self
-            .storage
-            .get::<db::DBRootKeys, _>()
-            .prefix_iter_decoded(&())?
-            .map(|(k, v)| {
-                let decrypted =
-                    v.try_take(self.encryption_key).expect("key was checked when unlocked");
-                (k, MaybeEncrypted::new(&decrypted, new_encryption_key))
-            })
-            .collect();
+        let mut changed_root_keys = Vec::new();
+        for item in self.storage.get::<db::DBRootKeys, _>().try_prefix_iter_decoded(&())? {
+            let (k, v) = item?;
+            let decrypted = v
+                .try_take(self.encryption_key)
+                .map_err(|err| crate::Error::WalletCorruptedData(format!("root keys: {err}")))?;
+            changed_root_keys.push((k, MaybeEncrypted::new(&decrypted, new_encryption_key)));
+        }
 
         changed_root_keys
             .into_iter()
@@ -856,16 +876,14 @@ impl<B: storage::Backend> WalletStorageEncryptionWrite for StoreTxRwUnlocked<'_,
         &mut self,
         new_encryption_key: &Option<SymmetricKey>,
     ) -> crate::Result<()> {
-        let encrypted_seed_phrase: Vec<_> = self
-            .storage
-            .get::<db::DBSeedPhrase, _>()
-            .prefix_iter_decoded(&())?
-            .map(|(k, v)| {
-                let decrypted =
-                    v.try_take(self.encryption_key).expect("key was checked when unlocked");
-                (k, MaybeEncrypted::new(&decrypted, new_encryption_key))
-            })
-            .collect();
+        let mut encrypted_seed_phrase = Vec::new();
+        for item in self.storage.get::<db::DBSeedPhrase, _>().try_prefix_iter_decoded(&())? {
+            let (k, v) = item?;
+            let decrypted = v
+                .try_take(self.encryption_key)
+                .map_err(|err| crate::Error::WalletCorruptedData(format!("seed phrase: {err}")))?;
+            encrypted_seed_phrase.push((k, MaybeEncrypted::new(&decrypted, new_encryption_key)));
+        }
 
         encrypted_seed_phrase
             .into_iter()
@@ -876,24 +894,24 @@ impl<B: storage::Backend> WalletStorageEncryptionWrite for StoreTxRwUnlocked<'_,
         &mut self,
         new_encryption_key: &Option<SymmetricKey>,
     ) -> crate::Result<()> {
-        let encrypted_standalone_private_keys: Vec<_> = self
+        let mut encrypted_standalone_private_keys = Vec::new();
+        for item in self
             .storage
             .get::<db::DBStandalonePrivateKeys, _>()
-            .prefix_iter_decoded(&())?
-            .map(|(k, v)| {
-                let decrypted = v
-                    .private_key
-                    .try_take(self.encryption_key)
-                    .expect("key was checked when unlocked");
-                (
-                    k,
-                    StandalonePrivateKey {
-                        label: v.label,
-                        private_key: MaybeEncrypted::new(&decrypted, new_encryption_key),
-                    },
-                )
-            })
-            .collect();
+            .try_prefix_iter_decoded(&())?
+        {
+            let (k, v) = item?;
+            let decrypted = v.private_key.try_take(self.encryption_key).map_err(|err| {
+                crate::Error::WalletCorruptedData(format!("standalone private key: {err}"))
+            })?;
+            encrypted_standalone_private_keys.push((
+                k,
+                StandalonePrivateKey {
+                    label: v.label,
+                    private_key: MaybeEncrypted::new(&decrypted, new_encryption_key),
+                },
+            ));
+        }
 
         encrypted_standalone_private_keys
             .into_iter()
@@ -940,7 +958,10 @@ impl<B: storage::Backend> WalletStorageWriteUnlocked for StoreTxRwUnlocked<'_, B
         // overwrite the old seed phrase
         self.set_seed_phrase(SerializableSeedPhrase::zero_seed_phrase())?;
         self.storage.get_mut::<db::DBSeedPhrase, _>().del(&SeedPhraseConstant {})?;
-        // TODO: probably will need to VACUUM the sqlite DB to make sure it is deleted
+        // Note: the old (zeroed) seed phrase may still be present in the free pages or the
+        // WAL of the storage file; VACUUM cannot run from within a transaction, so the
+        // caller is expected to run the backend vacuum after committing this transaction,
+        // see Wallet::delete_seed_phrase.
         Ok(phrase)
     }
 }

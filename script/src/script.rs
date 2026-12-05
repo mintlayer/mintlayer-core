@@ -107,7 +107,7 @@ pub fn build_scriptint(n: i64) -> Vec<u8> {
 
     let neg = n < 0;
 
-    let mut abs = if neg { -n } else { n } as usize;
+    let mut abs = n.unsigned_abs();
     let mut v = vec![];
     while abs > 0xFF {
         v.push((abs & 0xFF) as u8);
@@ -357,6 +357,7 @@ impl Script {
     /// Write the assembly decoding of the script bytes to the formatter.
     pub fn bytes_to_asm_fmt(script: &[u8], f: &mut dyn fmt::Write) -> fmt::Result {
         let mut index = 0;
+        let mut first = true;
         while index < script.len() {
             let opcode = opcodes::All::from(script[index]);
             index += 1;
@@ -370,7 +371,7 @@ impl Script {
                             f.write_str("<unexpected end>")?;
                             break;
                         }
-                        match read_uint(&script[index..], 1) {
+                        match read_uint(&script[index..], push_opc.data_size_bytes()) {
                             Ok(n) => {
                                 index += push_opc.data_size_bytes();
                                 n
@@ -385,9 +386,10 @@ impl Script {
                 }
             };
 
-            if index > 1 {
+            if !first {
                 f.write_str(" ")?;
             }
+            first = false;
             // Write the opcode
             if opcode == opcodes::all::OP_PUSHBYTES_0 {
                 f.write_str("OP_0")?;
@@ -1073,5 +1075,49 @@ mod test {
             let y = read_scriptint(&build_scriptint(x as i64));
             prop_assert_eq!(Ok(x as i64), y);
         }
+    }
+
+    #[test]
+    fn build_scriptint_i64_min() {
+        let encoded = build_scriptint(i64::MIN);
+        assert_eq!(encoded, vec![0, 0, 0, 0, 0, 0, 0, 0x80, 0x80]);
+        assert_eq!(
+            read_scriptint_size(&encoded, 8),
+            Err(Error::NumericOverflow)
+        );
+        assert_eq!(
+            build_scriptint(i64::MIN + 1),
+            vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+        );
+        assert_eq!(
+            read_scriptint_size(&build_scriptint(i64::MIN + 1), 8),
+            Ok(i64::MIN + 1)
+        );
+    }
+
+    #[test]
+    fn bytes_to_asm_pushdata2_and_pushdata4() {
+        let payload = vec![0xaa; 260];
+        let s2 = Builder::new()
+            .push_slice(&payload)
+            .push_opcode(opcodes::all::OP_NOP)
+            .into_script();
+        assert_eq!(
+            s2.asm(),
+            format!("OP_PUSHDATA2 {} OP_NOP", hex::encode(&payload))
+        );
+
+        let raw_pushdata4 = vec![
+            opcodes::all::OP_PUSHDATA4.into_u8(),
+            0x02,
+            0x00,
+            0x00,
+            0x00,
+            0xbb,
+            0xcc,
+            opcodes::all::OP_NOP.into_u8(),
+        ];
+        let s4 = Script::from(raw_pushdata4);
+        assert_eq!(s4.asm(), "OP_PUSHDATA4 bbcc OP_NOP");
     }
 }

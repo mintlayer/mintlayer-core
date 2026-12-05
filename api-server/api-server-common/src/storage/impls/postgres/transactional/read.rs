@@ -104,10 +104,11 @@ impl ApiServerStorageRead for ApiServerPostgresTransactionalRo<'_> {
     async fn get_address_transactions(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<Id<common::chain::Transaction>>, ApiServerStorageError> {
         let conn =
             QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
-        let res = conn.get_address_transactions(address).await?;
+        let res = conn.get_address_transactions(address, max_rows).await?;
 
         Ok(res)
     }
@@ -242,10 +243,11 @@ impl ApiServerStorageRead for ApiServerPostgresTransactionalRo<'_> {
     async fn get_pool_delegations(
         &self,
         pool_id: PoolId,
+        max_rows: u32,
     ) -> Result<BTreeMap<DelegationId, Delegation>, ApiServerStorageError> {
         let mut conn =
             QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
-        let res = conn.get_pool_delegation_shares(pool_id, &self.chain_config).await?;
+        let res = conn.get_pool_delegation_shares(pool_id, max_rows, &self.chain_config).await?;
 
         Ok(res)
     }
@@ -426,10 +428,11 @@ impl ApiServerStorageRead for ApiServerPostgresTransactionalRo<'_> {
     async fn get_address_available_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
         let mut conn =
             QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
-        let res = conn.get_address_available_utxos(address).await?;
+        let res = conn.get_address_available_utxos(address, max_rows).await?;
 
         Ok(res)
     }
@@ -437,10 +440,11 @@ impl ApiServerStorageRead for ApiServerPostgresTransactionalRo<'_> {
     async fn get_address_all_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError> {
         let conn =
             QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
-        let res = conn.get_address_all_utxos(address).await?;
+        let res = conn.get_address_all_utxos(address, max_rows).await?;
 
         Ok(res)
     }
@@ -460,10 +464,11 @@ impl ApiServerStorageRead for ApiServerPostgresTransactionalRo<'_> {
     async fn get_delegations_from_address(
         &self,
         address: &Destination,
+        max_rows: u32,
     ) -> Result<Vec<(DelegationId, Delegation)>, ApiServerStorageError> {
         let mut conn =
             QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
-        let res = conn.get_delegations_from_address(address, &self.chain_config).await?;
+        let res = conn.get_delegations_from_address(address, max_rows, &self.chain_config).await?;
 
         Ok(res)
     }
@@ -486,6 +491,20 @@ impl ApiServerStorageRead for ApiServerPostgresTransactionalRo<'_> {
         let conn =
             QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
         let res = conn.get_fungible_token_issuance(token_id).await?;
+
+        Ok(res)
+    }
+
+    async fn get_fungible_token_issuance_at_or_below_height(
+        &self,
+        token_id: TokenId,
+        block_height: BlockHeight,
+    ) -> Result<Option<FungibleTokenData>, ApiServerStorageError> {
+        let conn =
+            QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
+        let res = conn
+            .get_fungible_token_issuance_at_or_below_height(token_id, Some(block_height))
+            .await?;
 
         Ok(res)
     }
@@ -564,6 +583,20 @@ impl ApiServerStorageRead for ApiServerPostgresTransactionalRo<'_> {
         let conn =
             QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
         let res = conn.get_order(order_id, &self.chain_config).await?;
+
+        Ok(res)
+    }
+
+    async fn get_order_at_or_below_height(
+        &self,
+        order_id: OrderId,
+        block_height: BlockHeight,
+    ) -> Result<Option<Order>, ApiServerStorageError> {
+        let conn =
+            QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
+        let res = conn
+            .get_order_at_or_below_height(order_id, Some(block_height), &self.chain_config)
+            .await?;
 
         Ok(res)
     }

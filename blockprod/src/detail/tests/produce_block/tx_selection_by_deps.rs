@@ -1328,7 +1328,8 @@ async fn assert_fees(
     let mut tx_verifier = mempool::tx_verifier::create(
         Arc::clone(&blockprod_setup.chain_config),
         blockprod_setup.chainstate.clone(),
-    );
+    )
+    .unwrap();
 
     let best_block_index = blockprod_setup
         .chainstate

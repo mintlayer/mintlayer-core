@@ -531,6 +531,14 @@ where
 
         // Set with owning block
         {
+            // The transaction reads only serve the transactions owned by a
+            // main-chain block, so the owning block must be connected first.
+            let owning_block_info = db_tx.get_block(owning_block1).await.unwrap().unwrap();
+            db_tx
+                .set_mainchain_block(owning_block1, BlockHeight::new(1), &owning_block_info.block)
+                .await
+                .unwrap();
+
             let tx_info = TransactionInfo {
                 tx: tx1.clone(),
                 additional_info: TxAdditionalInfo {
@@ -645,7 +653,7 @@ where
         let bob_address =
             Address::<Destination>::new(&chain_config, bob_destination.clone()).unwrap();
 
-        let tx = db_tx.get_address_available_utxos(bob_address.as_str()).await.unwrap();
+        let tx = db_tx.get_address_available_utxos(bob_address.as_str(), u32::MAX).await.unwrap();
         assert!(tx.is_empty());
 
         drop(db_tx);
@@ -846,7 +854,7 @@ where
                 .unwrap();
 
             // should return only the locked utxo as the other one is spent
-            let utxos = db_tx.get_address_all_utxos(bob_address.as_str()).await.unwrap();
+            let utxos = db_tx.get_address_all_utxos(bob_address.as_str(), u32::MAX).await.unwrap();
             assert_eq!(utxos.len(), 1);
             assert_eq!(utxos.iter().find(|utxo| utxo.0 == outpoint), None,);
             assert_eq!(
@@ -867,7 +875,8 @@ where
                 .await
                 .unwrap();
 
-            let bob_utxos = db_tx.get_address_available_utxos(bob_address.as_str()).await.unwrap();
+            let bob_utxos =
+                db_tx.get_address_available_utxos(bob_address.as_str(), u32::MAX).await.unwrap();
             assert_eq!(
                 bob_utxos,
                 vec![(
@@ -901,7 +910,8 @@ where
                 .await
                 .unwrap();
 
-            let bob_utxos = db_tx.get_address_available_utxos(bob_address.as_str()).await.unwrap();
+            let bob_utxos =
+                db_tx.get_address_available_utxos(bob_address.as_str(), u32::MAX).await.unwrap();
             let mut expected_utxos = BTreeMap::from_iter([
                 (outpoint, UtxoWithExtraInfo::new(output, None)),
                 (
@@ -924,7 +934,8 @@ where
                 .await
                 .unwrap();
 
-            let bob_utxos = db_tx.get_address_available_utxos(bob_address.as_str()).await.unwrap();
+            let bob_utxos =
+                db_tx.get_address_available_utxos(bob_address.as_str(), u32::MAX).await.unwrap();
             assert_eq!(bob_utxos.len(), 1);
 
             for (outpoint, output) in bob_utxos {
@@ -1382,12 +1393,12 @@ where
             let delegation = db_tx.get_delegation(random_delegation_id).await.unwrap().unwrap();
             assert_eq!(delegation, random_delegation);
 
-            let delegations = db_tx.get_pool_delegations(random_pool_id).await.unwrap();
+            let delegations = db_tx.get_pool_delegations(random_pool_id, u32::MAX).await.unwrap();
             assert_eq!(delegations.len(), 1);
             assert_eq!(delegations.values().last().unwrap(), &random_delegation);
 
             let mut delegations = db_tx
-                .get_delegations_from_address(random_delegation.spend_destination())
+                .get_delegations_from_address(random_delegation.spend_destination(), u32::MAX)
                 .await
                 .unwrap();
             delegations.sort_by_key(|(id, _)| *id);
@@ -1424,12 +1435,12 @@ where
             let delegation = db_tx.get_delegation(random_delegation_id).await.unwrap().unwrap();
             assert_eq!(delegation, random_delegation_new);
 
-            let delegations = db_tx.get_pool_delegations(random_pool_id).await.unwrap();
+            let delegations = db_tx.get_pool_delegations(random_pool_id, u32::MAX).await.unwrap();
             assert_eq!(delegations.len(), 1);
             assert_eq!(delegations.values().last().unwrap(), &random_delegation_new);
 
             let mut delegations = db_tx
-                .get_delegations_from_address(random_delegation.spend_destination())
+                .get_delegations_from_address(random_delegation.spend_destination(), u32::MAX)
                 .await
                 .unwrap();
             delegations.sort_by_key(|(id, _)| *id);
@@ -1447,12 +1458,12 @@ where
             let delegation = db_tx.get_delegation(random_delegation_id).await.unwrap().unwrap();
             assert_eq!(delegation, random_delegation);
 
-            let delegations = db_tx.get_pool_delegations(random_pool_id).await.unwrap();
+            let delegations = db_tx.get_pool_delegations(random_pool_id, u32::MAX).await.unwrap();
             assert_eq!(delegations.len(), 1);
             assert_eq!(delegations.values().last().unwrap(), &random_delegation);
 
             let mut delegations = db_tx
-                .get_delegations_from_address(random_delegation.spend_destination())
+                .get_delegations_from_address(random_delegation.spend_destination(), u32::MAX)
                 .await
                 .unwrap();
             delegations.sort_by_key(|(id, _)| *id);
@@ -1514,8 +1525,11 @@ where
         assert_eq!(returned_nft.nft, nft);
         assert_eq!(returned_nft.owner.unwrap(), random_owner);
 
-        // Spend the nft
-        let address = Address::new(&chain_config, random_owner).unwrap();
+        // Balance writes must not derive the owner: the scan tracks it only
+        // through set_nft_token_owner (the aggregated balance flush has no
+        // per-transaction order, so deriving the owner from it served the
+        // wrong address on same-block transfers).
+        let address = Address::new(&chain_config, random_owner.clone()).unwrap();
         db_tx
             .set_address_balance_at_height(
                 &address,
@@ -1529,13 +1543,25 @@ where
         let returned_nft = db_tx.get_nft_token_issuance(random_token_id).await.unwrap().unwrap();
 
         assert_eq!(returned_nft.nft, nft);
-        // now owner is None
-        assert_eq!(returned_nft.owner, None);
+        assert_eq!(&returned_nft.owner.unwrap(), address.as_object());
+
+        // The same for the locked-balance writer.
+        db_tx
+            .set_address_locked_balance_at_height(
+                &address,
+                Amount::from_atoms(1),
+                CoinOrTokenId::TokenId(random_token_id),
+                block_height.next_height(),
+            )
+            .await
+            .unwrap();
+        let returned_nft = db_tx.get_nft_token_issuance(random_token_id).await.unwrap().unwrap();
+        assert_eq!(&returned_nft.owner.unwrap(), address.as_object());
 
         // Send the nft to a new owner
         let (_, pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
         let random_owner2 = Destination::PublicKeyHash(PublicKeyHash::from(&pk));
-        let address2 = Address::new(&chain_config, random_owner2).unwrap();
+        let address2 = Address::new(&chain_config, random_owner2.clone()).unwrap();
         db_tx
             .set_address_balance_at_height(
                 &address2,
@@ -1553,11 +1579,44 @@ where
         assert_eq!(balance.1.amount, Amount::from_atoms(1));
         assert_eq!(balance.1.decimals, 0);
 
+        // The owner still changes only through set_nft_token_owner.
         let returned_nft = db_tx.get_nft_token_issuance(random_token_id).await.unwrap().unwrap();
+        assert_eq!(&returned_nft.owner.unwrap(), address.as_object());
 
+        // A spent NFT (no owner) is recorded with None, keeping the issuance
+        // payload.
+        db_tx
+            .set_nft_token_owner(random_token_id, block_height.next_height(), None)
+            .await
+            .unwrap();
+        let returned_nft = db_tx.get_nft_token_issuance(random_token_id).await.unwrap().unwrap();
         assert_eq!(returned_nft.nft, nft);
-        // now owner is the new owner
+        assert_eq!(returned_nft.owner, None);
+
+        // A same-height rewrite overwrites the owner (the scan processes
+        // transaction outputs in order within a block).
+        db_tx
+            .set_nft_token_owner(
+                random_token_id,
+                block_height.next_height(),
+                Some(&random_owner2),
+            )
+            .await
+            .unwrap();
+        let returned_nft = db_tx.get_nft_token_issuance(random_token_id).await.unwrap().unwrap();
         assert_eq!(&returned_nft.owner.unwrap(), address2.as_object());
+
+        // An owner write for an unknown token id is ignored.
+        let unknown_token_id = TokenId::random_using(&mut rng);
+        db_tx
+            .set_nft_token_owner(
+                unknown_token_id,
+                block_height.next_height(),
+                Some(&random_owner2),
+            )
+            .await
+            .unwrap();
+        assert!(db_tx.get_nft_token_issuance(unknown_token_id).await.unwrap().is_none());
 
         // delete the latest block height
         db_tx.del_nft_issuance_above_height(block_height).await.unwrap();
@@ -1625,13 +1684,59 @@ where
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0], random_token_id);
 
+        let (_, pk2) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+        let random_destination2 = Destination::PublicKeyHash(PublicKeyHash::from(&pk2));
+
+        // A same-height token state rewrite (two token commands for the same
+        // token in one block, e.g. a state write followed by an authority
+        // change) hits the (token_id, block_height) upsert conflict path; the
+        // denormalized authority column must follow the rewritten payload,
+        // otherwise the by-authority listing keeps serving the old authority.
+        let same_height_authority_change = token_data
+            .clone()
+            .change_authority(random_destination2.clone(), token_data.next_nonce)
+            .unwrap();
+        db_tx
+            .set_fungible_token_data(
+                random_token_id,
+                block_height,
+                same_height_authority_change.clone(),
+            )
+            .await
+            .unwrap();
+
+        let returned_token =
+            db_tx.get_fungible_token_issuance(random_token_id).await.unwrap().unwrap();
+        assert_eq!(returned_token, same_height_authority_change);
+
+        let tokens = db_tx
+            .get_fungible_tokens_by_authority(random_destination.clone())
+            .await
+            .unwrap();
+        assert!(tokens.is_empty());
+        let tokens = db_tx
+            .get_fungible_tokens_by_authority(random_destination2.clone())
+            .await
+            .unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0], random_token_id);
+
+        // restore the original authority at the same height for the rest of
+        // the section
+        db_tx
+            .set_fungible_token_data(random_token_id, block_height, token_data.clone())
+            .await
+            .unwrap();
+
         let locked_token_data = token_data
             .clone()
             .mint_tokens(
                 Amount::from_atoms(rng.random_range(1..1000)),
                 token_data.next_nonce,
             )
-            .lock(token_data.next_nonce.increment().unwrap());
+            .unwrap()
+            .lock(token_data.next_nonce.increment().unwrap())
+            .unwrap();
 
         db_tx
             .set_fungible_token_data(
@@ -1670,7 +1775,8 @@ where
         let random_destination2 = Destination::PublicKeyHash(PublicKeyHash::from(&pk2));
         let token_change_authority = locked_token_data
             .clone()
-            .change_authority(random_destination2.clone(), locked_token_data.next_nonce);
+            .change_authority(random_destination2.clone(), locked_token_data.next_nonce)
+            .unwrap();
 
         db_tx
             .set_fungible_token_data(
@@ -1912,12 +2018,8 @@ where
 
         let random_token_id = TokenId::random_using(&mut rng);
         let random_coin_or_token_id = CoinOrTokenId::TokenId(random_token_id);
-        let random_statistic = match rng.random_range(0..4) {
-            0 => CoinOrTokenStatistic::CirculatingSupply,
-            1 => CoinOrTokenStatistic::Staked,
-            2 => CoinOrTokenStatistic::Burned,
-            _ => CoinOrTokenStatistic::Preminted,
-        };
+        let random_statistic = CoinOrTokenStatistic::VARIANTS
+            [rng.random_range(0..CoinOrTokenStatistic::VARIANTS.len())];
 
         let amount = db_tx.get_statistic(random_statistic, random_coin_or_token_id).await.unwrap();
         assert!(amount.is_none());
@@ -2099,7 +2201,8 @@ async fn orders<'a, S: for<'b> Transactional<'b>>(rng: &mut impl CryptoRng, stor
     );
 
     // Fill one order
-    let order2_filled = order2.clone().fill(&chain_config, block_height, Amount::from_atoms(1));
+    let order2_filled =
+        order2.clone().fill(&chain_config, block_height, Amount::from_atoms(1)).unwrap();
     db_tx
         .set_order_at_height(order2_id, &order2_filled, block_height.next_height())
         .await
@@ -2173,7 +2276,7 @@ async fn orders<'a, S: for<'b> Transactional<'b>>(rng: &mut impl CryptoRng, stor
     );
 
     // Freeze an order
-    let order1_frozen = order1.clone().freeze();
+    let order1_frozen = order1.clone().freeze().unwrap();
     db_tx
         .set_order_at_height(order1_id, &order1_frozen, block_height.next_height())
         .await
@@ -2460,7 +2563,281 @@ where
     Ok(())
 }
 
+/// Point-in-time reads: connecting a block at height h must observe order and
+/// fungible token issuance state as of h, never rows written by higher blocks.
+async fn point_in_time_order_and_token_reads<S, Fut, F>(
+    storage_maker: Arc<F>,
+    seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(seed_maker());
+
+    let mut storage = storage_maker().await;
+    let mut db_tx = storage.transaction_rw().await.unwrap();
+    let chain_config = create_unit_test_config();
+    db_tx.reinitialize_storage(&chain_config).await.unwrap();
+
+    let (h5, h10, h15, h20, h30) = (
+        BlockHeight::new(5),
+        BlockHeight::new(10),
+        BlockHeight::new(15),
+        BlockHeight::new(20),
+        BlockHeight::new(30),
+    );
+
+    // token issuance rows across heights: the supply is minted at h30
+    let token_id = TokenId::random_using(&mut rng);
+    let (_, pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let token_at_h10 = FungibleTokenData {
+        token_ticker: "XXXX".as_bytes().to_vec(),
+        number_of_decimals: 18,
+        metadata_uri: "http://uri".as_bytes().to_vec(),
+        circulating_supply: Amount::ZERO,
+        total_supply: TokenTotalSupply::Unlimited,
+        is_locked: false,
+        frozen: IsTokenFrozen::No(IsTokenFreezable::Yes),
+        authority: Destination::PublicKeyHash(PublicKeyHash::from(&pk)),
+        next_nonce: AccountNonce::new(0),
+    };
+    let token_at_h30 = token_at_h10
+        .clone()
+        .mint_tokens(Amount::from_atoms(500), token_at_h10.next_nonce)
+        .unwrap();
+    db_tx
+        .set_fungible_token_issuance(token_id, h10, token_at_h10.clone())
+        .await
+        .unwrap();
+    db_tx
+        .set_fungible_token_data(token_id, h30, token_at_h30.clone())
+        .await
+        .unwrap();
+
+    // token issuance is read as of the requested height
+    assert_eq!(
+        db_tx
+            .get_fungible_token_issuance_at_or_below_height(token_id, h5)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db_tx
+            .get_fungible_token_issuance_at_or_below_height(token_id, h15)
+            .await
+            .unwrap(),
+        Some(token_at_h10.clone())
+    );
+    assert_eq!(
+        db_tx
+            .get_fungible_token_issuance_at_or_below_height(token_id, h30)
+            .await
+            .unwrap(),
+        Some(token_at_h30.clone())
+    );
+
+    // order rows across heights: the order is partially filled at h30
+    let (order_id, order_at_h10) = random_order(
+        &mut rng,
+        h10,
+        CoinOrTokenId::Coin,
+        CoinOrTokenId::TokenId(token_id),
+    );
+    let order_at_h30 =
+        order_at_h10.clone().fill(&chain_config, h30, Amount::from_atoms(1)).unwrap();
+    db_tx.set_order_at_height(order_id, &order_at_h10, h10).await.unwrap();
+    db_tx.set_order_at_height(order_id, &order_at_h30, h30).await.unwrap();
+
+    // order state is read as of the requested height
+    assert_eq!(
+        db_tx.get_order_at_or_below_height(order_id, h5).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        db_tx.get_order_at_or_below_height(order_id, h15).await.unwrap(),
+        Some(order_at_h10.clone())
+    );
+    assert_eq!(
+        db_tx.get_order_at_or_below_height(order_id, h30).await.unwrap(),
+        Some(order_at_h30.clone())
+    );
+
+    // the rollback of rows above h20 is observed by the bounded reads
+    db_tx.del_orders_above_height(h20).await.unwrap();
+    db_tx.del_token_issuance_above_height(h20).await.unwrap();
+    assert_eq!(
+        db_tx.get_order_at_or_below_height(order_id, h30).await.unwrap(),
+        Some(order_at_h10.clone())
+    );
+    assert_eq!(
+        db_tx
+            .get_fungible_token_issuance_at_or_below_height(token_id, h30)
+            .await
+            .unwrap(),
+        Some(token_at_h10)
+    );
+
+    db_tx.commit().await.unwrap();
+    Ok(())
+}
+
 /// Holders of an asset: the top address amounts with keyset (cursor) pagination.
+/// The stored rows must keep the reconciliation identity: the open-order
+/// bucket must attribute exactly the stored order's locked value (the
+/// remaining give balance plus the accumulated ask payments of the fills,
+/// `accumulated_ask`). Returns the stored order for the caller's follow-up
+/// assertions.
+async fn assert_open_order_identity<T: ApiServerStorageRead>(
+    db_tx: &T,
+    order_id: OrderId,
+    accumulated_ask: Amount,
+) -> Order {
+    let order = db_tx.get_order(order_id).await.unwrap().expect("order row missing");
+    assert_eq!(
+        db_tx
+            .get_statistic(CoinOrTokenStatistic::OpenOrder, order.give_currency)
+            .await
+            .unwrap()
+            .unwrap_or(Amount::ZERO),
+        order.give_balance
+    );
+    assert_eq!(
+        db_tx
+            .get_statistic(CoinOrTokenStatistic::OpenOrder, order.ask_currency)
+            .await
+            .unwrap()
+            .unwrap_or(Amount::ZERO),
+        accumulated_ask
+    );
+    order
+}
+
+/// The order rows and the open-order statistic rows must mirror each other
+/// through the order lifecycle (creation, fill, conclusion) and roll back
+/// together above the reorg cut, so the storage keeps the reconciliation
+/// identity (the open-order bucket holds exactly the locked value of the
+/// stored orders) exact in both directions.
+async fn open_order_statistic_reconciles_and_rolls_back<S, Fut, F>(
+    storage_maker: Arc<F>,
+    seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(seed_maker());
+
+    let mut storage = storage_maker().await;
+    let mut db_tx = storage.transaction_rw().await.unwrap();
+    let chain_config = create_unit_test_config();
+    db_tx.reinitialize_storage(&chain_config).await.unwrap();
+
+    let (h10, h20, h30) = (
+        BlockHeight::new(10),
+        BlockHeight::new(20),
+        BlockHeight::new(30),
+    );
+    let token_id = TokenId::random_using(&mut rng);
+
+    // the order gives tokens for coins, so both statistic dimensions move
+    let (order_id, order_created) = random_order(
+        &mut rng,
+        h10,
+        CoinOrTokenId::Coin,
+        CoinOrTokenId::TokenId(token_id),
+    );
+    let fill_amount = (order_created.initially_asked / 2).unwrap();
+    let order_filled = order_created.clone().fill(&chain_config, h20, fill_amount).unwrap();
+    let order_concluded = order_filled.clone().conclude().unwrap();
+
+    // creation: the give amount is credited to the open-order bucket
+    db_tx.set_order_at_height(order_id, &order_created, h10).await.unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_created.give_currency,
+            h10,
+            order_created.give_balance,
+        )
+        .await
+        .unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_created.ask_currency,
+            h10,
+            Amount::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_open_order_identity(&db_tx, order_id, Amount::ZERO).await;
+
+    // fill: the give payout leaves the bucket and the taker's ask payment is
+    // locked in it until the conclusion
+    db_tx.set_order_at_height(order_id, &order_filled, h20).await.unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_filled.give_currency,
+            h20,
+            order_filled.give_balance,
+        )
+        .await
+        .unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_filled.ask_currency,
+            h20,
+            fill_amount,
+        )
+        .await
+        .unwrap();
+    assert_open_order_identity(&db_tx, order_id, fill_amount).await;
+
+    // conclusion: both balances are released
+    db_tx.set_order_at_height(order_id, &order_concluded, h30).await.unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_concluded.give_currency,
+            h30,
+            Amount::ZERO,
+        )
+        .await
+        .unwrap();
+    db_tx
+        .set_statistic(
+            CoinOrTokenStatistic::OpenOrder,
+            order_concluded.ask_currency,
+            h30,
+            Amount::ZERO,
+        )
+        .await
+        .unwrap();
+    let concluded = assert_open_order_identity(&db_tx, order_id, Amount::ZERO).await;
+    assert_eq!(concluded, order_concluded);
+
+    // the reorg cuts: the order rows and the statistic rows roll back above
+    // the same height, restoring the previous lifecycle states exactly
+    db_tx.del_orders_above_height(h20).await.unwrap();
+    db_tx.del_statistics_above_height(h20).await.unwrap();
+    let filled = assert_open_order_identity(&db_tx, order_id, fill_amount).await;
+    assert_eq!(filled, order_filled);
+
+    db_tx.del_orders_above_height(h10).await.unwrap();
+    db_tx.del_statistics_above_height(h10).await.unwrap();
+    let created = assert_open_order_identity(&db_tx, order_id, Amount::ZERO).await;
+    assert_eq!(created, order_created);
+
+    db_tx.commit().await.unwrap();
+    Ok(())
+}
+
 async fn top_address_amounts<S, Fut, F>(
     storage_maker: Arc<F>,
     seed_maker: Box<dyn Fn() -> Seed + Send>,
@@ -2776,8 +3153,12 @@ where
 
     // a fully filled (concluded) order is no longer part of the book
     let block_height = BlockHeight::new(100);
-    let order1_concluded =
-        order1.clone().fill(&chain_config, block_height, order1.ask_balance).conclude();
+    let order1_concluded = order1
+        .clone()
+        .fill(&chain_config, block_height, order1.ask_balance)
+        .unwrap()
+        .conclude()
+        .unwrap();
     db_tx
         .set_order_at_height(order1_id, &order1_concluded, block_height.next_height())
         .await
@@ -2796,7 +3177,7 @@ where
     assert!(!has_more);
 
     // a frozen order is not part of the book either
-    let order2_frozen = order2.clone().freeze();
+    let order2_frozen = order2.clone().freeze().unwrap();
     db_tx
         .set_order_at_height(order2_id, &order2_frozen, block_height.next_height())
         .await
@@ -2821,7 +3202,331 @@ where
     assert!(entries.windows(2).all(|pair| pair[0].0 >= pair[1].0));
     assert!(!has_more);
 
+    // REGRESSION GUARD (mixed magnitudes): balances whose TEXT representation
+    // orders differently from their numeric value. The Postgres select casts
+    // the balances to text; a bare name in ORDER BY resolves to the OUTPUT
+    // column first, so an unaliased `ask_balance::text` makes
+    // `ORDER BY ask_balance DESC` sort by the text of the atoms ('99' above
+    // '100' and above '1000000000000000000'), returning a lexicographic book
+    // instead of the numeric balance order both backends must honor — and,
+    // once the cap truncates the book, deciding which live orders are
+    // omitted. 10^18 must rank above 100, which must rank above 99.
+    let mixed_give = Amount::from_atoms(1000);
+    let mixed_orders = [
+        (BlockHeight::new(201), Amount::from_atoms(99)),
+        (BlockHeight::new(202), Amount::from_atoms(100)),
+        (
+            BlockHeight::new(203),
+            Amount::from_atoms(10_000_000_000_000_000_000),
+        ),
+    ];
+    for (creation_height, ask_amount) in mixed_orders {
+        let (order_id, order) = order_with_balances(
+            &mut rng,
+            creation_height,
+            CoinOrTokenId::Coin,
+            CoinOrTokenId::TokenId(token2),
+            ask_amount,
+            mixed_give,
+        );
+        db_tx.set_order_at_height(order_id, &order, creation_height).await.unwrap();
+    }
+    let (mixed_entries, has_more) = db_tx
+        .get_order_book_entries(CoinOrTokenId::Coin, CoinOrTokenId::TokenId(token2))
+        .await
+        .unwrap();
+    assert_eq!(
+        mixed_entries,
+        vec![
+            (Amount::from_atoms(10_000_000_000_000_000_000), mixed_give),
+            (Amount::from_atoms(100), mixed_give),
+            (Amount::from_atoms(99), mixed_give),
+        ]
+    );
+    assert!(!has_more);
+
     db_tx.commit().await.unwrap();
+    Ok(())
+}
+
+/// The unpaginated listing reads honor `max_rows`: the storage layer itself caps
+/// the result, so one read cannot make the backend materialize and transfer the
+/// complete history of an address or pool (the cost the unpaginated HTTP
+/// listings would otherwise pay per request), while a read whose budget is above
+/// the stored row count is returned whole.
+pub async fn unpaginated_listing_reads_are_row_capped<S, Fut, F>(
+    storage_maker: Arc<F>,
+    seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    const MAX_ROWS: u32 = 5;
+    const ROWS: u32 = 7;
+
+    let mut rng = make_seedable_rng(seed_maker());
+
+    let mut storage = storage_maker().await;
+    let mut db_tx = storage.transaction_rw().await.unwrap();
+    let chain_config = create_unit_test_config();
+    db_tx.reinitialize_storage(&chain_config).await.unwrap();
+
+    let (_, pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let destination = Destination::PublicKey(pk);
+    let address = Address::<Destination>::new(&chain_config, destination.clone()).unwrap();
+
+    // ROWS transactions of one address, one per height; the per-height ids are
+    // kept so the capped history read below can be pinned to the newest heights
+    let mut transaction_id_by_height = BTreeMap::new();
+    for height in 1..=ROWS {
+        let transaction_id = Id::<Transaction>::random_using(&mut rng);
+        let mut transaction_ids = BTreeSet::new();
+        transaction_ids.insert(transaction_id);
+        db_tx
+            .set_address_transactions_at_height(
+                address.as_str(),
+                transaction_ids,
+                BlockHeight::new(height as u64),
+            )
+            .await
+            .unwrap();
+        transaction_id_by_height.insert(BlockHeight::new(height as u64), transaction_id);
+    }
+
+    // ROWS spendable UTXOs of the address
+    for index in 0..ROWS {
+        let outpoint = UtxoOutPoint::new(
+            OutPointSourceId::Transaction(Id::<Transaction>::random_using(&mut rng)),
+            index,
+        );
+        let output = TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(1000)),
+            destination.clone(),
+        );
+        db_tx
+            .set_utxo_at_height(
+                outpoint,
+                Utxo::new(output, None, None),
+                &[address.as_str()],
+                BlockHeight::new(1),
+            )
+            .await
+            .unwrap();
+    }
+
+    // ROWS delegations with the address as the spend destination, all in one pool
+    let pool_id = PoolId::random_using(&mut rng);
+    let mut delegation_ids = BTreeSet::new();
+    while delegation_ids.len() < ROWS as usize {
+        delegation_ids.insert(DelegationId::random_using(&mut rng));
+    }
+    for delegation_id in &delegation_ids {
+        let delegation = Delegation::new(
+            BlockHeight::new(1),
+            destination.clone(),
+            pool_id,
+            Amount::from_atoms(1000),
+            AccountNonce::new(1),
+        );
+        db_tx
+            .set_delegation_at_height(*delegation_id, &delegation, BlockHeight::new(1))
+            .await
+            .unwrap();
+    }
+
+    // each capped read returns at most `max_rows` rows
+    let history = db_tx.get_address_transactions(address.as_str(), MAX_ROWS).await.unwrap();
+    assert_eq!(history.len() as u32, MAX_ROWS);
+    // the retained history rows are the newest ones, newest blocks first, on
+    // both backends (here heights 3..=7)
+    let expected_heights: Vec<BlockHeight> = ((ROWS - MAX_ROWS + 1)..=ROWS)
+        .rev()
+        .map(|height| BlockHeight::new(height as u64))
+        .collect();
+    let history_heights: Vec<BlockHeight> = history
+        .iter()
+        .map(|transaction_id| {
+            transaction_id_by_height
+                .iter()
+                .find(|(_, id)| *id == transaction_id)
+                .map(|(height, _)| *height)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(history_heights, expected_heights);
+    let utxos = db_tx.get_address_available_utxos(address.as_str(), MAX_ROWS).await.unwrap();
+    assert_eq!(utxos.len() as u32, MAX_ROWS);
+    let all_utxos = db_tx.get_address_all_utxos(address.as_str(), MAX_ROWS).await.unwrap();
+    assert_eq!(all_utxos.len() as u32, MAX_ROWS);
+    let delegations = db_tx.get_delegations_from_address(&destination, MAX_ROWS).await.unwrap();
+    assert_eq!(delegations.len() as u32, MAX_ROWS);
+    let pool_delegations = db_tx.get_pool_delegations(pool_id, MAX_ROWS).await.unwrap();
+    assert_eq!(pool_delegations.len() as u32, MAX_ROWS);
+
+    // a read whose budget covers the whole listing is not truncated
+    let history = db_tx.get_address_transactions(address.as_str(), ROWS).await.unwrap();
+    assert_eq!(history.len() as u32, ROWS);
+    let pool_delegations = db_tx.get_pool_delegations(pool_id, ROWS).await.unwrap();
+    assert_eq!(pool_delegations.len() as u32, ROWS);
+
+    Ok(())
+}
+
+/// The live and backfill flush paths write one (address, height) row set per
+/// transaction, so several transactions of one block touching the same address
+/// must merge into the stored rows on both backends instead of replacing them,
+/// with the newest-first read order preserved inside the height.
+pub async fn address_transaction_rows_merge_across_calls<S, Fut, F>(
+    storage_maker: Arc<F>,
+    seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(seed_maker());
+
+    let mut storage = storage_maker().await;
+    let mut db_tx = storage.transaction_rw().await.unwrap();
+    let chain_config = create_unit_test_config();
+    db_tx.reinitialize_storage(&chain_config).await.unwrap();
+
+    let address = make_address(&chain_config, &mut rng);
+    let other_address = make_address(&chain_config, &mut rng);
+    let height = BlockHeight::new(7);
+
+    let tx_id1 = Id::<Transaction>::random_using(&mut rng);
+    let tx_id2 = Id::<Transaction>::random_using(&mut rng);
+
+    // Two transactions of one block touching the same address: the flush path
+    // writes one row set per transaction.
+    for transaction_id in [tx_id1, tx_id2] {
+        let mut transaction_ids = BTreeSet::new();
+        transaction_ids.insert(transaction_id);
+        db_tx
+            .set_address_transactions_at_height(address.as_str(), transaction_ids, height)
+            .await
+            .unwrap();
+    }
+
+    // Re-setting an already stored id must not duplicate its row either.
+    let mut repeated = BTreeSet::new();
+    repeated.insert(tx_id1);
+    db_tx
+        .set_address_transactions_at_height(address.as_str(), repeated, height)
+        .await
+        .unwrap();
+
+    // Both transactions are served for the address, newest id first, and the
+    // other address stays untouched.
+    let history = db_tx.get_address_transactions(address.as_str(), u32::MAX).await.unwrap();
+    assert_eq!(history, vec![tx_id1.max(tx_id2), tx_id1.min(tx_id2)]);
+    assert!(
+        db_tx
+            .get_address_transactions(other_address.as_str(), u32::MAX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    db_tx.commit().await.unwrap();
+    Ok(())
+}
+
+/// A read-write transaction dropped without `commit` or `rollback` must leave no
+/// writes behind on either backend: the in-memory backend restores the
+/// pre-transaction state on drop, matching the atomicity of the postgres backend.
+pub async fn dropped_rw_transaction_leaves_no_writes<S, Fut, F>(
+    storage_maker: Arc<F>,
+    seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(seed_maker());
+
+    let mut storage = storage_maker().await;
+    let mut db_tx = storage.transaction_rw().await.unwrap();
+    let chain_config = create_unit_test_config();
+    db_tx.reinitialize_storage(&chain_config).await.unwrap();
+    db_tx.commit().await.unwrap();
+
+    let address = make_address(&chain_config, &mut rng);
+    let statistic = CoinOrTokenStatistic::CirculatingSupply;
+    let amount = Amount::from_atoms(42);
+
+    let transaction_id = Id::<Transaction>::random_using(&mut rng);
+    let mut transaction_ids = BTreeSet::new();
+    transaction_ids.insert(transaction_id);
+
+    // A transaction with several partial writes, dropped without commit or rollback.
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx
+            .set_address_transactions_at_height(
+                address.as_str(),
+                transaction_ids.clone(),
+                BlockHeight::new(1),
+            )
+            .await
+            .unwrap();
+        db_tx
+            .set_statistic(statistic, CoinOrTokenId::Coin, BlockHeight::new(1), amount)
+            .await
+            .unwrap();
+    }
+
+    // Reads see the pre-transaction state.
+    {
+        let db_tx = storage.transaction_ro().await.unwrap();
+        assert!(
+            db_tx
+                .get_address_transactions(address.as_str(), u32::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db_tx.get_statistic(statistic, CoinOrTokenId::Coin).await.unwrap(),
+            None
+        );
+    }
+
+    // The same writes become visible once the transaction that holds them is
+    // committed, proving the rollback is not over-eager.
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx
+            .set_address_transactions_at_height(
+                address.as_str(),
+                transaction_ids.clone(),
+                BlockHeight::new(1),
+            )
+            .await
+            .unwrap();
+        db_tx
+            .set_statistic(statistic, CoinOrTokenId::Coin, BlockHeight::new(1), amount)
+            .await
+            .unwrap();
+        db_tx.commit().await.unwrap();
+    }
+    {
+        let db_tx = storage.transaction_ro().await.unwrap();
+        assert_eq!(
+            db_tx.get_address_transactions(address.as_str(), u32::MAX).await.unwrap(),
+            vec![transaction_id]
+        );
+        assert_eq!(
+            db_tx.get_statistic(statistic, CoinOrTokenId::Coin).await.unwrap(),
+            Some(amount)
+        );
+    }
+
     Ok(())
 }
 
@@ -2865,6 +3570,35 @@ fn random_order(
     let conclude_destination = Destination::PublicKeyHash(PublicKeyHash::from(&pk));
     let give_amount = Amount::from_atoms(rng.random_range(1000..10000));
     let ask_amount = Amount::from_atoms(rng.random_range(1000..10000));
+    let order = Order {
+        creation_block_height: creation_height,
+        conclude_destination,
+        give_currency,
+        initially_given: give_amount,
+        give_balance: give_amount,
+        ask_currency,
+        initially_asked: ask_amount,
+        ask_balance: ask_amount,
+        is_frozen: false,
+        next_nonce: AccountNonce::new(rng.random::<u64>()),
+    };
+    (order_id, order)
+}
+
+/// `random_order` with pinned balances: the mixed-magnitude order-book
+/// regression below needs ask balances whose text order disagrees with their
+/// numeric order, which random four-digit balances cannot produce.
+fn order_with_balances(
+    rng: &mut impl CryptoRng,
+    creation_height: BlockHeight,
+    ask_currency: CoinOrTokenId,
+    give_currency: CoinOrTokenId,
+    ask_amount: Amount,
+    give_amount: Amount,
+) -> (OrderId, Order) {
+    let order_id = OrderId::random_using(rng);
+    let (_, pk) = PrivateKey::new_from_rng(rng, KeyKind::Secp256k1Schnorr);
+    let conclude_destination = Destination::PublicKeyHash(PublicKeyHash::from(&pk));
     let order = Order {
         creation_block_height: creation_height,
         conclude_destination,
@@ -2959,6 +3693,292 @@ where
     Ok(())
 }
 
+/// The expiry lookup must return exactly the locked UTXOs whose latest lock
+/// matches, across re-creations and rollbacks: fresh rows of both lock kinds,
+/// a re-creation with a different lock kind (the reorg path deletes the row
+/// above a height and re-inserts it), and the deletion of that re-created
+/// row. Both backends resolve this lookup through their expiry indexes, so
+/// any index drift shows up as a missing or stale row here.
+pub async fn locked_utxo_expiry_lookups_track_relocks<S, Fut, F>(
+    storage_maker: Arc<F>,
+    _seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    async fn set_locked<T: ApiServerTransactionRw>(
+        db_tx: &mut T,
+        destination: &Destination,
+        address: &Address<Destination>,
+        amount: u128,
+        outpoint: &UtxoOutPoint,
+        lock: UtxoLock,
+        height: BlockHeight,
+    ) {
+        let locked_utxo = LockedUtxo::new(
+            TxOutput::Transfer(
+                OutputValue::Coin(Amount::from_atoms(amount)),
+                destination.clone(),
+            ),
+            None,
+            lock,
+        );
+        db_tx
+            .set_locked_utxo_at_height(outpoint.clone(), locked_utxo, &[address.as_str()], height)
+            .await
+            .unwrap();
+    }
+
+    let mut rng = make_seedable_rng(Seed::from_entropy_and_print("locked_utxo_expiry_lookups"));
+    let chain_config = create_unit_test_config();
+    let (_, alice_pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+    let alice_destination = Destination::PublicKeyHash(PublicKeyHash::from(&alice_pk));
+    let alice_address = Address::<Destination>::new(&chain_config, alice_destination.clone())
+        .expect("Unable to encode destination");
+
+    let mut storage = storage_maker().await;
+
+    {
+        let mut tx = storage.transaction_rw().await.unwrap();
+        tx.reinitialize_storage(&chain_config).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let creation_height = BlockHeight::new(100);
+    let base_time = BlockTimestamp::from_int_seconds(1_000_000);
+
+    let random_outpoint = |rng: &mut _| {
+        UtxoOutPoint::new(
+            OutPointSourceId::Transaction(Id::<Transaction>::random_using(rng)),
+            0,
+        )
+    };
+
+    // The outpoints are stable across the rollbacks below, like the scanner's
+    // reorg path, which re-creates the same row after deleting it.
+    let height_one = random_outpoint(&mut rng);
+    let height_two_a = random_outpoint(&mut rng);
+    let height_two_b = random_outpoint(&mut rng);
+    let time_one = random_outpoint(&mut rng);
+    let time_two = random_outpoint(&mut rng);
+
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+
+        macro_rules! lookup {
+            ($height:expr, $from:expr, $to:expr) => {{
+                db_tx
+                    .get_locked_utxos_until_now($height, ($from, $to))
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|(outpoint, _)| outpoint)
+                    .collect::<BTreeSet<UtxoOutPoint>>()
+            }};
+        }
+
+        let time_at = |seconds| base_time.add_int_seconds(seconds).unwrap();
+
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1001,
+            &height_one,
+            UtxoLock::UntilHeight(BlockHeight::new(101)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1002,
+            &height_two_a,
+            UtxoLock::UntilHeight(BlockHeight::new(102)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1003,
+            &height_two_b,
+            UtxoLock::UntilHeight(BlockHeight::new(102)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1004,
+            &time_one,
+            UtxoLock::UntilTime(time_at(100)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1005,
+            &time_two,
+            UtxoLock::UntilTime(time_at(200)),
+            creation_height,
+        )
+        .await;
+
+        // Fresh rows: each expiry position returns exactly its own rows, at
+        // and around both lock kinds' boundaries.
+        let no_rows = BTreeSet::new();
+        assert_eq!(
+            lookup!(creation_height, base_time, base_time),
+            no_rows,
+            "nothing expires at the creation height/time"
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(101), base_time, base_time),
+            BTreeSet::from_iter([height_one.clone()]),
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(102), base_time, base_time),
+            BTreeSet::from_iter([height_two_a.clone(), height_two_b.clone()]),
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(103), base_time, base_time),
+            no_rows,
+            "the height lookup must not match past its exact expiry height"
+        );
+        assert_eq!(lookup!(creation_height, base_time, time_at(99)), no_rows,);
+        assert_eq!(
+            lookup!(creation_height, base_time, time_at(100)),
+            BTreeSet::from_iter([time_one.clone()]),
+            "the lower time boundary is exclusive"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(100), time_at(200)),
+            BTreeSet::from_iter([time_two.clone()]),
+            "the upper time boundary is inclusive"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(200), time_at(300)),
+            no_rows,
+            "the time lookup must not match past its exact expiry time"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(300), time_at(0)),
+            no_rows,
+            "an inverted time window (the median time past can move backwards) must be empty"
+        );
+
+        // Re-create `height_one` under a time lock after rolling everything
+        // back above the creation height minus one (the reorg path): the
+        // height expiry must stop matching that outpoint and the time expiry
+        // must pick the row up.
+        db_tx
+            .del_locked_utxo_above_height(creation_height.prev_height().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            lookup!(BlockHeight::new(101), base_time, base_time),
+            no_rows,
+            "the rolled-back rows must be gone"
+        );
+
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1006,
+            &height_two_a,
+            UtxoLock::UntilHeight(BlockHeight::new(102)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1007,
+            &height_two_b,
+            UtxoLock::UntilHeight(BlockHeight::new(102)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1008,
+            &time_one,
+            UtxoLock::UntilTime(time_at(100)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1009,
+            &time_two,
+            UtxoLock::UntilTime(time_at(200)),
+            creation_height,
+        )
+        .await;
+        set_locked(
+            &mut db_tx,
+            &alice_destination,
+            &alice_address,
+            1010,
+            &height_one,
+            UtxoLock::UntilTime(time_at(50)),
+            creation_height.next_height(),
+        )
+        .await;
+
+        assert_eq!(
+            lookup!(BlockHeight::new(101), base_time, base_time),
+            no_rows,
+            "the re-created row must no longer expire by height"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(50), time_at(100)),
+            BTreeSet::from_iter([time_one.clone()]),
+            "a lock expiring exactly at the lower bound is not yet expired"
+        );
+        assert_eq!(
+            lookup!(creation_height, time_at(49), time_at(100)),
+            BTreeSet::from_iter([height_one.clone(), time_one.clone()]),
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(102), base_time, base_time),
+            BTreeSet::from_iter([height_two_a.clone(), height_two_b.clone()]),
+        );
+
+        // Deleting the re-created row (a rollback above its creation height)
+        // must remove it from the time expiry again.
+        db_tx.del_locked_utxo_above_height(creation_height).await.unwrap();
+        assert_eq!(
+            lookup!(creation_height, time_at(49), time_at(100)),
+            BTreeSet::from_iter([time_one.clone()]),
+            "the deleted re-creation must stop matching its time expiry"
+        );
+        assert_eq!(
+            lookup!(BlockHeight::new(102), base_time, base_time),
+            BTreeSet::from_iter([height_two_a.clone(), height_two_b.clone()]),
+            "untouched rows must keep matching"
+        );
+
+        db_tx.rollback().await.unwrap();
+    }
+
+    Ok(())
+}
+
 pub fn build_tests<S, Fut, F: Fn() -> Fut + Send + Sync + 'static>(
     storage_maker: Arc<F>,
 ) -> impl Iterator<Item = libtest_mimic::Trial>
@@ -2969,15 +3989,40 @@ where
     vec![
         make_test!(initialization, storage_maker.clone()),
         make_test!(set_get, storage_maker.clone()),
+        make_test!(
+            locked_utxo_expiry_lookups_track_relocks,
+            storage_maker.clone()
+        ),
         make_test!(token_transactions_offset_paging, storage_maker.clone()),
         make_test!(pool_data_keyset, storage_maker.clone()),
         make_test!(
             point_in_time_pool_and_delegation_reads,
             storage_maker.clone()
         ),
+        make_test!(point_in_time_order_and_token_reads, storage_maker.clone()),
+        make_test!(
+            open_order_statistic_reconciles_and_rolls_back,
+            storage_maker.clone()
+        ),
         make_test!(top_address_amounts, storage_maker.clone()),
         make_test!(order_book_entries, storage_maker.clone()),
         make_test!(get_utxos_batch_semantics, storage_maker.clone()),
+        make_test!(
+            unpaginated_listing_reads_are_row_capped,
+            storage_maker.clone()
+        ),
+        make_test!(
+            address_transaction_rows_merge_across_calls,
+            storage_maker.clone()
+        ),
+        make_test!(
+            dropped_rw_transaction_leaves_no_writes,
+            storage_maker.clone()
+        ),
+        make_test!(
+            disconnected_transactions_are_not_served,
+            storage_maker.clone()
+        ),
         make_test!(stream_events_append_and_read, storage_maker),
     ]
     .into_iter()
@@ -3191,6 +4236,308 @@ where
 
         // Empty request is not an error.
         assert!(db_tx.get_utxos(&[]).await.unwrap().is_empty());
+    }
+
+    Ok(())
+}
+
+/// The disconnect cleanup must remove the transactions and the aux data of the
+/// reorged-out blocks, and the transaction reads and listings must serve only
+/// the main-chain rows; proven identically for both backends.
+pub async fn disconnected_transactions_are_not_served<S, Fut, F>(
+    storage_maker: Arc<F>,
+    seed_maker: Box<dyn Fn() -> Seed + Send>,
+) -> Result<(), Failed>
+where
+    S: ApiServerStorage,
+    Fut: Future<Output = S> + Send + 'static,
+    F: Fn() -> Fut,
+{
+    let mut rng = make_seedable_rng(seed_maker());
+    let chain_config = create_unit_test_config();
+    let mut storage = storage_maker().await;
+    {
+        let mut tx = storage.transaction_rw().await.unwrap();
+        tx.reinitialize_storage(&chain_config).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Two connected blocks, each carrying one user transaction: block1 spends
+    // the genesis premine, block2 spends block1's output.
+    let mut tf = TestFramework::builder(&mut rng).build();
+    let genesis_id = chain_config.genesis_block_id();
+
+    let tx1: SignedTransaction = TransactionBuilder::new()
+        .add_input(
+            TxInput::Utxo(UtxoOutPoint::new(
+                OutPointSourceId::BlockReward(genesis_id),
+                0,
+            )),
+            empty_witness(&mut rng),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(1_000)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx1_id = tx1.transaction().get_id();
+    let tx1_info = TransactionInfo {
+        tx: tx1.clone(),
+        additional_info: TxAdditionalInfo {
+            fee: Amount::from_atoms(rng.random_range(0..100)),
+            input_utxos: vec![Some(TxOutput::Transfer(
+                OutputValue::Coin(Amount::from_atoms(10_000)),
+                Destination::AnyoneCanSpend,
+            ))],
+            token_decimals: BTreeMap::new(),
+        },
+    };
+
+    let block1 = tf
+        .make_block_builder()
+        .with_parent(genesis_id)
+        .with_transactions(vec![tx1.clone()])
+        .build(&mut rng);
+    let block1_id = block1.get_id();
+    let block1_height = BlockHeight::new(1);
+    let block1_aux = BlockAuxData::new(block1_id.into(), block1_height, block1.timestamp());
+
+    let tx2: SignedTransaction = TransactionBuilder::new()
+        .add_input(
+            TxInput::Utxo(UtxoOutPoint::new(OutPointSourceId::Transaction(tx1_id), 0)),
+            empty_witness(&mut rng),
+        )
+        .add_output(TxOutput::Transfer(
+            OutputValue::Coin(Amount::from_atoms(900)),
+            Destination::AnyoneCanSpend,
+        ))
+        .build();
+    let tx2_id = tx2.transaction().get_id();
+    let tx2_info = TransactionInfo {
+        tx: tx2.clone(),
+        additional_info: TxAdditionalInfo {
+            fee: Amount::from_atoms(rng.random_range(0..100)),
+            input_utxos: vec![Some(TxOutput::Transfer(
+                OutputValue::Coin(Amount::from_atoms(1_000)),
+                Destination::AnyoneCanSpend,
+            ))],
+            token_decimals: BTreeMap::new(),
+        },
+    };
+
+    let block2 = tf
+        .make_block_builder()
+        .with_parent(block1_id.into())
+        .with_transactions(vec![tx2.clone()])
+        .build(&mut rng);
+    let block2_id = block2.get_id();
+    let block2_height = BlockHeight::new(2);
+    let block2_aux = BlockAuxData::new(block2_id.into(), block2_height, block2.timestamp());
+
+    // Connect both blocks with their transactions and aux data.
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        for (block, block_id, height, aux, tx_info) in [
+            (&block1, block1_id, block1_height, block1_aux, &tx1_info),
+            (&block2, block2_id, block2_height, block2_aux, &tx2_info),
+        ] {
+            db_tx
+                .set_mainchain_block(
+                    block_id,
+                    height,
+                    &BlockWithExtraData {
+                        block: block.clone(),
+                        tx_additional_infos: vec![tx_info.additional_info.clone()],
+                    },
+                )
+                .await
+                .unwrap();
+            db_tx.set_block_aux_data(block_id, &aux).await.unwrap();
+            db_tx
+                .set_transaction(
+                    tx_info.tx.transaction().get_id(),
+                    height.into_int() - 1,
+                    block_id,
+                    tx_info,
+                )
+                .await
+                .unwrap();
+        }
+        db_tx.commit().await.unwrap();
+    }
+
+    // While the blocks are connected, the reads serve both transactions: the
+    // listings list them newest-first, each with its exact aux data and global
+    // index.
+    {
+        let db_tx = storage.transaction_ro().await.unwrap();
+
+        assert_eq!(
+            db_tx.get_transaction(tx1_id).await.unwrap(),
+            Some((block1_id, tx1_info.clone()))
+        );
+        assert_eq!(
+            db_tx.get_transaction(tx2_id).await.unwrap(),
+            Some((block2_id, tx2_info.clone()))
+        );
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx1_id).await.unwrap(),
+            Some((Some(block1_aux), tx1_info.clone()))
+        );
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx2_id).await.unwrap(),
+            Some((Some(block2_aux), tx2_info.clone()))
+        );
+
+        let listing = db_tx.get_transactions_with_block_info(10, 0).await.unwrap();
+        assert_eq!(listing.len(), 2);
+        assert_eq!(listing[0].tx_info.tx.transaction().get_id(), tx2_id);
+        assert_eq!(listing[0].tx_global_index, 1);
+        assert_eq!(listing[0].block_aux, block2_aux);
+        assert_eq!(listing[1].tx_info.tx.transaction().get_id(), tx1_id);
+        assert_eq!(listing[1].tx_global_index, 0);
+        assert_eq!(listing[1].block_aux, block1_aux);
+
+        let listing_before_index = db_tx
+            .get_transactions_with_block_info_before_tx_global_index(10, 2)
+            .await
+            .unwrap();
+        assert_eq!(listing_before_index.len(), 2);
+        assert_eq!(
+            listing_before_index[0].tx_info.tx.transaction().get_id(),
+            tx2_id
+        );
+        assert_eq!(
+            listing_before_index[1].tx_info.tx.transaction().get_id(),
+            tx1_id
+        );
+
+        assert_eq!(
+            db_tx.get_last_transaction_global_index().await.unwrap(),
+            Some(1)
+        );
+    }
+
+    // Disconnect everything above block1, as if block2 was reorged out.
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.del_transactions_above_height(block1_height).await.unwrap();
+        db_tx.del_block_aux_data_above_height(block1_height).await.unwrap();
+        db_tx.del_main_chain_blocks_above_height(block1_height).await.unwrap();
+        db_tx.commit().await.unwrap();
+    }
+
+    {
+        let db_tx = storage.transaction_ro().await.unwrap();
+
+        // The reorged-out transaction is not served anymore.
+        assert_eq!(db_tx.get_transaction(tx2_id).await.unwrap(), None);
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx2_id).await.unwrap(),
+            None
+        );
+
+        // The transaction below the fork height is served as before.
+        assert_eq!(
+            db_tx.get_transaction(tx1_id).await.unwrap(),
+            Some((block1_id, tx1_info.clone()))
+        );
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx1_id).await.unwrap(),
+            Some((Some(block1_aux), tx1_info.clone()))
+        );
+
+        // The listings keep only the transaction below the fork height.
+        let listing = db_tx.get_transactions_with_block_info(10, 0).await.unwrap();
+        assert_eq!(listing.len(), 1);
+        assert_eq!(listing[0].tx_info.tx.transaction().get_id(), tx1_id);
+        assert_eq!(listing[0].tx_global_index, 0);
+        assert_eq!(listing[0].block_aux, block1_aux);
+
+        let listing_before_index = db_tx
+            .get_transactions_with_block_info_before_tx_global_index(10, 2)
+            .await
+            .unwrap();
+        assert_eq!(listing_before_index.len(), 1);
+        assert_eq!(
+            listing_before_index[0].tx_info.tx.transaction().get_id(),
+            tx1_id
+        );
+
+        // The global index counter rolled back together with the transaction.
+        assert_eq!(
+            db_tx.get_last_transaction_global_index().await.unwrap(),
+            Some(0)
+        );
+
+        // The aux data of the reorged-out block is gone, the connected one is not.
+        assert_eq!(db_tx.get_block_aux_data(block2_id).await.unwrap(), None);
+        assert_eq!(
+            db_tx.get_block_aux_data(block1_id).await.unwrap(),
+            Some(block1_aux)
+        );
+    }
+
+    // Disconnect block1 too, as if the chain reorged back to the genesis.
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.del_transactions_above_height(BlockHeight::zero()).await.unwrap();
+        db_tx.del_block_aux_data_above_height(BlockHeight::zero()).await.unwrap();
+        db_tx.del_main_chain_blocks_above_height(BlockHeight::zero()).await.unwrap();
+        db_tx.commit().await.unwrap();
+    }
+
+    {
+        let db_tx = storage.transaction_ro().await.unwrap();
+
+        // Neither transaction is served anymore and the listings are empty.
+        assert_eq!(db_tx.get_transaction(tx1_id).await.unwrap(), None);
+        assert_eq!(db_tx.get_transaction(tx2_id).await.unwrap(), None);
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx1_id).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx2_id).await.unwrap(),
+            None
+        );
+        assert!(db_tx.get_transactions_with_block_info(10, 0).await.unwrap().is_empty());
+        assert!(
+            db_tx
+                .get_transactions_with_block_info_before_tx_global_index(10, 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db_tx.get_last_transaction_global_index().await.unwrap(),
+            None
+        );
+        assert_eq!(db_tx.get_block_aux_data(block1_id).await.unwrap(), None);
+    }
+
+    // The read guard: a transaction whose owning block exists but is not on
+    // the main chain is not served by any of the reads, even though the
+    // disconnect cleanup of such leftovers is best-effort only.
+    {
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        db_tx.set_transaction(tx2_id, 0, block2_id, &tx2_info).await.unwrap();
+        db_tx.commit().await.unwrap();
+
+        let db_tx = storage.transaction_ro().await.unwrap();
+        assert_eq!(db_tx.get_transaction(tx2_id).await.unwrap(), None);
+        assert_eq!(
+            db_tx.get_transaction_with_block(tx2_id).await.unwrap(),
+            None
+        );
+        assert!(db_tx.get_transactions_with_block_info(10, 0).await.unwrap().is_empty());
+        assert!(
+            db_tx
+                .get_transactions_with_block_info_before_tx_global_index(10, 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     Ok(())

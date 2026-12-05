@@ -55,7 +55,7 @@ fn attempt_to_disconnect_tx_mainchain(#[case] seed: Seed, #[case] num_blocks: us
         let genesis_id = tf.genesis().get_id();
         tf.create_chain(&genesis_id.into(), num_blocks, &mut rng).unwrap();
 
-        let mut verifier = TransactionVerifier::new(&storage, &chain_config);
+        let mut verifier = TransactionVerifier::new(&storage, &chain_config).unwrap();
 
         for height in 1..num_blocks {
             let block_id = match tf.block_id(height as u64).classify(&chain_config) {
@@ -132,7 +132,7 @@ fn connect_disconnect_tx_mempool(#[case] seed: Seed) {
             .unwrap()
             .unwrap();
 
-        let mut verifier = TransactionVerifier::new(&storage, &chain_config);
+        let mut verifier = TransactionVerifier::new(&storage, &chain_config).unwrap();
         let best_block_idx = best_block.into();
         let tx_source = TransactionSourceForConnect::for_mempool(&best_block_idx);
 
@@ -237,7 +237,7 @@ fn connect_disconnect_tx_mempool_derived(#[case] seed: Seed) {
             .unwrap()
             .unwrap();
 
-        let mut verifier = TransactionVerifier::new(&storage, &chain_config);
+        let mut verifier = TransactionVerifier::new(&storage, &chain_config).unwrap();
         let best_block_idx = best_block.into();
         let tx_source = TransactionSourceForConnect::for_mempool(&best_block_idx);
 

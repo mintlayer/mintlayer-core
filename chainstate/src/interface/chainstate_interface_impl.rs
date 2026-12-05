@@ -445,7 +445,8 @@ where
     ) -> Result<common::chain::block::timestamp::BlockTimestamp, ChainstateError> {
         let err_f = |e| ChainstateError::FailedToReadProperty(PropertyQueryError::from(e));
         let dbtx = self.chainstate.make_db_tx_ro().map_err(err_f)?;
-        Ok(calculate_median_time_past(&dbtx, starting_block))
+        calculate_median_time_past(&dbtx, starting_block)
+            .map_err(ChainstateError::FailedToReadProperty)
     }
 
     #[tracing::instrument(skip_all, fields(id = %block_id))]

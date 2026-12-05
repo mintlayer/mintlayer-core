@@ -53,6 +53,12 @@ use wallet_types::{account_info::DEFAULT_ACCOUNT_INDEX, wallet_type::WalletContr
 
 use super::*;
 
+/// Mirrors the chainstate RPC's server-side `get_mainchain_blocks` cap, which
+/// the mock must imitate: a wallet syncing across a longer distance then gets
+/// its blocks over several capped fetches, never in one request. The value is
+/// scaled down for tests so the multi-fetch path runs on a small chain.
+const GET_MAINCHAIN_BLOCKS_MAX_COUNT: usize = 100;
+
 struct MockWallet {
     genesis_id: Id<GenBlock>,
     blocks: Vec<Id<Block>>,
@@ -188,15 +194,31 @@ impl SyncingWallet for MockWallet {
     }
 }
 
+type CommonAncestorOverride = Arc<Mutex<Option<(Id<GenBlock>, BlockHeight)>>>;
+
 #[derive(Clone)]
 struct MockNode {
     tf: Arc<Mutex<TestFramework>>,
+    // When set, `get_last_common_ancestor` returns this value instead of the honest one,
+    // imitating a misbehaving remote node.
+    common_ancestor_override: CommonAncestorOverride,
+    // Per-outpoint UTXO payloads returned by `get_utxo`; an outpoint absent from
+    // the map is reported as unknown (None).
+    utxos: Arc<Mutex<BTreeMap<common::chain::UtxoOutPoint, Option<common::chain::TxOutput>>>>,
 }
 
 impl MockNode {
     fn new(rng: &mut impl CryptoRng) -> Self {
         let tf = Arc::new(Mutex::new(TestFramework::builder(rng).build()));
-        Self { tf }
+        Self {
+            tf,
+            common_ancestor_override: Arc::new(Mutex::new(None)),
+            utxos: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    fn set_common_ancestor_override(&self, value: Option<(Id<GenBlock>, BlockHeight)>) {
+        *self.common_ancestor_override.lock().unwrap() = value;
     }
 }
 
@@ -228,6 +250,10 @@ impl NodeInterface for MockNode {
         from: BlockHeight,
         max_count: usize,
     ) -> Result<Vec<Block>, Self::Error> {
+        // The chainstate RPC caps the per-request block count
+        // (GET_MAINCHAIN_BLOCKS_MAX_COUNT), so the wallet can never assume a
+        // single fetch covers the whole distance it asked for.
+        let max_count = max_count.min(GET_MAINCHAIN_BLOCKS_MAX_COUNT);
         Ok(self
             .tf
             .lock()
@@ -264,6 +290,9 @@ impl NodeInterface for MockNode {
         first_block: Id<GenBlock>,
         second_block: Id<GenBlock>,
     ) -> Result<Option<(Id<GenBlock>, BlockHeight)>, Self::Error> {
+        if let Some(ancestor) = *self.common_ancestor_override.lock().unwrap() {
+            return Ok(Some(ancestor));
+        }
         Ok(self
             .tf
             .lock()
@@ -355,9 +384,9 @@ impl NodeInterface for MockNode {
 
     async fn get_utxo(
         &self,
-        _outpoint: common::chain::UtxoOutPoint,
+        outpoint: common::chain::UtxoOutPoint,
     ) -> Result<Option<common::chain::TxOutput>, Self::Error> {
-        unreachable!()
+        Ok(self.utxos.lock().unwrap().get(&outpoint).cloned().flatten())
     }
 
     async fn generate_block(
@@ -649,5 +678,239 @@ async fn account_out_of_sync(#[case] seed: Seed) {
             assert_eq!(acc, expected_acc);
             assert_eq!(block_id, expected_block_id);
         }
+    }
+}
+
+fn chain_info(node: &MockNode) -> ChainInfo {
+    node.tf.lock().unwrap().chainstate.info().unwrap()
+}
+
+/// A misbehaving node reporting a common ancestor above the wallet's best block must
+/// produce a sync error instead of an assertion failure in the wallet's scan.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn sync_rejects_common_ancestor_above_wallet_block(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let node = MockNode::new(&mut rng);
+    let chain_config = Arc::clone(node.tf.lock().unwrap().chainstate.get_chain_config());
+    let (new_tip_tx, _new_tip_rx) = mpsc::channel(100);
+    let mut wallet = MockWallet::new(&chain_config, new_tip_tx);
+
+    create_chain(&node, &mut rng, 0, 10);
+    let tip = chain_info(&node);
+
+    // The node reports the tip block itself as the common ancestor, so the wallet would
+    // be "reset" to the tip height without scanning any block in between.
+    node.set_common_ancestor_override(Some((tip.best_block_id, tip.best_block_height)));
+
+    let err = match sync_once(&chain_config, &node, &mut wallet, &WalletEventsNoOp).await {
+        Err(ControllerError::SyncError(msg)) => msg,
+        _ => panic!("expected a sync error"),
+    };
+    assert!(
+        err.contains("invalid common ancestor"),
+        "unexpected error: {err}"
+    );
+
+    // The wallet state was not touched by the malicious response
+    assert_eq!(wallet.get_block_height(), BlockHeight::zero());
+
+    // An honest node allows the sync to continue
+    node.set_common_ancestor_override(None);
+    sync_once(&chain_config, &node, &mut wallet, &WalletEventsNoOp).await.unwrap();
+    assert_eq!(wallet.get_block_height(), tip.best_block_height);
+}
+
+/// A misbehaving node reporting a common ancestor at the wallet's best height that is not
+/// the wallet's best block must produce a sync error instead of an assertion failure.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn sync_rejects_common_ancestor_with_inconsistent_id(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let node = MockNode::new(&mut rng);
+    let chain_config = Arc::clone(node.tf.lock().unwrap().chainstate.get_chain_config());
+    let (new_tip_tx, _new_tip_rx) = mpsc::channel(100);
+    let mut wallet = MockWallet::new(&chain_config, new_tip_tx);
+
+    create_chain(&node, &mut rng, 0, 10);
+
+    // The wallet is at genesis, so the only valid common ancestor at height 0 is the
+    // genesis block. The node reports the block at height 1 instead.
+    let bogus_block_id = node.get_block_id_at_height(BlockHeight::one()).await.unwrap().unwrap();
+    node.set_common_ancestor_override(Some((bogus_block_id, BlockHeight::zero())));
+
+    assert!(matches!(
+        sync_once(&chain_config, &node, &mut wallet, &WalletEventsNoOp).await,
+        Err(ControllerError::SyncError(msg)) if msg.contains("invalid common ancestor")
+    ));
+    assert_eq!(wallet.get_block_height(), BlockHeight::zero());
+}
+
+/// A synced account that is already at the node's best block while another account is
+/// behind must not trigger an assertion failure.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn sync_with_account_already_at_node_tip_does_not_panic(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let node = MockNode::new(&mut rng);
+    let chain_config = Arc::clone(node.tf.lock().unwrap().chainstate.get_chain_config());
+    let (new_tip_tx, mut new_tip_rx) = mpsc::channel(100);
+    let mut wallet = MockWallet::new(&chain_config, new_tip_tx);
+
+    create_chain(&node, &mut rng, 0, 10);
+    sync_once(&chain_config, &node, &mut wallet, &WalletEventsNoOp).await.unwrap();
+    wait_new_tip(&node, &mut new_tip_rx).await;
+
+    // Roll the unused account back while the main account stays at the node's tip
+    wallet.reset_unused_account_to_height(3);
+
+    // The main account group is at the node's best block; this must not panic.
+    // The unused account is brought up to the tip, after which there is nothing left
+    // to fetch for the merged group.
+    let result = sync_once(&chain_config, &node, &mut wallet, &WalletEventsNoOp).await;
+    for height in 4..=10 {
+        let (acc, block_id) = new_tip_rx.recv().await.unwrap();
+        let expected_block_id = node
+            .get_block_id_at_height(BlockHeight::new(height as u64))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(acc, AccountType::UnusedAccount);
+        assert_eq!(block_id, expected_block_id);
+    }
+    assert!(matches!(
+        result,
+        Err(ControllerError::SyncError(msg)) if msg.contains("No new blocks found")
+    ));
+
+    // The next sync reports being in sync
+    let in_sync = sync_once(&chain_config, &node, &mut wallet, &WalletEventsNoOp).await.unwrap();
+    assert!(matches!(in_sync, InSync::Synced));
+}
+
+/// The distance between two account groups can exceed the node's per-fetch cap,
+/// so the group behind must be advanced with several capped fetches and merged
+/// exactly at the next group's common block. A single clamped fetch merged at
+/// the claimed height used to leave the group's accounts short of it, and the
+/// next scan rejected the out-of-order common block height.
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn sync_across_a_gap_wider_than_the_fetch_cap_converges(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let node = MockNode::new(&mut rng);
+    let chain_config = Arc::clone(node.tf.lock().unwrap().chainstate.get_chain_config());
+    let (new_tip_tx, mut new_tip_rx) = mpsc::channel(100);
+    let mut wallet = MockWallet::new(&chain_config, new_tip_tx);
+
+    // The account group's common block stands merged_group_height blocks above the
+    // unused account's common block (the genesis), a distance wider than the cap,
+    // and the tip is above both, so the merged group must still be advanced after
+    // the merge.
+    let merged_group_height = GET_MAINCHAIN_BLOCKS_MAX_COUNT * 2 + 50;
+    let tip_height = merged_group_height + 10;
+    {
+        let mut tf = node.tf.lock().unwrap();
+        let t0 = std::time::Instant::now();
+        tf.create_chain_with_empty_blocks(&chain_config.genesis_block_id(), tip_height, &mut rng)
+            .unwrap();
+        log::info!("{tip_height} empty blocks took {:?}", t0.elapsed());
+    }
+
+    // Pretend the account already synced up to merged_group_height while the
+    // unused account stayed at the genesis.
+    {
+        let tf = node.tf.lock().unwrap();
+        wallet.blocks =
+            (0..merged_group_height).map(|at| *tf.block_indexes[at].block_id()).collect();
+    }
+
+    run_sync(Arc::clone(&chain_config), node.clone(), wallet);
+    wait_new_tip(&node, &mut new_tip_rx).await;
+}
+
+mod sign_raw_cross_check {
+    use super::*;
+    use common::chain::{
+        OutPointSourceId, TxInput, TxOutput, UtxoOutPoint,
+        output_value::OutputValue,
+        partially_signed_transaction::{
+            PartiallySignedTransaction, PartiallySignedTransactionConsistencyCheck,
+            TxAdditionalInfo,
+        },
+    };
+    use wallet::wallet::WalletError;
+
+    fn make_ptx(
+        outpoint_source_id: Id<GenBlock>,
+    ) -> (PartiallySignedTransaction, TxOutput, UtxoOutPoint) {
+        let source = OutPointSourceId::from(outpoint_source_id);
+        let outpoint = UtxoOutPoint::new(source.clone(), 0);
+        let output = TxOutput::Burn(OutputValue::Coin(Amount::from_atoms(1_000)));
+        let tx =
+            Transaction::new(0, vec![TxInput::from_utxo(source, 0)], vec![output.clone()]).unwrap();
+        let ptx = PartiallySignedTransaction::new(
+            tx,
+            vec![None],
+            vec![Some(output.clone())],
+            vec![None],
+            None,
+            TxAdditionalInfo::new(),
+            PartiallySignedTransactionConsistencyCheck::Basic,
+        )
+        .unwrap();
+        (ptx, output, outpoint)
+    }
+
+    #[tokio::test]
+    async fn cross_check_accepts_matching_node_utxos() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+        let node = MockNode::new(&mut rng);
+        let genesis_id = node.tf.lock().unwrap().chainstate.get_chain_config().genesis_block_id();
+        let (ptx, output, outpoint) = make_ptx(genesis_id);
+        node.utxos.lock().unwrap().insert(outpoint, Some(output));
+
+        crate::synced_controller::cross_check_ptx_input_utxos(&node, &ptx)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cross_check_ignores_inputs_unknown_to_the_node() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+        let node = MockNode::new(&mut rng);
+        let genesis_id = node.tf.lock().unwrap().chainstate.get_chain_config().genesis_block_id();
+        // The node knows no UTXOs: chained flows legitimately spend outputs of
+        // transactions that are not on-chain yet, so an unknown input must not
+        // block signing (consensus rejects anything invalid at submission).
+        let (ptx, _output, _outpoint) = make_ptx(genesis_id);
+
+        crate::synced_controller::cross_check_ptx_input_utxos(&node, &ptx)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cross_check_fails_on_a_mismatching_node_utxo() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+        let node = MockNode::new(&mut rng);
+        let genesis_id = node.tf.lock().unwrap().chainstate.get_chain_config().genesis_block_id();
+        let (ptx, _output, outpoint) = make_ptx(genesis_id);
+        let different_output = TxOutput::Burn(OutputValue::Coin(Amount::from_atoms(2_000)));
+        node.utxos.lock().unwrap().insert(outpoint.clone(), Some(different_output));
+
+        assert!(matches!(
+            crate::synced_controller::cross_check_ptx_input_utxos(&node, &ptx).await,
+            Err(crate::ControllerError::WalletError(
+                WalletError::PartiallySignedTransactionUtxoMismatch(mismatched)
+            )) if mismatched == outpoint
+        ));
     }
 }

@@ -25,6 +25,17 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use super::{JobKey, JobManagerError, NewJobEvent};
 
+/// The maximum number of entries in `last_used_block_timestamps`.
+///
+/// The map is reset on every new tip, but between tip events every block production attempt
+/// adds an entry keyed by the job's custom id. Stakers reuse their ids, but nothing prevents
+/// a caller from generating a fresh id per attempt (e.g. proof-of-work mining), which would
+/// grow the map without bound until the next tip event; the cap bounds that growth.
+/// Evicting an entry is harmless: the next attempt for that id merely re-checks some
+/// already-searched timestamps, and the search start is clamped to the tip timestamp anyway
+/// (see `produce_block_with_custom_id`).
+const MAX_LAST_USED_BLOCK_TIMESTAMPS: usize = 1024;
+
 #[derive(Default)]
 pub struct JobsContainer {
     jobs: BTreeMap<JobKey, JobData>,
@@ -151,6 +162,20 @@ impl JobsContainer {
         let (custom_id, last_used_block_timestamp, result_sender) = event;
         self.last_used_block_timestamps.insert(custom_id, last_used_block_timestamp);
 
+        if self.last_used_block_timestamps.len() > MAX_LAST_USED_BLOCK_TIMESTAMPS {
+            // Evict the entry with the smallest timestamp: it is the least useful one, since
+            // the next search for it would start from the tip timestamp regardless.
+            let oldest_custom_id = self
+                .last_used_block_timestamps
+                .iter()
+                .min_by_key(|(_, timestamp)| *timestamp)
+                .map(|(custom_id, _)| custom_id.clone());
+
+            if let Some(oldest_custom_id) = oldest_custom_id {
+                self.last_used_block_timestamps.remove(&oldest_custom_id);
+            }
+        }
+
         _ = result_sender.send(());
     }
 }
@@ -160,4 +185,74 @@ struct JobData {
     expected_tip_id: Option<Id<GenBlock>>,
 }
 
-// TODO: tests
+#[cfg(test)]
+mod tests {
+    use common::chain::block::timestamp::BlockTimestamp;
+    use tokio::sync::oneshot;
+
+    use crate::detail::CustomId;
+
+    use super::*;
+
+    fn update_last_used_block_timestamp(
+        jobs: &mut JobsContainer,
+        custom_id: CustomId,
+        timestamp: u64,
+    ) {
+        let (result_sender, _result_receiver) = oneshot::channel();
+        jobs.handle_update_last_used_block_timestamp((
+            custom_id,
+            BlockTimestamp::from_int_seconds(timestamp),
+            result_sender,
+        ));
+    }
+
+    fn make_custom_id(i: usize) -> CustomId {
+        CustomId::new_from_value(i.to_be_bytes().to_vec())
+    }
+
+    // The last-used timestamps map must not grow without bound between tip events: a fresh
+    // custom id per production attempt would otherwise add an entry per attempt.
+    #[test]
+    fn last_used_block_timestamps_is_bounded() {
+        let mut jobs = JobsContainer::default();
+
+        for i in 0..MAX_LAST_USED_BLOCK_TIMESTAMPS {
+            update_last_used_block_timestamp(&mut jobs, make_custom_id(i), 1000 + i as u64);
+        }
+        assert_eq!(
+            jobs.last_used_block_timestamps.len(),
+            MAX_LAST_USED_BLOCK_TIMESTAMPS
+        );
+
+        // Updating an existing entry must not evict anything.
+        update_last_used_block_timestamp(
+            &mut jobs,
+            make_custom_id(MAX_LAST_USED_BLOCK_TIMESTAMPS - 1),
+            5000,
+        );
+        assert_eq!(
+            jobs.last_used_block_timestamps.len(),
+            MAX_LAST_USED_BLOCK_TIMESTAMPS
+        );
+
+        // Pushing the map over the cap evicts the entry with the smallest timestamp, which
+        // is the least useful one (the search for it starts from the tip timestamp anyway).
+        update_last_used_block_timestamp(
+            &mut jobs,
+            make_custom_id(MAX_LAST_USED_BLOCK_TIMESTAMPS),
+            1000 + MAX_LAST_USED_BLOCK_TIMESTAMPS as u64,
+        );
+
+        assert_eq!(
+            jobs.last_used_block_timestamps.len(),
+            MAX_LAST_USED_BLOCK_TIMESTAMPS
+        );
+        assert!(!jobs.last_used_block_timestamps.contains_key(&make_custom_id(0)));
+        assert!(
+            jobs.last_used_block_timestamps
+                .contains_key(&make_custom_id(MAX_LAST_USED_BLOCK_TIMESTAMPS))
+        );
+        assert!(jobs.last_used_block_timestamps.contains_key(&make_custom_id(1)));
+    }
+}

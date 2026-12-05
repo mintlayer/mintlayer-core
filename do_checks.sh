@@ -8,6 +8,21 @@ PYTHON=$(which python || which python3)
 
 cd "$SCRIPT_DIR"
 
+# RUSTSEC-2026-0620 guard: the curve25519-dalek AVX-512 backend (incorrect scalar
+# multiplication on attacker-chosen points) is ignored in deny.toml on the grounds that no
+# build configuration activates it. Enforce that justification: target-specific codegen
+# flags would silently re-enable the vulnerable backend.
+if printf '%s %s' "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}" | grep -Eq 'target-cpu=native|target-feature=[^ ]*avx512'; then
+    echo "ERROR: RUSTFLAGS enable target-specific codegen; RUSTSEC-2026-0620 (curve25519-dalek AVX-512) is ignored in deny.toml and must not be combined with such flags" >&2
+    exit 1
+fi
+# The ignore above also assumes a stable toolchain: the vulnerable backend is
+# only reachable through the nightly-only `unstable_avx512` cfg.
+if cargo -vV 2>/dev/null | grep -Eq 'release: .*-nightly|-mrs'; then
+    echo "ERROR: non-stable toolchain detected; RUSTSEC-2026-0620 (curve25519-dalek AVX-512) is ignored in deny.toml only for stable toolchains" >&2
+    exit 1
+fi
+
 echo "Running cargo fmt"
 cargo fmt --check -- --config newline_style=Unix
 

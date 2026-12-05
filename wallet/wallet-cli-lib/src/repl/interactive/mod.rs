@@ -18,7 +18,7 @@ pub mod log;
 mod wallet_completions;
 mod wallet_prompt;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Command;
 use itertools::Itertools;
@@ -44,6 +44,20 @@ use crate::{
 };
 
 const HISTORY_MAX_LINES: usize = 1000;
+
+/// The history file stores entered command lines, which can include the seed phrase and
+/// passphrases, so it must not be readable by anyone but the owner.
+#[cfg(unix)]
+fn restrict_history_file_permissions(file_name: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(file_name, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_history_file_permissions(_file_name: &Path) -> std::io::Result<()> {
+    Ok(())
+}
 
 const HISTORY_MENU_NAME: &str = "history_menu";
 const COMPLETION_MENU_NAME: &str = "completion_menu";
@@ -263,8 +277,10 @@ pub fn run<N: NodeInterface>(
     let history = if let Some(file_name) = history_file {
         let h: Box<dyn History> = Box::new(
             FileBackedHistory::with_file(HISTORY_MAX_LINES, file_name.clone())
-                .map_err(|e| WalletCliError::FileError(file_name, e.to_string()))?,
+                .map_err(|e| WalletCliError::FileError(file_name.clone(), e.to_string()))?,
         );
+        restrict_history_file_permissions(&file_name)
+            .map_err(|e| WalletCliError::FileError(file_name, e.to_string()))?;
         Some(h)
     } else {
         None
@@ -518,7 +534,7 @@ fn paginate_output(
             PagginationCommand::TerminalResize => {
                 (page_rows, offsets) = compute_page_line_offsets(&body);
                 last_batch = offsets.len() - 1;
-                current_index = std::cmp::min(current_index, last_batch - page_rows);
+                current_index = std::cmp::min(current_index, last_batch.saturating_sub(page_rows));
             }
         }
     }
@@ -528,10 +544,16 @@ fn paginate_output(
 
 fn compute_page_line_offsets(body: &str) -> (usize, Vec<usize>) {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-    let cols = cols as usize;
+    compute_page_line_offsets_for_size(body, cols, rows)
+}
 
-    // make room for the header and prompt
-    let page_rows = (rows - 4) as usize;
+fn compute_page_line_offsets_for_size(body: &str, cols: u16, rows: u16) -> (usize, Vec<usize>) {
+    // Checked arithmetic: tiny terminal sizes must not underflow, hang or produce an
+    // out-of-bounds pagination state; clamp them to sane minimums instead.
+    let cols = usize::from(cols).max(1);
+
+    // make room for the header and prompt, keeping at least one row of the body
+    let page_rows = usize::from(rows).saturating_sub(4).max(1);
 
     let position_offsets = (0..1) // prepend 0 as starting position
         .chain(body.char_indices().peekable().batching(|it| {
@@ -601,6 +623,29 @@ mod view_hook_tests {
     use reedline::Signal;
     use rstest::rstest;
 
+    #[cfg(unix)]
+    #[test]
+    fn history_file_permissions_are_restricted_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wallet_cli_history_test_{}_owner_only",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let history_path = dir.join("history.txt");
+
+        let _history =
+            FileBackedHistory::with_file(HISTORY_MAX_LINES, history_path.clone()).unwrap();
+        restrict_history_file_permissions(&history_path).unwrap();
+
+        let mode = std::fs::metadata(&history_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     // The view lines must answer before the confirmation gate and without
     // touching the event loop, so a dummy channel stands in for it. Grammar
     // construction overflows the default 2 MiB test-thread stack, so build it
@@ -637,6 +682,37 @@ mod view_hook_tests {
                 }
                 other => panic!("`{line}` must print in interactive mode, got {other:?}"),
             }
+        }
+    }
+
+    /// Tiny terminal sizes must not underflow, hang or produce an out-of-bounds
+    /// pagination state.
+    #[test]
+    fn pagination_arithmetic_survives_tiny_terminal_sizes() {
+        let body = "first line\nsecond line\nthird line";
+
+        // fewer rows than the reserved header/prompt lines
+        for rows in [0u16, 1, 2, 3, 4] {
+            let (page_rows, offsets) = compute_page_line_offsets_for_size(body, 80, rows);
+            assert_eq!(page_rows, 1);
+            assert_eq!(offsets.first(), Some(&0));
+            assert_eq!(offsets.last(), Some(&body.len()));
+        }
+
+        // zero columns must still terminate
+        let (page_rows, offsets) = compute_page_line_offsets_for_size(body, 0, 24);
+        assert_eq!(page_rows, 20);
+        assert_eq!(offsets.first(), Some(&0));
+        assert_eq!(offsets.last(), Some(&body.len()));
+
+        // the resize handler's clamp must stay in bounds for any page size
+        for rows in [0u16, 1, 5, 24, 100] {
+            let (page_rows, offsets) = compute_page_line_offsets_for_size(body, 80, rows);
+            let last_batch = offsets.len() - 1;
+            let current_index = last_batch;
+            let clamped = std::cmp::min(current_index, last_batch.saturating_sub(page_rows));
+            assert!(clamped <= last_batch);
+            assert!(clamped < offsets.len());
         }
     }
 }

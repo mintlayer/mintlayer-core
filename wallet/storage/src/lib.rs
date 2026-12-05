@@ -64,6 +64,10 @@ pub enum Error {
     CannotDecodeAddress(#[from] AddressError),
     #[error("Wallet DB is not in a consistent state")]
     WalletDbInconsistentState,
+    #[error(
+        "Wallet database contains data that cannot be decrypted or decoded with this wallet's keys; the file may be corrupted or created by a different wallet: {0}"
+    )]
+    WalletCorruptedData(String),
 }
 
 /// Possibly failing result of wallet storage query

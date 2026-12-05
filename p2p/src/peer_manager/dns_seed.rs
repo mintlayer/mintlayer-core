@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 
@@ -46,6 +46,26 @@ impl DefaultDnsSeed {
 /// Maximum number of records accepted in a single DNS server response
 const MAX_DNS_RECORDS: usize = 10;
 
+/// Timeout per DNS seed host resolution so an unresponsive resolver cannot stall PeerManager.
+const DNS_SEED_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn resolve_with_timeout<F, T>(host: &str, timeout_duration: Duration, fut: F) -> Option<T>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    match tokio::time::timeout(timeout_duration, fut).await {
+        Ok(Ok(list)) => Some(list),
+        Ok(Err(err)) => {
+            log::error!("Resolving DNS seed {host} failed: {err}");
+            None
+        }
+        Err(_) => {
+            log::warn!("Resolving DNS seed {host} timed out after {timeout_duration:?}");
+            None
+        }
+    }
+}
+
 #[async_trait]
 impl DnsSeed for DefaultDnsSeed {
     async fn obtain_addresses(&self, rng: &mut (dyn Rng + Send)) -> Vec<SocketAddress> {
@@ -56,36 +76,46 @@ impl DnsSeed for DefaultDnsSeed {
         }
 
         log::debug!("Resolving DNS seeds...");
-        let results = futures::future::join_all(
-            dns_seeds
-                .iter()
-                .map(|host| tokio::net::lookup_host((*host, self.chain_config.p2p_port()))),
-        )
+        let port = self.chain_config.p2p_port();
+        let results = futures::future::join_all(dns_seeds.iter().map(|host| {
+            resolve_with_timeout(
+                host,
+                DNS_SEED_QUERY_TIMEOUT,
+                tokio::net::lookup_host((*host, port)),
+            )
+        }))
         .await;
 
         let mut addresses = Vec::new();
-        for result in results {
-            match result {
-                Ok(list) => {
-                    list.filter_map(|addr| {
-                        let addr: PeerAddress = addr.into();
-                        addr.as_discoverable_socket_address(
-                            *self.p2p_config.allow_discover_private_ips,
-                        )
-                    })
-                    // Randomize selection because records can be sorted by type (A and AAAA)
-                    .sample(rng, MAX_DNS_RECORDS)
-                    .into_iter()
-                    .for_each(|addr| {
-                        addresses.push(addr);
-                    });
-                }
-                Err(err) => {
-                    log::error!("Resolving DNS seed failed: {err}");
-                }
-            }
+        for list in results.into_iter().flatten() {
+            list.filter_map(|addr| {
+                let addr: PeerAddress = addr.into();
+                addr.as_discoverable_socket_address(*self.p2p_config.allow_discover_private_ips)
+            })
+            // Randomize selection because records can be sorted by type (A and AAAA)
+            .sample(rng, MAX_DNS_RECORDS)
+            .into_iter()
+            .for_each(|addr| {
+                addresses.push(addr);
+            });
         }
         log::debug!("DNS seed records found: {}", addresses.len());
         addresses
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_with_timeout_aborts_stalled_lookup() {
+        let res = resolve_with_timeout::<_, Vec<std::net::SocketAddr>>(
+            "stalled.seed.example",
+            Duration::from_millis(20),
+            futures::future::pending(),
+        )
+        .await;
+        assert!(res.is_none());
     }
 }

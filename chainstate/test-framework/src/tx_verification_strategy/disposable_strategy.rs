@@ -71,9 +71,11 @@ impl TransactionVerificationStrategy for DisposableTransactionVerificationStrate
         T: TokensAccountingView,
         O: OrdersAccountingView,
         M: TransactionVerifierMakerFn<C, S, U, A, T, O>,
+        ConnectTransactionError: From<<S as utxo::UtxosStorageRead>::Error>,
         <S as utxo::UtxosStorageRead>::Error: From<U::Error>,
     {
-        let mut base_tx_verifier = tx_verifier_maker(storage_backend, chain_config.shallow_clone());
+        let mut base_tx_verifier =
+            tx_verifier_maker(storage_backend, chain_config.shallow_clone())?;
 
         let mut dex_trades = Vec::new();
         let total_fees = block
@@ -146,9 +148,10 @@ impl TransactionVerificationStrategy for DisposableTransactionVerificationStrate
         T: TokensAccountingView,
         O: OrdersAccountingView,
         M: TransactionVerifierMakerFn<C, S, U, A, T, O>,
+        ConnectTransactionError: From<<S as utxo::UtxosStorageRead>::Error>,
         <S as utxo::UtxosStorageRead>::Error: From<U::Error>,
     {
-        let mut base_tx_verifier = tx_verifier_maker(storage_backend, chain_config);
+        let mut base_tx_verifier = tx_verifier_maker(storage_backend, chain_config)?;
 
         let mut tx_verifier = base_tx_verifier.derive_child();
         tx_verifier.disconnect_block_reward(block).log_err()?;

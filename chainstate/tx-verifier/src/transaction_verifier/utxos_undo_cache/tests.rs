@@ -113,7 +113,7 @@ fn connect_txs_in_hierarchy_default(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     base_verifier
         .utxo_block_undo
@@ -229,7 +229,7 @@ fn connect_txs_in_hierarchy_disposable(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     let mut verifier2 = base_verifier.derive_child();
     verifier2
@@ -317,7 +317,7 @@ fn connect_txs_in_hierarchy_twice(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     base_verifier
         .utxo_block_undo
@@ -403,7 +403,7 @@ fn connect_reward_in_hierarchy_twice(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     base_verifier
         .utxo_block_undo
@@ -532,7 +532,7 @@ fn disconnect_txs_in_hierarchy_default(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     // Try undo tx1 with a dependency
     let can_disconnect = base_verifier
@@ -694,7 +694,7 @@ fn disconnect_txs_in_hierarchy_disposable(#[case] seed: Seed) {
         .times(1)
         .return_const(Ok(DeltaMergeUndo::new()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     let mut derived_verifier = base_verifier.derive_child();
 
@@ -831,7 +831,7 @@ fn connect_disconnect_for_mempool(#[case] seed: Seed) {
     let mut store = mock::MockStore::new();
     store.expect_get_best_block_for_utxos().return_const(Ok(H256::zero().into()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     base_verifier
         .utxo_block_undo
@@ -892,7 +892,7 @@ fn connect_disconnect_connect_for_mempool(#[case] seed: Seed) {
     let mut store = mock::MockStore::new();
     store.expect_get_best_block_for_utxos().return_const(Ok(H256::zero().into()));
 
-    let mut base_verifier = TransactionVerifier::new(&store, &chain_config);
+    let mut base_verifier = TransactionVerifier::new(&store, &chain_config).unwrap();
 
     // Connect a transaction in base
     base_verifier
@@ -936,4 +936,30 @@ fn connect_disconnect_connect_for_mempool(#[case] seed: Seed) {
 
     let consumed_derived_verifier = derived_verifier.consume().unwrap();
     flush::flush_to_storage(&mut base_verifier, consumed_derived_verifier).unwrap();
+}
+
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+fn take_tx_undo_from_erased_block_undo(#[case] seed: Seed) {
+    let mut rng = test_utils::random::make_seedable_rng(seed);
+
+    let block_id: Id<Block> = H256::random_using(&mut rng).into();
+    let tx_id: Id<Transaction> = H256::random_using(&mut rng).into();
+    let tx_source = TransactionSource::Chain(block_id);
+
+    // A block whose undo data has been fully consumed and is scheduled for erasure.
+    let mut block_undo_cache =
+        UtxosBlockUndoCache::new_for_test(BTreeMap::from([(tx_source, CachedOperation::Erase)]));
+
+    let fetch_block_undo =
+        |_| -> Result<Option<CachedUtxosBlockUndo>, ConnectTransactionError> { Ok(None) };
+
+    // Taking an undo from such a block must fail with a typed error instead of panicking,
+    // so that callers can fall back to their recovery/invalidation logic.
+    let result = block_undo_cache.take_tx_undo(&tx_source, &tx_id, fetch_block_undo);
+    assert_eq!(
+        result.unwrap_err(),
+        ConnectTransactionError::MissingBlockUndo(tx_source)
+    );
 }

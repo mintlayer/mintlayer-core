@@ -36,9 +36,17 @@ pub struct RpcAuth {
     password_hash: KdfResult,
 }
 
+// Note: the parameters are sized to keep every online authentication attempt expensive
+// (8 MiB of memory and 10 iterations per verification) so that high-rate password guessing
+// is impractical, in combination with the request rate limit of the server (see
+// rpc_rate_limit). The default password they protect is a random 32-character cookie
+// password (see `rpc_creds`), for which the cost is not a practical constraint; the cost
+// only matters for deployments where the operator chose the credential, which is also the
+// case that needs the higher cost. Keep in mind that the cost is paid once at startup and
+// once per authenticated request.
 const RPC_KDF_CONFIG: KdfConfig = KdfConfig::Argon2id {
     config: Argon2Config {
-        m_cost_memory_size: 200,
+        m_cost_memory_size: 8192,
         t_cost_iterations: 10,
         p_cost_parallelism: 2,
     },
@@ -112,7 +120,10 @@ impl<B> ValidateRequest<B> for RpcAuth {
         match res {
             Ok(true) => Ok(()),
             Ok(false) => {
-                log::error!("Unauthorized RPC request {:?}", request.uri());
+                // Note: these lines are logged at the debug level, since an
+                // unauthenticated request does not change any state and a hostile
+                // client must not be able to flood the log with one line per request.
+                log::debug!("Unauthorized RPC request {:?}", request.uri());
                 let status = http::StatusCode::UNAUTHORIZED;
                 let err_obj = types::ErrorObject::owned(
                     status.as_u16().into(),
@@ -131,7 +142,7 @@ impl<B> ValidateRequest<B> for RpcAuth {
                     .expect("must be valid"))
             }
             Err(e) => {
-                log::error!("Invalid RPC request {:?}: {e}", request.uri());
+                log::debug!("Invalid RPC request {:?}: {e}", request.uri());
                 Err(Response::builder()
                     .status(http::StatusCode::BAD_REQUEST)
                     .body(e.to_string().into())

@@ -19,11 +19,13 @@ use thiserror::Error;
 
 use chainstate::{ChainstateError, tx_verifier::error::ConnectTransactionError};
 use common::{
-    chain::{Block, Transaction},
+    chain::{Block, GenBlock, Transaction},
     primitives::{H256, Id, amount::DisplayAmount},
 };
 
-use crate::{config::ConfigError, pool::fee::Fee};
+use crate::{
+    config::ConfigError, pool::fee::Fee, tx_options::TrustedTrustPolicyUnsupported, tx_verifier,
+};
 
 pub use ban_score::MempoolBanScore;
 
@@ -58,6 +60,9 @@ pub enum Error {
 
     #[error(transparent)]
     Policy(#[from] MempoolPolicyError),
+
+    #[error(transparent)]
+    TrustPolicy(#[from] TrustedTrustPolicyUnsupported),
 
     #[error("Orphan transaction error: {0}")]
     Orphan(#[from] OrphanPoolError),
@@ -250,6 +255,9 @@ pub enum ReorgError {
     #[error("Chainstate error: {0}")]
     ChainstateError(#[from] ChainstateError),
 
+    #[error("Tx verifier error: {0}")]
+    TxVerifierError(#[from] tx_verifier::Error),
+
     #[error("Subsystem call error: {0}")]
     SubsystemCallError(#[from] subsystem::error::CallError),
 
@@ -264,4 +272,7 @@ pub enum ReorgError {
 
     #[error("Block {0:?} not found while traversing history")]
     BlockNotFound(Id<Block>),
+
+    #[error("Reached genesis while traversing chain history backwards from {0:x} to {1:x}")]
+    GenesisReached(Id<GenBlock>, Id<GenBlock>),
 }

@@ -64,6 +64,32 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
       zip) are no longer built or released.
 
 ### Changed
+  - dns-server: the crawler logs at most a couple of unsolicited address-list-response
+    messages per peer (and demotes the rest to the debug level), so a hostile peer can
+    no longer flood the crawler log with one line per message.
+  - node: failed RPC authentication attempts (unauthorized or malformed requests) are
+    logged at the debug level instead of the error level, so a hostile client cannot
+    flood the log with one line per request.
+  - node: the RPC server rate-limits requests with a global token bucket (burst of 512
+    requests, refilled at 128 requests per second); a request that finds the bucket empty
+    is answered with `429 Too Many Requests` without being processed. This bounds the
+    rate at which authentication attempts can be driven at the cost of the server, in
+    particular against deployments with operator-chosen RPC credentials exposed beyond
+    the loopback (the default cookie password is a random 32-character string and is not
+    guessable regardless). Legitimate bursts of the local clients (web server, wallet,
+    api-server) stay far below the limits.
+  - node: the RPC password hashing (Argon2id) now uses a memory cost of 8192 KiB (was
+    200 KiB, iterations unchanged), making every online authentication attempt far more
+    expensive for the guessing client; deployments exposing the RPC beyond the loopback
+    with a chosen password must keep it high-entropy, as documented.
+  - node: the `mempool_subscribe_to_events` RPC subscription is now bounded: at most 8
+    subscriptions are served at a time (a further one is rejected; try again later), and
+    at most 1024 events are buffered per subscriber. A subscriber that falls behind by a
+    full buffer loses its subscription (closed with the "subscription closed by the node:
+    the subscriber fell behind or the stream ended" error, like the DEX trades
+    subscriptions), instead of making the node buffer every event for a client that
+    stopped reading. Well-behaved subscribers are unaffected: a client that keeps up
+    still receives every event.
   - Consensus:
     - the mainnet activation height of the consensus tightening rules (kernel
       utxo and PoS data pool id mismatch, zero-amount token transfers, and
@@ -127,6 +153,38 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
       significantly increases its speed at the cost of a potential db corruption if the
       system crashes in the meantime; the node automatically switches back to the normal
       mode of operation when the download/bootstrapping finishes.
+    - the timestamp search request parameters are now capped: besides the height range
+      length and `seconds_to_check_for_height` caps, the distance from the chain tip to
+      the requested range is capped as well, because collecting the search data rewinds
+      the chain in memory down to the oldest requested height while holding the
+      chainstate lock. Oversized requests fail with `Timestamp search height range is
+      too large` or `Too many seconds to check for height` errors instead of stalling
+      the node.
+    - the `TimestampSearchData` structure returned by
+      `blockprod_collect_timestamp_search_data_e2e` now carries the block height of
+      every entry and has a new encoding: a node and a wallet built from different sides
+      of this change fail to decode each other's search data with an opaque decode
+      error.
+      mode of operation when the download/bootstrapping finishes. The node now logs a
+      startup warning when the mode is enabled (by default or explicitly), documenting
+      the risk: the db stays unsynced for the whole duration of the download, so a slow
+      or attacker-delayed sync extends the window in which a crash can corrupt the db.
+    - p2p: the data served in response to block and header requests is metered per peer:
+      requests beyond the serving budget are served once the budget refills (throttled,
+      not punished), and only a request that exceeds the whole budget bucket is refused
+      with a ban score. A peer that stops reading from its socket is punished and
+      disconnected when the node's socket writes to it time out, and a peer whose egress
+      backlog exceeds the pipeline capacity is disconnected without punishment. The
+      serving budget of a fresh peer now starts partially filled (one full request's
+      worth instead of the whole bucket), the queued egress data of all peers is
+      additionally bounded by a node-wide byte budget (256 MiB by default), and a peer
+      whose egress queue overflows now accrues a ban score, so a peer that repeatedly
+      requests data without reading it eventually gets discouraged. The default maximum
+      size of a p2p message is reduced from 10 MiB to 4 MiB, roughly twice the size of
+      the largest legitimate message (a block response carrying a maximum-size block).
+    - p2p: inbound peer eviction no longer lets a single network group consume the whole
+      netgroup protection: at most half of the protected slots (rounded up) can go to
+      the peers of one netgroup, with the remaining slots given to the other netgroups.
 
   - Node CLI:
     - the help text now documents the accepted values and defaults of the constrained
@@ -138,6 +196,14 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
       likewise now require an explicit `true`/`false` value. This makes the absence of an
       option distinguishable from an explicit opt-out, so a value from the configuration
       file is no longer silently overridden by the command line or the environment.
+
+### Fixed
+  - Node:
+    - the timestamp search (`node_find_timestamps_for_staking` and
+      `blockprod_collect_timestamp_search_data_e2e`) no longer panics on pools that have
+      no balance at some of the requested heights (e.g. pools that were decommissioned
+      within the range or didn't exist yet at its start); such heights are skipped and
+      the resulting timestamps are keyed by the actual block heights.
 
 ## [1.4.5] - 2026-11-10
 

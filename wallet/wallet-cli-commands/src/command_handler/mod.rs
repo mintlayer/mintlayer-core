@@ -2150,8 +2150,13 @@ where
                     )
                     .await?;
 
-                let tx =
-                    HexEncoded::<PartiallySignedTransaction>::from_str(&hex).expect("ok").take();
+                let tx = HexEncoded::<PartiallySignedTransaction>::from_str(&hex)
+                    .map_err(|err| {
+                        WalletCliCommandError::InvalidInput(format!(
+                            "Invalid partially signed transaction hex: {err}"
+                        ))
+                    })?
+                    .take();
 
                 let summary = tx.tx().text_summary(chain_config);
 
@@ -2310,7 +2315,11 @@ where
                     // Note: we can only get here if this wallet owns all keys of the multisig (including the case when
                     // it's a 1-of-1 multisig).
 
-                    let signed_tx = tx.clone().into_signed_tx().expect("already checked");
+                    let signed_tx = tx.clone().into_signed_tx().map_err(|err| {
+                        WalletCliCommandError::InvalidInput(format!(
+                            "Failed to construct signed transaction: {err}"
+                        ))
+                    })?;
                     let result_hex: HexEncoded<SignedTransaction> = signed_tx.into();
 
                     format!(
@@ -2903,20 +2912,35 @@ where
                     }
                 };
 
-                let asked_token_id = info.initially_asked.token_id().map(|token_id| {
-                    token_ids_map.get(token_id).expect("Token id is known to be present")
-                });
-                let given_token_id = info.initially_given.token_id().map(|token_id| {
-                    token_ids_map.get(token_id).expect("Token id is known to be present")
-                });
+                let lookup_token_id =
+                    |token_id_opt: Option<&RpcAddress<TokenId>>, role: &str| {
+                        let Some(token_id) = token_id_opt else {
+                            return Some(None);
+                        };
+                        match token_ids_map.get(token_id) {
+                            Some(id) => Some(Some(id)),
+                            None => {
+                                log::error!("{role} token id {token_id} is missing in token_ids_map");
+                                None
+                            }
+                        }
+                    };
+                let asked_token_id = lookup_token_id(info.initially_asked.token_id(), "Asked")?;
+                let given_token_id = lookup_token_id(info.initially_given.token_id(), "Given")?;
                 let ask_currency_decimals = get_decimals(asked_token_id)?;
                 let give_currency_decimals = get_decimals(given_token_id)?;
+
+                let ask_atoms = info.initially_asked.amount().amount().into_atoms();
+                if ask_atoms == 0 {
+                    log::warn!("Order {} has zero ask amount, skipping price", info.order_id);
+                    return None;
+                }
 
                 let give_ask_price = BigDecimal::new(
                     info.initially_given.amount().amount().into_atoms().into(),
                     give_currency_decimals as i64,
                 ) / BigDecimal::new(
-                    info.initially_asked.amount().amount().into_atoms().into(),
+                    ask_atoms.into(),
                     ask_currency_decimals as i64,
                 );
                 let give_ask_price = give_ask_price.with_scale_round(
@@ -2934,20 +2958,17 @@ where
             |token1_id: Option<&RpcAddress<TokenId>>, token2_id: Option<&RpcAddress<TokenId>>| {
                 use std::cmp::Ordering;
 
-                let ticker_by_id = |token_id| {
-                    token_ticker_from_rpc_token_info(
-                        token_infos.get(token_id).expect("Token info is known to be present"),
-                    )
-                };
+                let ticker_by_id =
+                    |token_id| token_infos.get(token_id).map(token_ticker_from_rpc_token_info);
 
                 match (token1_id, token2_id) {
                     (Some(token1_id_as_addr), Some(token2_id_as_addr)) => {
-                        let token1_id = token_ids_map
-                            .get(token1_id_as_addr)
-                            .expect("Token id is known to be present");
-                        let token2_id = token_ids_map
-                            .get(token2_id_as_addr)
-                            .expect("Token id is known to be present");
+                        let Some(token1_id) = token_ids_map.get(token1_id_as_addr) else {
+                            return token1_id_as_addr.cmp(token2_id_as_addr);
+                        };
+                        let Some(token2_id) = token_ids_map.get(token2_id_as_addr) else {
+                            return token1_id_as_addr.cmp(token2_id_as_addr);
+                        };
 
                         if token1_id == token2_id {
                             Ordering::Equal
@@ -2957,7 +2978,7 @@ where
 
                             // Compare the tickers first; if they are equal, compare the ids.
                             token1_ticker
-                                .cmp(token2_ticker)
+                                .cmp(&token2_ticker)
                                 .then(token1_id_as_addr.cmp(token2_id_as_addr))
                         }
                     }

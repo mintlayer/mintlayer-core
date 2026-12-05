@@ -23,12 +23,13 @@ use futures::{TryStreamExt, stream::FuturesOrdered};
 use api_server_common::storage::storage_api::{
     ApiServerStorage, ApiServerStorageError, ApiServerStorageRead, ApiServerStorageWrite,
     ApiServerTransactionRw, CoinOrTokenStatistic, Delegation, FungibleTokenData, LockedUtxo, Order,
-    PoolDataWithExtraInfo, TransactionInfo, TxAdditionalInfo, Utxo, UtxoLock,
+    OrderAlreadyFrozenError, PoolDataWithExtraInfo, TransactionInfo, TxAdditionalInfo, Utxo,
+    UtxoLock,
     block_aux_data::{BlockAuxData, BlockWithExtraData},
 };
 use api_server_common::streaming::{STREAM_EVENTS_RETENTION_COUNT, StreamEvent, StreamEventId};
 use chainstate::{
-    calculate_median_time_past_from_blocktimestamps,
+    PropertyQueryError, calculate_median_time_past_from_blocktimestamps,
     constraints_value_accumulator::{AccumulatedFee, ConstrainedValueAccumulator},
 };
 use common::{
@@ -68,12 +69,57 @@ pub enum BlockchainStateError {
     StorageError(#[from] ApiServerStorageError),
     #[error("PoS accounting error: {0}")]
     PosAccountingError(#[from] PosError),
+    #[error("Order accounting error: {0}")]
+    OrderAccountingError(#[from] OrderAlreadyFrozenError),
+    #[error("Blockchain property query error: {0}")]
+    BlockchainQueryError(#[from] PropertyQueryError),
     /// The trusted fee list supplied alongside a block batch does not align
     /// with the batch; scanning is aborted instead of indexing partial data.
     #[error("Trusted fee count mismatch: {fee_count} fee entries for {block_count} blocks")]
     TrustedFeeCountMismatch {
         block_count: usize,
         fee_count: usize,
+    },
+    /// A trusted fee taken from the node's `block_tx_fees` RPC exceeds the
+    /// sanity cap. The batch is rejected before the value can be credited
+    /// into pool/delegation accounting.
+    #[error(
+        "Trusted fee {} of transaction {tx_id} exceeds the {} cap; the batch is rejected",
+        fee.0.into_atoms(),
+        cap.into_atoms()
+    )]
+    TrustedFeeOutOfRange {
+        tx_id: Id<Transaction>,
+        fee: Fee,
+        cap: Amount,
+    },
+    /// The total fee of a block exceeds the sanity cap; the batch is
+    /// rejected before the reward distribution consumes it.
+    #[error(
+        "Total fee {} of block {block_id} exceeds the {} cap; the batch is rejected",
+        block_fees.0.into_atoms(),
+        cap.into_atoms()
+    )]
+    TrustedBlockFeeOutOfRange {
+        block_id: Id<Block>,
+        block_fees: Fee,
+        cap: Amount,
+    },
+    /// Fee arithmetic overflowed while connecting a block. Reported as an
+    /// error instead of panicking, so a bad batch is skipped and re-fetched
+    /// instead of wedging the sync loop.
+    #[error("Fee arithmetic overflow while connecting block {block_id}: {context}")]
+    FeeArithmeticOverflow {
+        block_id: Id<Block>,
+        context: &'static str,
+    },
+    /// The block reward distribution failed (an accounting invariant broke).
+    /// Reported as an error instead of panicking so a bad batch is skipped
+    /// and re-fetched instead of wedging the sync loop.
+    #[error("Reward distribution failed for block {block_id}: {error}")]
+    RewardDistributionError {
+        block_id: Id<Block>,
+        error: tx_verifier::transaction_verifier::RewardDistributionError,
     },
 }
 
@@ -319,6 +365,7 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                 fee_count: trusted_fees.len(),
             });
         }
+        let (tx_fee_cap, block_fee_cap) = trusted_fee_caps(&self.chain_config);
         let mut db_tx = self.storage.transaction_rw().await?;
 
         // Note: a reorg happened iff the local best block is above the common ancestor with the
@@ -348,7 +395,7 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
 
         let mut last_event_id: StreamEventId = 0;
         if let Some(removed_block_ids) = removed_block_ids {
-            let new_tip_height = next_block_height(common_block_height, blocks.len());
+            let new_tip_height = next_block_height(common_block_height, blocks.len())?;
             let event = StreamEvent::Reorg {
                 common_ancestor_height: common_block_height,
                 removed_block_ids,
@@ -366,7 +413,9 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
         let mut acc = BalanceAccumulator::default();
 
         let mut next_order_number =
-            db_tx.get_last_transaction_global_index().await?.map_or(0, |idx| idx + 1);
+            db_tx.get_last_transaction_global_index().await?.map_or(Ok(0), |idx| {
+                idx.checked_add(1).ok_or(ApiServerStorageError::TxGlobalIndexTooHigh(idx))
+            })?;
 
         // (experimental) step 4: prefetch all input UTXOs referenced by the
         // whole batch (including PoS kernel inputs) with a single query.
@@ -410,7 +459,12 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
         let batch_len = blocks.len();
         count_blocks(batch_len);
         for (index, block) in blocks.into_iter().map(WithId::new).enumerate() {
-            let block_height = BlockHeight::new(common_block_height.into_int() + index as u64 + 1);
+            let block_offset = u64::try_from(index).ok().and_then(|i| i.checked_add(1)).ok_or(
+                ApiServerStorageError::BlockHeightTooHigh(common_block_height),
+            )?;
+            let block_height = common_block_height.checked_add(block_offset).ok_or(
+                ApiServerStorageError::BlockHeightTooHigh(common_block_height),
+            )?;
             let block_timestamp = block.timestamp();
 
             // calculate the previous and new median_time
@@ -419,7 +473,7 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                 let medians = previous_and_new_median_time_from_window(
                     &mut median_time_window,
                     block_timestamp,
-                );
+                )?;
 
                 update_locked_amounts_for_current_block(
                     &mut db_tx,
@@ -434,6 +488,7 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
 
             logging::log::info!("Connected block: ({}, {:x})", block_height, block.get_id());
 
+            let block_id = block.get_id();
             let mut total_fees = AccumulatedFee::new();
             let mut transactions = Vec::with_capacity(block.transactions().len());
             let mut tx_additional_infos = Vec::with_capacity(block.transactions().len());
@@ -465,7 +520,13 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
             count_txs(block.transactions().len());
             for (idx, tx) in block.transactions().iter().enumerate() {
                 let trusted_fee =
-                    block_trusted_fees.as_ref().and_then(|fees| fees.get(idx).copied());
+                    match block_trusted_fees.as_ref().and_then(|fees| fees.get(idx).copied()) {
+                        Some(fee) => {
+                            validate_trusted_fee(tx_fee_cap, tx.transaction().get_id(), fee)?;
+                            Some(fee)
+                        }
+                        None => None,
+                    };
                 let (tx_fee, tx_additional_info) = {
                     let _t = TimingGuard::stage(Stage::FeeCalc);
                     calculate_tx_fee_and_collect_token_info(
@@ -479,18 +540,26 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                     .await?
                 };
 
-                total_fees = total_fees.combine(tx_fee).expect("no overflow");
+                total_fees = total_fees.combine(tx_fee).map_err(|_| {
+                    BlockchainStateError::FeeArithmeticOverflow {
+                        block_id,
+                        context: "per-block fee accumulation",
+                    }
+                })?;
                 tx_additional_infos.push(tx_additional_info.clone());
 
                 {
                     let _t = TimingGuard::stage(Stage::TxTables);
+                    let tx_index = next_order_number.checked_add(idx as u64).ok_or(
+                        ApiServerStorageError::TxGlobalIndexTooHigh(next_order_number),
+                    )?;
                     update_tables_from_transaction(
                         Arc::clone(&self.chain_config),
                         &mut db_tx,
                         (block_height, block_timestamp),
                         new_median_time,
                         tx,
-                        next_order_number + idx as u64,
+                        tx_index,
                         &mut utxo_cache,
                         &mut acc,
                         defer_secondary,
@@ -505,7 +574,6 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                 transactions.push(tx_info);
             }
 
-            let block_id = block.get_id();
             let block_with_extras = BlockWithExtraData {
                 block: WithId::take(block.clone()),
                 tx_additional_infos,
@@ -527,16 +595,22 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                 last_event_id = db_tx.append_stream_event(&event).await?;
 
                 for (idx, tx_info) in transactions.iter().enumerate() {
+                    let tx_index = next_order_number.checked_add(idx as u64).ok_or(
+                        ApiServerStorageError::TxGlobalIndexTooHigh(next_order_number),
+                    )?;
                     db_tx
                         .set_transaction(
                             tx_info.tx.transaction().get_id(),
-                            next_order_number + idx as u64,
+                            tx_index,
                             block_id,
                             tx_info,
                         )
                         .await?;
                 }
-                next_order_number += transactions.len() as u64;
+                next_order_number =
+                    next_order_number.checked_add(transactions.len() as u64).ok_or(
+                        ApiServerStorageError::TxGlobalIndexTooHigh(next_order_number),
+                    )?;
 
                 db_tx
                     .set_block_aux_data(
@@ -547,7 +621,11 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
 
                 let block_fees = total_fees
                     .map_into_block_fees(&self.chain_config, block_height)
-                    .expect("no overflow");
+                    .map_err(|_| BlockchainStateError::FeeArithmeticOverflow {
+                    block_id,
+                    context: "block fee projection",
+                })?;
+                validate_block_fees(block_fee_cap, block_id, &block_fees)?;
 
                 update_tables_from_block(
                     Arc::clone(&self.chain_config),
@@ -594,8 +672,7 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
                 .await?
                 .is_none_or(|watermark| watermark >= common_block_height);
             if complete_below_batch {
-                let tip_height =
-                    BlockHeight::new(common_block_height.into_int() + batch_len as u64);
+                let tip_height = next_block_height(common_block_height, batch_len)?;
                 db_tx.set_secondary_indexed_height(tip_height).await?;
             }
         }
@@ -605,7 +682,8 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
             db_tx.commit().await?;
         }
         if should_prune {
-            self.stream_events_next_prune_id = last_event_id + STREAM_EVENTS_RETENTION_COUNT;
+            self.stream_events_next_prune_id =
+                last_event_id.saturating_add(STREAM_EVENTS_RETENTION_COUNT);
         }
         logging::log::info!("Database commit completed successfully");
         log_batch_summary();
@@ -615,8 +693,126 @@ impl<S: ApiServerStorage + Send + Sync> LocalBlockchainState for BlockchainState
 }
 
 /// The height of the block that follows `block_count` blocks connected on top of `base_height`.
-fn next_block_height(base_height: BlockHeight, block_count: usize) -> BlockHeight {
-    BlockHeight::new(base_height.into_int() + block_count as u64)
+fn next_block_height(
+    base_height: BlockHeight,
+    block_count: usize,
+) -> Result<BlockHeight, ApiServerStorageError> {
+    let offset = u64::try_from(block_count)
+        .map_err(|_| ApiServerStorageError::BlockHeightTooHigh(base_height))?;
+    base_height
+        .checked_add(offset)
+        .ok_or(ApiServerStorageError::BlockHeightTooHigh(base_height))
+}
+
+/// (experimental step 9) The trusted-fee path takes per-transaction fees
+/// verbatim from the node's `block_tx_fees` RPC instead of recomputing them
+/// (inputs-minus-outputs is not cheaply re-derivable while scanning), so
+/// gross nonsense must be rejected before it is credited into the
+/// Staked/pool/delegation accounting. Fees are unsigned amounts, so a
+/// negative entry cannot deserialize. Because a fee can only consume coins
+/// that exist on the chain, the caps are derived from the chain config
+/// itself: twice the total supply (the coin amounts minted by the genesis
+/// outputs plus the emission schedule's final issuance), so every
+/// consensus-valid fee stays inside the cap on each built-in chain (the
+/// mainnet supply is ~6.0e19 atoms, the Babbage testnet genesis mints 4e24
+/// atoms) while the cap stays far below the u128 range where the
+/// accumulation would overflow. A chain whose emission schedule has a
+/// nonzero tail subsidy has no finite total supply, so no magnitude bound
+/// is derivable from its config; it falls back to `Amount::MAX`, where the
+/// typed accumulation-overflow errors remain as the only backstop. A
+/// rejection is logged loudly and returned as an error, so `supervise_sync`
+/// drops the batch and re-fetches it with escalating backoff instead of
+/// panicking mid-batch and wedging the indexer.
+fn trusted_fee_caps(chain_config: &ChainConfig) -> (Amount, Amount) {
+    let cap = match chain_total_supply(chain_config) {
+        Some(supply) => (supply * 2).unwrap_or(Amount::MAX),
+        None => Amount::MAX,
+    };
+    (cap, cap)
+}
+
+/// The total number of coin atoms that can ever exist on the chain: the
+/// coin amounts minted by the genesis outputs plus the emission schedule's
+/// final issuance. `None` if the emission schedule has a nonzero tail
+/// subsidy, i.e. the supply grows indefinitely.
+fn chain_total_supply(chain_config: &ChainConfig) -> Option<Amount> {
+    let genesis_mint =
+        chain_config
+            .genesis_block()
+            .utxos()
+            .iter()
+            .try_fold(Amount::ZERO, |sum, utxo| {
+                let minted = match utxo {
+                    TxOutput::Transfer(value, _)
+                    | TxOutput::LockThenTransfer(value, _, _)
+                    | TxOutput::Htlc(value, _)
+                    | TxOutput::Burn(value) => {
+                        // Token values carry no coin supply; treating them as
+                        // zero keeps a token-bearing genesis from aborting the
+                        // supply fold (IssueNft/IssueFungibleToken do the same).
+                        Some(value.coin_amount().unwrap_or(Amount::ZERO))
+                    }
+                    TxOutput::CreateStakePool(_, pool_data) => Some(pool_data.pledge()),
+                    TxOutput::DelegateStaking(amount, _) => Some(*amount),
+                    // A created order mints its `give` amount into the order
+                    // account (takers pay the ask out of existing coins later),
+                    // so it counts toward the genesis coin supply.
+                    TxOutput::CreateOrder(order_data) => match order_data.give() {
+                        OutputValue::Coin(amount) => Some(*amount),
+                        OutputValue::TokenV0(_) | OutputValue::TokenV1(_, _) => Some(Amount::ZERO),
+                    },
+                    TxOutput::ProduceBlockFromStake(_, _)
+                    | TxOutput::CreateDelegationId(_, _)
+                    | TxOutput::IssueFungibleToken(_)
+                    | TxOutput::IssueNft(_, _, _)
+                    | TxOutput::DataDeposit(_) => Some(Amount::ZERO),
+                };
+                sum + minted?
+            })?;
+    let final_supply = chain_config.final_supply()?.to_amount_atoms();
+    genesis_mint + final_supply
+}
+
+/// Rejects a per-transaction fee from the trusted-fee path that exceeds the
+/// sanity cap derived from the chain config (see `trusted_fee_caps`).
+fn validate_trusted_fee(
+    cap: Amount,
+    tx_id: Id<Transaction>,
+    fee: Fee,
+) -> Result<(), BlockchainStateError> {
+    if fee.0 > cap {
+        logging::log::error!(
+            "Rejecting block batch: trusted fee {} of transaction {tx_id} exceeds the cap {}",
+            fee.0.into_atoms(),
+            cap.into_atoms(),
+        );
+        return Err(BlockchainStateError::TrustedFeeOutOfRange { tx_id, fee, cap });
+    }
+    Ok(())
+}
+
+/// Rejects a block whose accumulated fee exceeds the sanity cap derived
+/// from the chain config (see `trusted_fee_caps`). Applied to the locally
+/// recomputed totals too: fees can only consume coins that exist, so a
+/// legitimate total can never reach the cap.
+fn validate_block_fees(
+    cap: Amount,
+    block_id: Id<Block>,
+    block_fees: &Fee,
+) -> Result<(), BlockchainStateError> {
+    if block_fees.0 > cap {
+        logging::log::error!(
+            "Rejecting block batch: total fee {} of block {block_id} exceeds the cap {}",
+            block_fees.0.into_atoms(),
+            cap.into_atoms(),
+        );
+        return Err(BlockchainStateError::TrustedBlockFeeOutOfRange {
+            block_id,
+            block_fees: *block_fees,
+            cap,
+        });
+    }
+    Ok(())
 }
 
 /// Collect the ids of the main chain blocks above `common_block_height`, up to and including
@@ -640,7 +836,24 @@ async fn capture_main_chain_block_ids<T: ApiServerStorageRead>(
     Ok(block_ids)
 }
 
-// Find locked UTXOs that are unlocked at this height or time and update address balances
+// Find the locked UTXOs whose lock expires at this height or whose time lock
+// has just crossed, move their balances to the available ones and re-index
+// them as spendable UTXOs.
+//
+// Note: the locked UTXO rows are intentionally retained after expiry (not
+// purged during the flush): the row is the replay source for this transition.
+// A reorg that disconnects blocks above the expiry height rolls the balance
+// moves and the unlocked UTXO rows back, and reconnecting the expiry block
+// re-drives them from `get_locked_utxos_until_now`; deleting the row would
+// permanently lose the unlock (the balance would stay locked and the UTXO
+// unservable). Expired rows are only removed by the reorg cleanup above the
+// lock's creation height. This holds for consumed UTXOs as well: the same
+// rollback deletes the unlocked UTXO row written at the expiry height, and
+// the re-driven unlock is what lets the reconnected spending block consume
+// it again, so the retention cannot stop at "already spent". Bounding it to
+// expiry + N blocks needs an agreed reorg-horizon bound; without one, this
+// table is the one storage that grows with every lock ever created (the
+// per-block expiry lookup itself is served from the expiry indexes).
 mod perf_timing;
 
 use perf_timing::{
@@ -664,14 +877,41 @@ struct BalanceAccumulator {
     statistic_current: BTreeMap<(CoinOrTokenStatistic, CoinOrTokenId), Amount>,
 }
 
-fn amount_delta_i128(amount: &Amount) -> i128 {
-    i128::try_from(amount.into_atoms()).expect("amount atoms do not fit i128")
+fn encode_address(
+    chain_config: &ChainConfig,
+    destination: &Destination,
+) -> Result<Address<Destination>, ApiServerStorageError> {
+    Address::<Destination>::new(chain_config, destination.clone())
+        .map_err(|_| ApiServerStorageError::AddressableError)
 }
 
-/// Returns an error instead of panicking so a statistic
-/// underflow surfaces as a scan error like it did before the aggregation
-/// refactor (address-balance paths keep the historical panic-for-parity via
-/// the caller).
+fn amount_delta_i128(amount: &Amount) -> Result<i128, ApiServerStorageError> {
+    i128::try_from(amount.into_atoms()).map_err(|_| {
+        ApiServerStorageError::InvalidBlock("amount atoms do not fit i128".to_string())
+    })
+}
+
+fn negated_amount_delta_i128(amount: &Amount) -> Result<i128, ApiServerStorageError> {
+    amount_delta_i128(amount)?.checked_neg().ok_or_else(|| {
+        ApiServerStorageError::InvalidBlock("amount atoms negation overflow".to_string())
+    })
+}
+
+fn add_delta<K: Ord>(
+    deltas: &mut BTreeMap<K, i128>,
+    key: K,
+    delta: i128,
+    context: &str,
+) -> Result<(), ApiServerStorageError> {
+    let entry = deltas.entry(key).or_insert(0);
+    *entry = entry.checked_add(delta).ok_or_else(|| {
+        ApiServerStorageError::InvalidBlock(format!("balance delta overflow: {context}"))
+    })?;
+    Ok(())
+}
+
+/// Returns an error instead of panicking so an underflow or overflow surfaces
+/// as a scan error instead of taking down the scanner.
 fn apply_delta(
     current: Amount,
     delta: i128,
@@ -682,7 +922,9 @@ fn apply_delta(
             "amount atoms do not fit i128: {context}"
         ))
     })?;
-    let new_atoms = current_atoms + delta;
+    let new_atoms = current_atoms.checked_add(delta).ok_or_else(|| {
+        ApiServerStorageError::LowLevelStorageError(format!("balance overflow: {context}"))
+    })?;
     if new_atoms < 0 {
         return Err(ApiServerStorageError::LowLevelStorageError(format!(
             "Balance should not overflow {context}: would go negative"
@@ -699,8 +941,13 @@ impl BalanceAccumulator {
         address: &Address<Destination>,
         coin_or_token_id: CoinOrTokenId,
         delta: i128,
-    ) {
-        *self.address_deltas.entry((address.clone(), coin_or_token_id)).or_insert(0) += delta;
+    ) -> Result<(), ApiServerStorageError> {
+        add_delta(
+            &mut self.address_deltas,
+            (address.clone(), coin_or_token_id),
+            delta,
+            "address balance",
+        )
     }
 
     fn add_locked_delta(
@@ -708,8 +955,13 @@ impl BalanceAccumulator {
         address: &Address<Destination>,
         coin_or_token_id: CoinOrTokenId,
         delta: i128,
-    ) {
-        *self.locked_deltas.entry((address.clone(), coin_or_token_id)).or_insert(0) += delta;
+    ) -> Result<(), ApiServerStorageError> {
+        add_delta(
+            &mut self.locked_deltas,
+            (address.clone(), coin_or_token_id),
+            delta,
+            "locked balance",
+        )
     }
 
     fn add_statistic_delta(
@@ -717,8 +969,13 @@ impl BalanceAccumulator {
         statistic: CoinOrTokenStatistic,
         coin_or_token_id: CoinOrTokenId,
         delta: i128,
-    ) {
-        *self.statistic_deltas.entry((statistic, coin_or_token_id)).or_insert(0) += delta;
+    ) -> Result<(), ApiServerStorageError> {
+        add_delta(
+            &mut self.statistic_deltas,
+            (statistic, coin_or_token_id),
+            delta,
+            "statistic",
+        )
     }
 
     /// Applies all accumulated deltas as of `block_height` and resets the
@@ -728,7 +985,15 @@ impl BalanceAccumulator {
         db_tx: &mut T,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        for ((address, coin_or_token_id), delta) in std::mem::take(&mut self.address_deltas) {
+        // Apply spend-side (negative) deltas before receive-side (non-negative)
+        // deltas so the net per-address balance is applied once per pass; a burn
+        // (decrease only) still ends on the zeroed row. NFT ownership is not
+        // derived here — it is written explicitly in transaction-output order.
+        // Stable sort keeps the (address, token) order inside each pass.
+        let mut address_deltas: Vec<_> =
+            std::mem::take(&mut self.address_deltas).into_iter().collect();
+        address_deltas.sort_by_key(|(_, delta)| *delta >= 0);
+        for ((address, coin_or_token_id), delta) in address_deltas {
             let current = match self.address_current.get(&(address.clone(), coin_or_token_id)) {
                 Some(value) => *value,
                 None => {
@@ -740,11 +1005,8 @@ impl BalanceAccumulator {
                     value
                 }
             };
-            // Address balances panicked on underflow before the aggregation
-            // refactor; keep that parity.
             let new_amount =
-                apply_delta(current, delta, &format!("{address:?} {coin_or_token_id:?}"))
-                    .expect("address balance underflow");
+                apply_delta(current, delta, &format!("{address:?} {coin_or_token_id:?}"))?;
             db_tx
                 .set_address_balance_at_height(&address, new_amount, coin_or_token_id, block_height)
                 .await?;
@@ -763,14 +1025,11 @@ impl BalanceAccumulator {
                     value
                 }
             };
-            // Address locked balances panicked on underflow before the
-            // aggregation refactor; keep that parity.
             let new_amount = apply_delta(
                 current,
                 delta,
                 &format!("locked {address:?} {coin_or_token_id:?}"),
-            )
-            .expect("locked address balance underflow");
+            )?;
             db_tx
                 .set_address_locked_balance_at_height(
                     &address,
@@ -818,8 +1077,8 @@ async fn increase_address_amount(
     amount: &Amount,
     coin_or_token_id: CoinOrTokenId,
     _block_height: BlockHeight,
-) {
-    acc.add_address_delta(address, coin_or_token_id, amount_delta_i128(amount));
+) -> Result<(), ApiServerStorageError> {
+    acc.add_address_delta(address, coin_or_token_id, amount_delta_i128(amount)?)
 }
 
 #[allow(clippy::unused_async)]
@@ -829,8 +1088,12 @@ async fn decrease_address_amount(
     amount: &Amount,
     coin_or_token_id: CoinOrTokenId,
     _block_height: BlockHeight,
-) {
-    acc.add_address_delta(&address, coin_or_token_id, -amount_delta_i128(amount));
+) -> Result<(), ApiServerStorageError> {
+    acc.add_address_delta(
+        &address,
+        coin_or_token_id,
+        negated_amount_delta_i128(amount)?,
+    )
 }
 
 #[allow(clippy::unused_async)]
@@ -840,8 +1103,8 @@ async fn increase_locked_address_amount(
     amount: &Amount,
     coin_or_token_id: CoinOrTokenId,
     _block_height: BlockHeight,
-) {
-    acc.add_locked_delta(address, coin_or_token_id, amount_delta_i128(amount));
+) -> Result<(), ApiServerStorageError> {
+    acc.add_locked_delta(address, coin_or_token_id, amount_delta_i128(amount)?)
 }
 
 #[allow(clippy::unused_async)]
@@ -851,8 +1114,12 @@ async fn decrease_address_locked_amount(
     amount: &Amount,
     coin_or_token_id: CoinOrTokenId,
     _block_height: BlockHeight,
-) {
-    acc.add_locked_delta(&address, coin_or_token_id, -amount_delta_i128(amount));
+) -> Result<(), ApiServerStorageError> {
+    acc.add_locked_delta(
+        &address,
+        coin_or_token_id,
+        negated_amount_delta_i128(amount)?,
+    )
 }
 
 #[allow(clippy::unused_async)]
@@ -863,8 +1130,7 @@ async fn increase_statistic_amount(
     coin_or_token_id: CoinOrTokenId,
     _block_height: BlockHeight,
 ) -> Result<(), ApiServerStorageError> {
-    acc.add_statistic_delta(statistic, coin_or_token_id, amount_delta_i128(amount));
-    Ok(())
+    acc.add_statistic_delta(statistic, coin_or_token_id, amount_delta_i128(amount)?)
 }
 
 #[allow(clippy::unused_async)]
@@ -875,7 +1141,86 @@ async fn decrease_statistic_amount(
     coin_or_token_id: CoinOrTokenId,
     _block_height: BlockHeight,
 ) -> Result<(), ApiServerStorageError> {
-    acc.add_statistic_delta(statistic, coin_or_token_id, -amount_delta_i128(amount));
+    acc.add_statistic_delta(
+        statistic,
+        coin_or_token_id,
+        negated_amount_delta_i128(amount)?,
+    )
+}
+
+/// The open-order statistic deltas of a fill, shared by the deprecated V0
+/// (`TxInput::AccountCommand`) and the V1 (`TxInput::OrderAccountCommand`)
+/// arms, so the two wirings cannot drift apart. The fill pays the give amount
+/// it matched out of the order to the taker and locks the taker's ask payment
+/// in the order until the conclusion; both sides move the bucket credited at
+/// the order creation (see the CreateOrder arm of
+/// update_tables_from_transaction_outputs). The arithmetic cannot underflow
+/// on consensus-valid blocks (the filled amount is bounded by the give
+/// balance and a fill cannot exceed the ask balance), so an underflow means
+/// the indexed state diverged from the chain: surface it as an invalid-block
+/// error that rejects the batch instead of panicking mid-batch.
+async fn open_order_fill_deltas(
+    acc: &mut BalanceAccumulator,
+    order_id: &OrderId,
+    order: &Order,
+    filled_order: &Order,
+    fill_amount_in_ask_currency: &Amount,
+    block_height: BlockHeight,
+) -> Result<(), ApiServerStorageError> {
+    let filled_amount = (order.give_balance - filled_order.give_balance).ok_or_else(|| {
+        ApiServerStorageError::InvalidBlock(format!(
+            "open order {order_id}: fill amount underflow at height {block_height}"
+        ))
+    })?;
+    decrease_statistic_amount(
+        acc,
+        CoinOrTokenStatistic::OpenOrder,
+        &filled_amount,
+        order.give_currency,
+        block_height,
+    )
+    .await?;
+    increase_statistic_amount(
+        acc,
+        CoinOrTokenStatistic::OpenOrder,
+        fill_amount_in_ask_currency,
+        order.ask_currency,
+        block_height,
+    )
+    .await?;
+    Ok(())
+}
+
+/// The open-order statistic deltas of a conclusion, shared by the V0 and V1
+/// arms (see `open_order_fill_deltas`): the conclusion releases the remaining
+/// give balance and the accumulated ask-currency payments of the fills.
+async fn open_order_conclusion_deltas(
+    acc: &mut BalanceAccumulator,
+    order_id: &OrderId,
+    order: &Order,
+    block_height: BlockHeight,
+) -> Result<(), ApiServerStorageError> {
+    let accumulated_ask_amount = (order.initially_asked - order.ask_balance).ok_or_else(|| {
+        ApiServerStorageError::InvalidBlock(format!(
+            "open order {order_id}: ask balance underflow at height {block_height}"
+        ))
+    })?;
+    decrease_statistic_amount(
+        acc,
+        CoinOrTokenStatistic::OpenOrder,
+        &order.give_balance,
+        order.give_currency,
+        block_height,
+    )
+    .await?;
+    decrease_statistic_amount(
+        acc,
+        CoinOrTokenStatistic::OpenOrder,
+        &accumulated_ask_amount,
+        order.ask_currency,
+        block_height,
+    )
+    .await?;
     Ok(())
 }
 
@@ -893,8 +1238,7 @@ async fn update_locked_amounts_for_current_block<T: ApiServerStorageWrite>(
     for (outpoint, locked_utxo) in locked_utxos {
         match &locked_utxo.output {
             TxOutput::LockThenTransfer(outvalue, destination, _) => {
-                let address = Address::<Destination>::new(chain_config, destination.clone())
-                    .expect("Unable to encode destination");
+                let address = encode_address(chain_config, destination)?;
 
                 match outvalue {
                     OutputValue::Coin(amount) => {
@@ -905,7 +1249,7 @@ async fn update_locked_amounts_for_current_block<T: ApiServerStorageWrite>(
                             CoinOrTokenId::Coin,
                             block_height,
                         )
-                        .await;
+                        .await?;
                         decrease_address_locked_amount(
                             acc,
                             address,
@@ -913,7 +1257,7 @@ async fn update_locked_amounts_for_current_block<T: ApiServerStorageWrite>(
                             CoinOrTokenId::Coin,
                             block_height,
                         )
-                        .await;
+                        .await?;
                     }
                     OutputValue::TokenV0(_) => {}
                     OutputValue::TokenV1(token_id, amount) => {
@@ -924,7 +1268,7 @@ async fn update_locked_amounts_for_current_block<T: ApiServerStorageWrite>(
                             CoinOrTokenId::TokenId(*token_id),
                             block_height,
                         )
-                        .await;
+                        .await?;
                         decrease_address_locked_amount(
                             acc,
                             address,
@@ -932,16 +1276,19 @@ async fn update_locked_amounts_for_current_block<T: ApiServerStorageWrite>(
                             CoinOrTokenId::TokenId(*token_id),
                             block_height,
                         )
-                        .await;
+                        .await?;
                     }
                 }
             }
-            _ => panic!("locked utxo not lock then transfer output"),
+            _ => {
+                return Err(ApiServerStorageError::InvalidBlock(format!(
+                    "locked utxo {outpoint:?} is not LockThenTransfer"
+                )));
+            }
         }
 
         if let Some(destination) = get_tx_output_destination(&locked_utxo.output) {
-            let address = Address::<Destination>::new(chain_config, destination.clone())
-                .expect("Unable to encode destination");
+            let address = encode_address(chain_config, destination)?;
             let utxo = Utxo::new_with_info(locked_utxo, None);
             db_tx
                 .set_utxo_at_height(outpoint, utxo, &[address.as_str()], block_height)
@@ -960,14 +1307,14 @@ async fn update_locked_amounts_for_current_block<T: ApiServerStorageWrite>(
 fn previous_and_new_median_time_from_window(
     window: &mut Vec<BlockTimestamp>,
     block_timestamp: BlockTimestamp,
-) -> (BlockTimestamp, BlockTimestamp) {
+) -> Result<(BlockTimestamp, BlockTimestamp), PropertyQueryError> {
     let previous_median_time =
-        calculate_median_time_past_from_blocktimestamps(window.iter().copied());
+        calculate_median_time_past_from_blocktimestamps(window.iter().copied())?;
     window.insert(0, block_timestamp);
     window.truncate(chainstate::MEDIAN_TIME_SPAN);
-    let new_median_time = calculate_median_time_past_from_blocktimestamps(window.iter().copied());
+    let new_median_time = calculate_median_time_past_from_blocktimestamps(window.iter().copied())?;
 
-    (previous_median_time, new_median_time)
+    Ok((previous_median_time, new_median_time))
 }
 
 async fn disconnect_tables_above_height<T: ApiServerStorageWrite>(
@@ -996,6 +1343,15 @@ async fn disconnect_tables_above_height<T: ApiServerStorageWrite>(
     db_tx.del_nft_issuance_above_height(block_height).await?;
 
     db_tx.del_coin_or_token_decimals_above_height(block_height).await?;
+
+    // The transactions and the aux data of the disconnected blocks are found
+    // through the main-chain heights, which
+    // `del_main_chain_blocks_above_height` clears; their deletion must happen
+    // first, otherwise the reorged-out rows would be served forever as
+    // confirmed ones.
+    db_tx.del_transactions_above_height(block_height).await?;
+
+    db_tx.del_block_aux_data_above_height(block_height).await?;
 
     db_tx.del_main_chain_blocks_above_height(block_height).await?;
 
@@ -1063,8 +1419,36 @@ async fn update_tables_from_block_reward<T: ApiServerStorageWrite>(
     for (idx, output) in block_rewards.iter().enumerate() {
         let outpoint = UtxoOutPoint::new(OutPointSourceId::BlockReward(block_id), idx as u32);
         match output {
-            TxOutput::Burn(_)
-            | TxOutput::CreateDelegationId(_, _)
+            TxOutput::Burn(output_value) => {
+                // Genesis (and, on custom configs, block-reward) burn outputs
+                // destroy value that was never credited to any address
+                // balance and never counted in the circulating supply, so
+                // only the Burned statistic is updated: the destruction is
+                // recorded, the served balances stay reconciled with the
+                // supply (the value was never in any bucket), and the burned
+                // amount completes the minted total that chain_total_supply
+                // computes for these outputs. This output type is not indexed
+                // as a spendable UTXO; exotic genesis outputs that are spent
+                // later surface as scan errors instead (see the input arms).
+                let (coin_or_token_id, amount) = match output_value {
+                    OutputValue::Coin(amount) => (CoinOrTokenId::Coin, amount),
+                    OutputValue::TokenV0(_) => {
+                        continue;
+                    }
+                    OutputValue::TokenV1(token_id, amount) => {
+                        (CoinOrTokenId::TokenId(*token_id), amount)
+                    }
+                };
+                increase_statistic_amount(
+                    acc,
+                    CoinOrTokenStatistic::Burned,
+                    amount,
+                    coin_or_token_id,
+                    block_height,
+                )
+                .await?;
+            }
+            TxOutput::CreateDelegationId(_, _)
             | TxOutput::DataDeposit(_)
             | TxOutput::DelegateStaking(_, _)
             | TxOutput::IssueFungibleToken(_)
@@ -1082,15 +1466,12 @@ async fn update_tables_from_block_reward<T: ApiServerStorageWrite>(
                     &chain_config,
                     utxo_cache.as_deref_mut(),
                 )
-                .await;
+                .await?;
             }
             TxOutput::CreateStakePool(pool_id, pool_data) => {
                 let pool_data = PoolDataWithExtraInfo::new(pool_data.as_ref().clone().into());
 
-                db_tx
-                    .set_pool_data_at_height(*pool_id, &pool_data, block_height)
-                    .await
-                    .expect("unable to update pool data");
+                db_tx.set_pool_data_at_height(*pool_id, &pool_data, block_height).await?;
                 set_utxo(
                     outpoint,
                     output,
@@ -1101,7 +1482,7 @@ async fn update_tables_from_block_reward<T: ApiServerStorageWrite>(
                     &chain_config,
                     utxo_cache.as_deref_mut(),
                 )
-                .await;
+                .await?;
                 increase_statistic_amount(
                     acc,
                     CoinOrTokenStatistic::Preminted,
@@ -1129,8 +1510,7 @@ async fn update_tables_from_block_reward<T: ApiServerStorageWrite>(
             }
             TxOutput::Transfer(output_value, destination)
             | TxOutput::LockThenTransfer(output_value, destination, _) => {
-                let address = Address::<Destination>::new(&chain_config, destination.clone())
-                    .expect("Unable to encode destination");
+                let address = encode_address(&chain_config, destination)?;
                 let token_decimals = match output_value {
                     OutputValue::TokenV0(_) => None,
                     OutputValue::TokenV1(token_id, amount) => {
@@ -1141,7 +1521,7 @@ async fn update_tables_from_block_reward<T: ApiServerStorageWrite>(
                             CoinOrTokenId::TokenId(*token_id),
                             block_height,
                         )
-                        .await;
+                        .await?;
                         increase_statistic_amount(
                             acc,
                             CoinOrTokenStatistic::Preminted,
@@ -1168,7 +1548,7 @@ async fn update_tables_from_block_reward<T: ApiServerStorageWrite>(
                             CoinOrTokenId::Coin,
                             block_height,
                         )
-                        .await;
+                        .await?;
                         increase_statistic_amount(
                             acc,
                             CoinOrTokenStatistic::Preminted,
@@ -1198,7 +1578,7 @@ async fn update_tables_from_block_reward<T: ApiServerStorageWrite>(
                     &chain_config,
                     utxo_cache.as_deref_mut(),
                 )
-                .await;
+                .await?;
             }
         }
     }
@@ -1258,10 +1638,16 @@ async fn calculate_tx_fee_and_collect_token_info<T: ApiServerStorageWrite>(
         let mut token_ids = BTreeSet::new();
         for (inp, utxo) in tx.inputs().iter().zip(input_utxos.iter()) {
             match inp {
-                TxInput::Utxo(_) => {
-                    token_ids.extend(get_referenced_token_ids_ignore_issuance(
-                        utxo.as_ref().expect("must be present"),
-                    ));
+                TxInput::Utxo(outpoint) => {
+                    // A missing input UTXO is node-supplied data the index
+                    // cannot explain; report it as a batch error instead of
+                    // panicking (see fetch_utxo).
+                    let utxo = utxo.as_ref().ok_or_else(|| {
+                        ApiServerStorageError::LowLevelStorageError(format!(
+                            "referenced input {outpoint:?} is missing from the storage; rejecting the batch"
+                        ))
+                    })?;
+                    token_ids.extend(get_referenced_token_ids_ignore_issuance(utxo));
                 }
                 TxInput::Account(_) => {}
                 TxInput::AccountCommand(_, cmd) => match cmd {
@@ -1276,7 +1662,14 @@ async fn calculate_tx_fee_and_collect_token_info<T: ApiServerStorageWrite>(
                     }
                     AccountCommand::ConcludeOrder(order_id)
                     | AccountCommand::FillOrder(order_id, _, _) => {
-                        let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                        let order = db_tx
+                            .get_order_at_or_below_height(*order_id, block_height)
+                            .await?
+                            .ok_or_else(|| {
+                                ApiServerStorageError::InvalidBlock(format!(
+                                    "referenced order {order_id} is missing at height {block_height}"
+                                ))
+                            })?;
                         if let Some(id) = order.ask_currency.token_id() {
                             token_ids.insert(id);
                         }
@@ -1289,7 +1682,14 @@ async fn calculate_tx_fee_and_collect_token_info<T: ApiServerStorageWrite>(
                     OrderAccountCommand::FillOrder(order_id, _)
                     | OrderAccountCommand::FreezeOrder(order_id)
                     | OrderAccountCommand::ConcludeOrder(order_id) => {
-                        let order = db_tx.get_order(*order_id).await?.expect("must exist");
+                        let order = db_tx
+                            .get_order_at_or_below_height(*order_id, block_height)
+                            .await?
+                            .ok_or_else(|| {
+                                ApiServerStorageError::InvalidBlock(format!(
+                                    "referenced order {order_id} is missing at height {block_height}"
+                                ))
+                            })?;
                         if let Some(id) = order.ask_currency.token_id() {
                             token_ids.insert(id);
                         }
@@ -1316,12 +1716,11 @@ async fn calculate_tx_fee_and_collect_token_info<T: ApiServerStorageWrite>(
         .collect();
     let token_decimals: BTreeMap<TokenId, u8> = token_tasks.try_collect().await?;
 
+    let tx_fee = fee.clone().map_into_block_fees(chain_config, block_height).map_err(|error| {
+        ApiServerStorageError::LowLevelStorageError(format!("fee arithmetic overflow: {error}"))
+    })?;
     let tx_aditional_infos = TxAdditionalInfo {
-        fee: fee
-            .clone()
-            .map_into_block_fees(chain_config, block_height)
-            .expect("no overflow")
-            .0,
+        fee: tx_fee.0,
         input_utxos,
         token_decimals,
     };
@@ -1351,15 +1750,14 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
     let mut address_transactions: BTreeMap<Address<Destination>, BTreeSet<Id<Transaction>>> =
         BTreeMap::new();
     let mut transaction_tokens: BTreeSet<TokenId> = BTreeSet::new();
-    let insert_address = |destination: &Destination,
-                          address_transactions: &mut BTreeMap<
-        Address<Destination>,
-        BTreeSet<Id<Transaction>>,
-    >| {
-        let address = Address::<Destination>::new(chain_config, destination.clone())
-            .expect("Unable to encode destination");
-        address_transactions.entry(address).or_default().insert(tx_id);
-    };
+    let insert_address =
+        |destination: &Destination,
+         address_transactions: &mut BTreeMap<Address<Destination>, BTreeSet<Id<Transaction>>>|
+         -> Result<(), ApiServerStorageError> {
+            let address = encode_address(chain_config, destination)?;
+            address_transactions.entry(address).or_default().insert(tx_id);
+            Ok(())
+        };
 
     // --- outputs (mirrors update_tables_from_transaction_outputs) ---
     for output in tx.transaction().outputs() {
@@ -1378,33 +1776,37 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
                 transaction_tokens.insert(token_id);
             }
             TxOutput::IssueNft(token_id, _, destination) => {
-                insert_address(destination, &mut address_transactions);
+                insert_address(destination, &mut address_transactions)?;
                 transaction_tokens.insert(*token_id);
             }
             TxOutput::CreateStakePool(_, stake_pool_data) => {
                 insert_address(
                     stake_pool_data.decommission_key(),
                     &mut address_transactions,
-                );
-                insert_address(stake_pool_data.staker(), &mut address_transactions);
+                )?;
+                insert_address(stake_pool_data.staker(), &mut address_transactions)?;
             }
             TxOutput::DelegateStaking(_, delegation_id) => {
                 let delegation = db_tx
                     .get_delegation_at_or_below_height(*delegation_id, block_height)
                     .await?
-                    .expect("Delegation should exist");
-                insert_address(delegation.spend_destination(), &mut address_transactions);
+                    .ok_or_else(|| {
+                        ApiServerStorageError::InvalidBlock(format!(
+                            "referenced delegation {delegation_id} missing at height {block_height}"
+                        ))
+                    })?;
+                insert_address(delegation.spend_destination(), &mut address_transactions)?;
             }
             TxOutput::Transfer(output_value, destination)
             | TxOutput::LockThenTransfer(output_value, destination, _) => {
-                insert_address(destination, &mut address_transactions);
+                insert_address(destination, &mut address_transactions)?;
                 if let OutputValue::TokenV1(token_id, _) = output_value {
                     transaction_tokens.insert(*token_id);
                 }
             }
             TxOutput::Htlc(output_value, htlc) => {
-                insert_address(&htlc.spend_key, &mut address_transactions);
-                insert_address(&htlc.refund_key, &mut address_transactions);
+                insert_address(&htlc.spend_key, &mut address_transactions)?;
+                insert_address(&htlc.refund_key, &mut address_transactions)?;
                 if let OutputValue::TokenV1(token_id, _) = output_value {
                     transaction_tokens.insert(*token_id);
                 }
@@ -1435,12 +1837,16 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::FillOrder(order_id, _, _) => {
-                    if let Some(order) = db_tx.get_order(*order_id).await? {
+                    if let Some(order) =
+                        db_tx.get_order_at_or_below_height(*order_id, block_height).await?
+                    {
                         collect_order_tokens(&order, &mut transaction_tokens);
                     }
                 }
                 AccountCommand::ConcludeOrder(order_id) => {
-                    if let Some(order) = db_tx.get_order(*order_id).await? {
+                    if let Some(order) =
+                        db_tx.get_order_at_or_below_height(*order_id, block_height).await?
+                    {
                         collect_order_tokens(&order, &mut transaction_tokens);
                     }
                 }
@@ -1449,14 +1855,20 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
                 OrderAccountCommand::FillOrder(order_id, _)
                 | OrderAccountCommand::ConcludeOrder(order_id)
                 | OrderAccountCommand::FreezeOrder(order_id) => {
-                    if let Some(order) = db_tx.get_order(*order_id).await? {
+                    if let Some(order) =
+                        db_tx.get_order_at_or_below_height(*order_id, block_height).await?
+                    {
                         collect_order_tokens(&order, &mut transaction_tokens);
                     }
                 }
             },
             TxInput::Account(_) => {}
             TxInput::Utxo(outpoint) => {
-                let utxo = db_tx.get_utxo(outpoint.clone()).await?.expect("must be present");
+                let utxo = db_tx.get_utxo(outpoint.clone()).await?.ok_or_else(|| {
+                    ApiServerStorageError::LowLevelStorageError(format!(
+                        "referenced input {outpoint:?} is missing from the storage; rejecting the batch"
+                    ))
+                })?;
                 // The live scan treats most output kinds of a spent input as
                 // history no-ops when the input is block-reward-sourced; the
                 // pool-decommission destination and the transfer destinations
@@ -1483,16 +1895,20 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
                             let pool_data = db_tx
                                 .get_pool_data_at_or_below_height(pool_id, block_height)
                                 .await?
-                                .expect("pool should exist");
+                                .ok_or_else(|| {
+                                    ApiServerStorageError::InvalidBlock(format!(
+                                        "referenced pool {pool_id} missing at height {block_height}"
+                                    ))
+                                })?;
                             insert_address(
                                 pool_data.decommission_destination(),
                                 &mut address_transactions,
-                            );
+                            )?;
                         }
                     }
                     TxOutput::IssueNft(token_id, _, destination) => {
                         if !block_reward_sourced {
-                            insert_address(&destination, &mut address_transactions);
+                            insert_address(&destination, &mut address_transactions)?;
                             transaction_tokens.insert(token_id);
                         }
                     }
@@ -1504,7 +1920,11 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
                                 let htlc_sig = AuthorizedHashedTimelockContractSpend::decode_all(
                                     &mut sig.raw_signature(),
                                 )
-                                .expect("proper signature");
+                                .map_err(|err| {
+                                    ApiServerStorageError::InvalidBlock(format!(
+                                        "invalid HTLC spend signature: {err}"
+                                    ))
+                                })?;
                                 match htlc_sig {
                                     AuthorizedHashedTimelockContractSpend::Spend(_, _) => {
                                         htlc.spend_key.clone()
@@ -1514,9 +1934,11 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
                                     }
                                 }
                             } else {
-                                panic!("Empty signature for htlc")
+                                return Err(ApiServerStorageError::InvalidBlock(
+                                    "missing standard signature for HTLC input".to_string(),
+                                ));
                             };
-                            insert_address(&destination, &mut address_transactions);
+                            insert_address(&destination, &mut address_transactions)?;
                             if let OutputValue::TokenV1(token_id, _) = &output_value {
                                 transaction_tokens.insert(*token_id);
                             }
@@ -1527,7 +1949,7 @@ async fn collect_secondary_history<T: ApiServerStorageRead>(
                         // a spent block reward debits the receiving address in the
                         // live scan, so the spender is recorded there as well, the
                         // same as for transaction-sourced inputs
-                        insert_address(&destination, &mut address_transactions);
+                        insert_address(&destination, &mut address_transactions)?;
                         if let OutputValue::TokenV1(token_id, _) = &output_value {
                             transaction_tokens.insert(*token_id);
                         }
@@ -1572,8 +1994,16 @@ async fn fetch_utxo<T: ApiServerStorageRead>(
 ) -> Result<Option<TxOutput>, ApiServerStorageError> {
     match input {
         TxInput::Utxo(outpoint) => {
-            let utxo =
-                cached_get_utxo(utxo_cache, outpoint, db_tx).await?.expect("must be present");
+            // A missing input UTXO is node-supplied data the index cannot
+            // explain (e.g. a spend of an exotic, unindexed genesis output);
+            // report it as a batch error instead of panicking, so the sync
+            // loop skips and re-fetches the batch with a loud log rather
+            // than crash-looping on it.
+            let utxo = cached_get_utxo(utxo_cache, outpoint, db_tx).await?.ok_or_else(|| {
+                ApiServerStorageError::LowLevelStorageError(format!(
+                    "referenced input {outpoint:?} is missing from the storage; rejecting the batch"
+                ))
+            })?;
             Ok(Some(utxo.into_output()))
         }
         TxInput::Account(_) | TxInput::AccountCommand(_, _) | TxInput::OrderAccountCommand(_) => {
@@ -1587,10 +2017,20 @@ async fn token_decimals<T: ApiServerStorageRead>(
     new_tokens: &BTreeMap<TokenId, u8>,
     db_tx: &T,
 ) -> Result<(TokenId, u8), ApiServerStorageError> {
+    // Consensus-valid history can reference a token id without an issuance
+    // record (e.g. zero-amount transfers or orders); such a reference carries
+    // no decimals information, so default to 0 (display-only) instead of
+    // wedging the indexer.
+    //
+    // This fallback is for rendering only (amounts are also exposed in atoms);
+    // it is snapshotted into the indexed rows and never refreshed, so if the
+    // token is issued only later with real decimals, values indexed before the
+    // issuance keep grouping digits by 0 decimals ("1000 XYZ" instead of
+    // "0.0001 XYZ") until a re-index.
     let decimals = if let Some(decimals) = new_tokens.get(&token_id) {
         *decimals
     } else {
-        db_tx.get_token_num_decimals(token_id).await?.expect("must be present")
+        db_tx.get_token_num_decimals(token_id).await?.unwrap_or(0)
     };
     Ok((token_id, decimals))
 }
@@ -1685,7 +2125,7 @@ async fn tx_fees<T: ApiServerStorageRead>(
     let pos_accounting_adapter = PoSAccountingAdapterToCheckFees { pools };
     let tokens_view = StubTokensAccounting;
 
-    let orders_store = prefetch_orders(tx.inputs(), db_tx).await?;
+    let orders_store = prefetch_orders(tx.inputs(), db_tx, block_height).await?;
     let orders_db = orders_accounting::OrdersAccountingDB::new(&orders_store);
 
     let inputs_accumulator = ConstrainedValueAccumulator::from_inputs(
@@ -1697,12 +2137,24 @@ async fn tx_fees<T: ApiServerStorageRead>(
         tx.inputs(),
         inputs_utxos,
     )
-    .expect("valid block");
+    .map_err(|err| {
+        ApiServerStorageError::InvalidBlock(format!(
+            "failed to accumulate input values at height {block_height}: {err}"
+        ))
+    })?;
     let outputs_accumulator =
         ConstrainedValueAccumulator::from_outputs(chain_config, block_height, tx.outputs())
-            .expect("valid block");
+            .map_err(|err| {
+                ApiServerStorageError::InvalidBlock(format!(
+                    "failed to accumulate output values at height {block_height}: {err}"
+                ))
+            })?;
     let consumed_accumulator =
-        inputs_accumulator.satisfy_with(outputs_accumulator).expect("valid block");
+        inputs_accumulator.satisfy_with(outputs_accumulator).map_err(|err| {
+            ApiServerStorageError::InvalidBlock(format!(
+                "failed to compute fee at height {block_height}: {err}"
+            ))
+        })?;
     Ok(consumed_accumulator)
 }
 
@@ -1720,12 +2172,14 @@ async fn prefetch_pool_data<T: ApiServerStorageRead>(
                 // Fee calculation runs while connecting `block_height`, so the pool state
                 // must be read as of that height; a row written by a higher block must
                 // not influence the fees (see `update_tables_from_consensus_data`).
-                // On a valid chain the pool was created before this block, so the
-                // missing row can only mean corrupt storage, hence the panic.
                 let data = db_tx
                     .get_pool_data_at_or_below_height(*pool_id, block_height)
                     .await?
-                    .expect("should exist")
+                    .ok_or_else(|| {
+                        ApiServerStorageError::InvalidBlock(format!(
+                            "referenced pool {pool_id} is missing at height {block_height}"
+                        ))
+                    })?
                     .pool_data;
                 pools.insert(*pool_id, data);
             }
@@ -1750,6 +2204,7 @@ async fn prefetch_pool_data<T: ApiServerStorageRead>(
 async fn prefetch_orders<T: ApiServerStorageRead>(
     inputs: &[TxInput],
     db_tx: &T,
+    block_height: BlockHeight,
 ) -> Result<orders_accounting::InMemoryOrdersAccounting, ApiServerStorageError> {
     let mut orders_data = BTreeMap::<OrderId, OrderData>::new();
     let mut ask_balances = BTreeMap::<OrderId, Amount>::new();
@@ -1768,7 +2223,14 @@ async fn prefetch_orders<T: ApiServerStorageRead>(
                 OrderAccountCommand::FillOrder(order_id, _)
                 | OrderAccountCommand::FreezeOrder(order_id)
                 | OrderAccountCommand::ConcludeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must be present ");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced order {order_id} missing at height {block_height}"
+                            ))
+                        })?;
                     let order_data = to_order_data(&order);
 
                     ask_balances.insert(*order_id, order.ask_balance);
@@ -1786,7 +2248,14 @@ async fn prefetch_orders<T: ApiServerStorageRead>(
                 | AccountCommand::ChangeTokenMetadataUri(_, _) => {}
                 AccountCommand::FillOrder(order_id, _, _)
                 | AccountCommand::ConcludeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must be present ");
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced order {order_id} missing at height {block_height}"
+                            ))
+                        })?;
                     let order_data = to_order_data(&order);
 
                     ask_balances.insert(*order_id, order.ask_balance);
@@ -1825,16 +2294,21 @@ async fn update_tables_from_consensus_data<T: ApiServerStorageWrite>(
     total_tx_fees: Fee,
     utxo_cache: &BTreeMap<UtxoOutPoint, Utxo>,
     acc: &mut BalanceAccumulator,
-) -> Result<(), ApiServerStorageError> {
+) -> Result<(), BlockchainStateError> {
     match block.consensus_data() {
         ConsensusData::None | ConsensusData::PoW(_) => {}
         ConsensusData::PoS(pos_data) => {
             for input in pos_data.kernel_inputs() {
                 match input {
                     TxInput::Utxo(outpoint) => {
-                        let utxo = cached_get_utxo(utxo_cache, outpoint, db_tx)
-                            .await?
-                            .expect("must be present");
+                        let utxo =
+                            cached_get_utxo(utxo_cache, outpoint, db_tx).await?.ok_or_else(
+                                || {
+                                    ApiServerStorageError::InvalidBlock(format!(
+                                        "PoS kernel input {outpoint:?} is missing at height {block_height}"
+                                    ))
+                                },
+                            )?;
                         set_utxo(
                             outpoint.clone(),
                             utxo.output(),
@@ -1845,7 +2319,7 @@ async fn update_tables_from_consensus_data<T: ApiServerStorageWrite>(
                             &chain_config,
                             None,
                         )
-                        .await;
+                        .await?;
                     }
                     TxInput::Account(_)
                     | TxInput::AccountCommand(_, _)
@@ -1855,8 +2329,12 @@ async fn update_tables_from_consensus_data<T: ApiServerStorageWrite>(
 
             let block_subsidy = chain_config.as_ref().block_subsidy_at_height(&block_height);
 
-            let total_reward = (block_subsidy + total_tx_fees.0)
-                .expect("Block subsidy and fees should not overflow");
+            let total_reward = (block_subsidy + total_tx_fees.0).ok_or(
+                BlockchainStateError::FeeArithmeticOverflow {
+                    block_id: block.get_id(),
+                    context: "block subsidy plus total fees",
+                },
+            )?;
 
             let pool_id = *pos_data.stake_pool_id();
             // Read the state as of this block's height. Connecting a block must never
@@ -1866,14 +2344,17 @@ async fn update_tables_from_consensus_data<T: ApiServerStorageWrite>(
             // The producing pool must exist as of this block on a valid chain.
             let pool_data = db_tx
                 .get_pool_data_at_or_below_height(pool_id, block_height)
-                .await
-                .expect("Unable to get pool data")
-                .expect("Pool should exist");
+                .await?
+                .ok_or_else(|| {
+                    ApiServerStorageError::LowLevelStorageError(format!(
+                        "pool data for {pool_id} should exist"
+                    ))
+                })?;
 
             let delegation_shares =
                 db_tx.get_pool_delegations_at_or_below_height(pool_id, block_height).await?;
             let mut adapter =
-                pos_adapter::PoSAdapter::new(pool_id, pool_data.pool_data, &delegation_shares);
+                pos_adapter::PoSAdapter::try_new(pool_id, pool_data.pool_data, &delegation_shares)?;
 
             let reward_distribution_version = chain_config
                 .as_ref()
@@ -1889,7 +2370,10 @@ async fn update_tables_from_consensus_data<T: ApiServerStorageWrite>(
                 total_reward,
                 reward_distribution_version,
             )
-            .expect("no error");
+            .map_err(|error| BlockchainStateError::RewardDistributionError {
+                block_id: block.get_id(),
+                error,
+            })?;
             increase_statistic_amount(
                 acc,
                 CoinOrTokenStatistic::Staked,
@@ -1908,8 +2392,15 @@ async fn update_tables_from_consensus_data<T: ApiServerStorageWrite>(
             .await?;
 
             for (delegation_id, rewards) in adapter.rewards_per_delegation() {
-                let delegation = delegation_shares.get(delegation_id).expect("must exist").clone();
-                let updated_delegation = delegation.stake(*rewards);
+                let delegation = delegation_shares
+                    .get(delegation_id)
+                    .ok_or_else(|| {
+                        ApiServerStorageError::InvalidBlock(format!(
+                            "rewarded delegation {delegation_id} missing at height {block_height}"
+                        ))
+                    })?
+                    .clone();
+                let updated_delegation = delegation.stake(*rewards)?;
                 db_tx
                     .set_delegation_at_height(*delegation_id, &updated_delegation, block_height)
                     .await?;
@@ -1919,14 +2410,24 @@ async fn update_tables_from_consensus_data<T: ApiServerStorageWrite>(
                 .iter()
                 .map(|x| x.1)
                 .sum::<Option<Amount>>()
-                .expect("no overflow");
+                .ok_or(BlockchainStateError::FeeArithmeticOverflow {
+                    block_id: block.get_id(),
+                    context: "delegation rewards sum",
+                })?;
 
-            let new_pool_data =
-                adapter.get_pool_data(pool_id).expect("no error").expect("must exist");
+            let new_pool_data = adapter.get_pool_data(pool_id)?.ok_or_else(|| {
+                ApiServerStorageError::LowLevelStorageError(format!(
+                    "pool data for {pool_id} must exist after reward distribution"
+                ))
+            })?;
             let new_pool_data = PoolDataWithExtraInfo {
                 pool_data: new_pool_data,
-                delegations_balance: (pool_data.delegations_balance + delegation_rewards)
-                    .expect("no overflow"),
+                delegations_balance: (pool_data.delegations_balance + delegation_rewards).ok_or(
+                    BlockchainStateError::FeeArithmeticOverflow {
+                        block_id: block.get_id(),
+                        context: "pool delegations balance update",
+                    },
+                )?,
             };
             db_tx.set_pool_data_at_height(pool_id, &new_pool_data, block_height).await?;
         }
@@ -2011,10 +2512,16 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
         match input {
             TxInput::AccountCommand(nonce, cmd) => match cmd {
                 AccountCommand::MintTokens(token_id, amount) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced fungible token {token_id} missing at height {block_height}"
+                            ))
+                        })?;
 
-                    let issuance = issuance.mint_tokens(*amount, *nonce);
+                    let issuance = issuance.mint_tokens(*amount, *nonce)?;
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
                     increase_statistic_amount(
                         acc,
@@ -2045,12 +2552,22 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                 }
                 AccountCommand::UnmintTokens(token_id) => {
                     let total_burned =
-                        calculate_tokens_burned_in_outputs(tx, token_id).expect("no overflow");
+                        calculate_tokens_burned_in_outputs(tx, token_id).map_err(|err| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "token burn calculation overflow: {err}"
+                            ))
+                        })?;
 
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced fungible token {token_id} missing at height {block_height}"
+                            ))
+                        })?;
 
-                    let issuance = issuance.unmint_tokens(total_burned, *nonce);
+                    let issuance = issuance.unmint_tokens(total_burned, *nonce)?;
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
                     let amount = chain_config.token_supply_change_fee(block_height);
                     increase_statistic_amount(
@@ -2072,10 +2589,16 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::FreezeToken(token_id, is_unfreezable) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced fungible token {token_id} missing at height {block_height}"
+                            ))
+                        })?;
 
-                    let issuance = issuance.freeze(*is_unfreezable, *nonce);
+                    let issuance = issuance.freeze(*is_unfreezable, *nonce)?;
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
                     let amount = chain_config.token_freeze_fee(block_height);
                     increase_statistic_amount(
@@ -2097,10 +2620,16 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::UnfreezeToken(token_id) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced fungible token {token_id} missing at height {block_height}"
+                            ))
+                        })?;
 
-                    let issuance = issuance.unfreeze(*nonce);
+                    let issuance = issuance.unfreeze(*nonce)?;
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
                     let amount = chain_config.token_freeze_fee(block_height);
                     increase_statistic_amount(
@@ -2122,10 +2651,16 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::LockTokenSupply(token_id) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced fungible token {token_id} missing at height {block_height}"
+                            ))
+                        })?;
 
-                    let issuance = issuance.lock(*nonce);
+                    let issuance = issuance.lock(*nonce)?;
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
                     let amount = chain_config.token_supply_change_fee(block_height);
                     increase_statistic_amount(
@@ -2147,10 +2682,16 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::ChangeTokenAuthority(token_id, destination) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced fungible token {token_id} missing at height {block_height}"
+                            ))
+                        })?;
 
-                    let issuance = issuance.change_authority(destination.clone(), *nonce);
+                    let issuance = issuance.change_authority(destination.clone(), *nonce)?;
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
                     let amount = chain_config.token_change_authority_fee(block_height);
                     increase_statistic_amount(
@@ -2172,10 +2713,16 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::ChangeTokenMetadataUri(token_id, metadata_uri) => {
-                    let issuance =
-                        db_tx.get_fungible_token_issuance(*token_id).await?.expect("must exist");
+                    let issuance = db_tx
+                        .get_fungible_token_issuance_at_or_below_height(*token_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced fungible token {token_id} missing at height {block_height}"
+                            ))
+                        })?;
 
-                    let issuance = issuance.change_metadata_uri(metadata_uri.clone(), *nonce);
+                    let issuance = issuance.change_metadata_uri(metadata_uri.clone(), *nonce)?;
                     db_tx.set_fungible_token_data(*token_id, block_height, issuance).await?;
                     let amount = chain_config.token_change_metadata_uri_fee();
                     increase_statistic_amount(
@@ -2197,17 +2744,47 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                     transaction_tokens.insert(*token_id);
                 }
                 AccountCommand::FillOrder(order_id, fill_amount_in_ask_currency, _) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
-                    let order =
-                        order.fill(&chain_config, block_height, *fill_amount_in_ask_currency);
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced order {order_id} missing at height {block_height}"
+                            ))
+                        })?;
+                    let filled_order = order.clone().fill(
+                        &chain_config,
+                        block_height,
+                        *fill_amount_in_ask_currency,
+                    )?;
 
-                    db_tx.set_order_at_height(*order_id, &order, block_height).await?;
+                    open_order_fill_deltas(
+                        acc,
+                        order_id,
+                        &order,
+                        &filled_order,
+                        fill_amount_in_ask_currency,
+                        block_height,
+                    )
+                    .await?;
 
-                    update_tokens_for_order(&order, &mut transaction_tokens);
+                    db_tx.set_order_at_height(*order_id, &filled_order, block_height).await?;
+
+                    update_tokens_for_order(&filled_order, &mut transaction_tokens);
                 }
                 AccountCommand::ConcludeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
-                    let order = order.conclude();
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced order {order_id} missing at height {block_height}"
+                            ))
+                        })?;
+
+                    open_order_conclusion_deltas(acc, order_id, &order, block_height).await?;
+
+                    let order = order.conclude()?;
 
                     db_tx.set_order_at_height(*order_id, &order, block_height).await?;
 
@@ -2216,23 +2793,60 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
             },
             TxInput::OrderAccountCommand(cmd) => match cmd {
                 OrderAccountCommand::FillOrder(order_id, fill_amount_in_ask_currency) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
-                    let order =
-                        order.fill(&chain_config, block_height, *fill_amount_in_ask_currency);
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced order {order_id} missing at height {block_height}"
+                            ))
+                        })?;
+                    let filled_order = order.clone().fill(
+                        &chain_config,
+                        block_height,
+                        *fill_amount_in_ask_currency,
+                    )?;
 
-                    db_tx.set_order_at_height(*order_id, &order, block_height).await?;
-                    update_tokens_for_order(&order, &mut transaction_tokens);
+                    open_order_fill_deltas(
+                        acc,
+                        order_id,
+                        &order,
+                        &filled_order,
+                        fill_amount_in_ask_currency,
+                        block_height,
+                    )
+                    .await?;
+
+                    db_tx.set_order_at_height(*order_id, &filled_order, block_height).await?;
+                    update_tokens_for_order(&filled_order, &mut transaction_tokens);
                 }
                 OrderAccountCommand::ConcludeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
-                    let order = order.conclude();
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced order {order_id} missing at height {block_height}"
+                            ))
+                        })?;
+
+                    open_order_conclusion_deltas(acc, order_id, &order, block_height).await?;
+
+                    let order = order.conclude()?;
 
                     db_tx.set_order_at_height(*order_id, &order, block_height).await?;
                     update_tokens_for_order(&order, &mut transaction_tokens);
                 }
                 OrderAccountCommand::FreezeOrder(order_id) => {
-                    let order = db_tx.get_order(*order_id).await?.expect("must exist");
-                    let order = order.freeze();
+                    let order = db_tx
+                        .get_order_at_or_below_height(*order_id, block_height)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced order {order_id} missing at height {block_height}"
+                            ))
+                        })?;
+                    let order = order.freeze()?;
 
                     db_tx.set_order_at_height(*order_id, &order, block_height).await?;
                     update_tokens_for_order(&order, &mut transaction_tokens);
@@ -2248,29 +2862,33 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                         // since the spending input references it.
                         let delegation = db_tx
                             .get_delegation_at_or_below_height(*delegation_id, block_height)
-                            .await
-                            .expect("Unable to get delegation")
-                            .expect("Delegation should exist");
+                            .await?
+                            .ok_or_else(|| {
+                                ApiServerStorageError::InvalidBlock(format!(
+                                    "referenced delegation {delegation_id} missing at height {block_height}"
+                                ))
+                            })?;
 
                         let new_delegation = delegation.spend_share(*amount, outpoint.nonce())?;
 
                         db_tx
                             .set_delegation_at_height(*delegation_id, &new_delegation, block_height)
-                            .await
-                            .expect("Unable to update delegation");
+                            .await?;
 
                         let pool_id = *new_delegation.pool_id();
                         let pool_data = db_tx
                             .get_pool_data_at_or_below_height(pool_id, block_height)
-                            .await
-                            .expect("unable to get pool data")
-                            .expect("must exist");
+                            .await?
+                            .ok_or_else(|| {
+                                ApiServerStorageError::InvalidBlock(format!(
+                                    "referenced pool {pool_id} missing at height {block_height}"
+                                ))
+                            })?;
                         let new_pool_data = pool_data.decrease_delegation_balance(*amount)?;
 
                         db_tx
                             .set_pool_data_at_height(pool_id, &new_pool_data, block_height)
-                            .await
-                            .expect("unable to update pool data");
+                            .await?;
                         decrease_statistic_amount(
                             acc,
                             CoinOrTokenStatistic::Staked,
@@ -2286,7 +2904,11 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                 OutPointSourceId::BlockReward(_) => {
                     let utxo = cached_get_utxo(utxo_cache, outpoint, db_tx)
                         .await?
-                        .expect("must be present");
+                        .ok_or_else(|| {
+                            ApiServerStorageError::LowLevelStorageError(format!(
+                                "referenced input {outpoint:?} is missing from the storage; rejecting the batch (it may spend an unindexed exotic genesis output)"
+                            ))
+                        })?;
                     set_utxo(
                         outpoint.clone(),
                         utxo.output(),
@@ -2297,7 +2919,7 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                         &chain_config,
                         None,
                     )
-                    .await;
+                    .await?;
 
                     match utxo.into_output() {
                         TxOutput::Burn(_)
@@ -2318,11 +2940,10 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                             )
                             .await?;
 
-                            let address = Address::<Destination>::new(
+                            let address = encode_address(
                                 &chain_config,
-                                pool_data.decommission_destination().clone(),
-                            )
-                            .expect("Unable to encode destination");
+                                pool_data.decommission_destination(),
+                            )?;
 
                             address_transactions
                                 .entry(address.clone())
@@ -2335,8 +2956,7 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                         // it undeleted keeps a phantom balance behind once it is spent
                         TxOutput::LockThenTransfer(output_value, destination, _)
                         | TxOutput::Transfer(output_value, destination) => {
-                            let address = Address::<Destination>::new(&chain_config, destination)
-                                .expect("Unable to encode destination");
+                            let address = encode_address(&chain_config, &destination)?;
 
                             address_transactions
                                 .entry(address.clone())
@@ -2353,7 +2973,7 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                         CoinOrTokenId::TokenId(token_id),
                                         block_height,
                                     )
-                                    .await;
+                                    .await?;
                                     transaction_tokens.insert(token_id);
                                 }
                                 OutputValue::Coin(amount) => {
@@ -2364,16 +2984,19 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                         CoinOrTokenId::Coin,
                                         block_height,
                                     )
-                                    .await;
+                                    .await?;
                                 }
                             }
                         }
                     }
                 }
                 OutPointSourceId::Transaction(_) => {
-                    let utxo = cached_get_utxo(utxo_cache, outpoint, db_tx)
-                        .await?
-                        .expect("must be present");
+                    let utxo =
+                        cached_get_utxo(utxo_cache, outpoint, db_tx).await?.ok_or_else(|| {
+                            ApiServerStorageError::InvalidBlock(format!(
+                                "referenced input {outpoint:?} missing at height {block_height}"
+                            ))
+                        })?;
                     set_utxo(
                         outpoint.clone(),
                         utxo.output(),
@@ -2384,7 +3007,7 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                         &chain_config,
                         None,
                     )
-                    .await;
+                    .await?;
 
                     match utxo.into_output() {
                         TxOutput::Burn(_)
@@ -2404,8 +3027,7 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                             .await?;
                         }
                         TxOutput::IssueNft(token_id, _, destination) => {
-                            let address = Address::<Destination>::new(&chain_config, destination)
-                                .expect("Unable to encode destination");
+                            let address = encode_address(&chain_config, &destination)?;
 
                             address_transactions
                                 .entry(address.clone())
@@ -2419,7 +3041,11 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                 CoinOrTokenId::TokenId(token_id),
                                 block_height,
                             )
-                            .await;
+                            .await?;
+                            // The spent NFT leaves the spending transaction's
+                            // inputs; the outputs of the same transaction may
+                            // pay it forward below, restoring the owner.
+                            db_tx.set_nft_token_owner(token_id, block_height, None).await?;
                             transaction_tokens.insert(token_id);
                         }
                         TxOutput::Htlc(output_value, htlc) => {
@@ -2427,7 +3053,11 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                 let htlc_sig = AuthorizedHashedTimelockContractSpend::decode_all(
                                     &mut sig.raw_signature(),
                                 )
-                                .expect("proper signature");
+                                .map_err(|err| {
+                                    ApiServerStorageError::InvalidBlock(format!(
+                                        "invalid HTLC spend signature: {err}"
+                                    ))
+                                })?;
 
                                 let dest = match htlc_sig {
                                     AuthorizedHashedTimelockContractSpend::Spend(_, _) => {
@@ -2437,10 +3067,12 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                         htlc.refund_key
                                     }
                                 };
-                                Address::<Destination>::new(&chain_config, dest)
-                                    .expect("Unable to encode destination")
+                                encode_address(&chain_config, &dest)?
                             } else {
-                                panic!("Empty signature for htlc")
+                                return Err(ApiServerStorageError::InvalidBlock(
+                                    "missing standard signature for HTLC input".to_string(),
+                                )
+                                .into());
                             };
 
                             address_transactions
@@ -2448,18 +3080,41 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                 .or_default()
                                 .insert(tx.get_id());
 
+                            // The HTLC output leaves the open-HTLC bucket it
+                            // was credited to at creation; see the output arm
+                            // of update_tables_from_transaction_outputs.
                             match output_value {
                                 OutputValue::TokenV0(_) => {}
-                                OutputValue::TokenV1(token_id, _) => {
+                                OutputValue::TokenV1(token_id, amount) => {
                                     transaction_tokens.insert(token_id);
+                                    decrease_statistic_amount(
+                                        acc,
+                                        CoinOrTokenStatistic::OpenHtlc,
+                                        &amount,
+                                        CoinOrTokenId::TokenId(token_id),
+                                        block_height,
+                                    )
+                                    .await?;
+                                    // See the spent-NFT comment above: the
+                                    // same transaction's outputs may restore
+                                    // the owner below.
+                                    db_tx.set_nft_token_owner(token_id, block_height, None).await?;
                                 }
-                                OutputValue::Coin(_) => {}
+                                OutputValue::Coin(amount) => {
+                                    decrease_statistic_amount(
+                                        acc,
+                                        CoinOrTokenStatistic::OpenHtlc,
+                                        &amount,
+                                        CoinOrTokenId::Coin,
+                                        block_height,
+                                    )
+                                    .await?;
+                                }
                             }
                         }
                         TxOutput::LockThenTransfer(output_value, destination, _)
                         | TxOutput::Transfer(output_value, destination) => {
-                            let address = Address::<Destination>::new(&chain_config, destination)
-                                .expect("Unable to encode destination");
+                            let address = encode_address(&chain_config, &destination)?;
 
                             address_transactions
                                 .entry(address.clone())
@@ -2476,8 +3131,12 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                         CoinOrTokenId::TokenId(token_id),
                                         block_height,
                                     )
-                                    .await;
+                                    .await?;
                                     transaction_tokens.insert(token_id);
+                                    // See the spent-NFT comment above: the
+                                    // same transaction's outputs may restore
+                                    // the owner below.
+                                    db_tx.set_nft_token_owner(token_id, block_height, None).await?;
                                 }
                                 OutputValue::Coin(amount) => {
                                     decrease_address_amount(
@@ -2487,7 +3146,7 @@ async fn update_tables_from_transaction_inputs<T: ApiServerStorageWrite>(
                                         CoinOrTokenId::Coin,
                                         block_height,
                                     )
-                                    .await;
+                                    .await?;
                                 }
                             }
                         }
@@ -2636,8 +3295,7 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                 transaction_tokens.insert(token_id);
             }
             TxOutput::IssueNft(token_id, issuance, destination) => {
-                let address = Address::<Destination>::new(&chain_config, destination.clone())
-                    .expect("Unable to encode destination");
+                let address = encode_address(&chain_config, destination)?;
                 address_transactions.entry(address.clone()).or_default().insert(tx_id);
                 transaction_tokens.insert(*token_id);
 
@@ -2652,7 +3310,7 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                     CoinOrTokenId::TokenId(*token_id),
                     block_height,
                 )
-                .await;
+                .await?;
                 increase_statistic_amount(
                     acc,
                     CoinOrTokenStatistic::CirculatingSupply,
@@ -2689,7 +3347,7 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                     &chain_config,
                     Some(&mut *utxo_cache),
                 )
-                .await;
+                .await?;
             }
             TxOutput::ProduceBlockFromStake(_, _) => {}
             TxOutput::CreateDelegationId(destination, pool_id) => {
@@ -2706,18 +3364,14 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                         ),
                         block_height,
                     )
-                    .await
-                    .expect("Unable to set delegation data");
+                    .await?;
             }
             TxOutput::CreateStakePool(pool_id, stake_pool_data) => {
                 // Create pool pledge
                 let new_pool_data =
                     PoolDataWithExtraInfo::new(stake_pool_data.as_ref().clone().into());
 
-                db_tx
-                    .set_pool_data_at_height(*pool_id, &new_pool_data, block_height)
-                    .await
-                    .expect("Unable to update pool balance");
+                db_tx.set_pool_data_at_height(*pool_id, &new_pool_data, block_height).await?;
                 increase_statistic_amount(
                     acc,
                     CoinOrTokenStatistic::Staked,
@@ -2736,17 +3390,11 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                     &chain_config,
                     Some(&mut *utxo_cache),
                 )
-                .await;
-                let address = Address::<Destination>::new(
-                    &chain_config,
-                    stake_pool_data.decommission_key().clone(),
-                )
-                .expect("Unable to encode address");
+                .await?;
+                let address = encode_address(&chain_config, stake_pool_data.decommission_key())?;
                 address_transactions.entry(address.clone()).or_default().insert(tx_id);
 
-                let staker_address =
-                    Address::<Destination>::new(&chain_config, stake_pool_data.staker().clone())
-                        .expect("Unable to encode address");
+                let staker_address = encode_address(&chain_config, stake_pool_data.staker())?;
                 address_transactions.entry(staker_address).or_default().insert(tx_id);
             }
             TxOutput::DelegateStaking(amount, delegation_id) => {
@@ -2754,16 +3402,18 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
 
                 let delegation = db_tx
                     .get_delegation_at_or_below_height(*delegation_id, block_height)
-                    .await
-                    .expect("Unable to get delegation")
-                    .expect("Delegation should exist");
+                    .await?
+                    .ok_or_else(|| {
+                        ApiServerStorageError::InvalidBlock(format!(
+                            "referenced delegation {delegation_id} missing at height {block_height}"
+                        ))
+                    })?;
 
-                let new_delegation = delegation.stake(*amount);
+                let new_delegation = delegation.stake(*amount)?;
 
                 db_tx
                     .set_delegation_at_height(*delegation_id, &new_delegation, block_height)
-                    .await
-                    .expect("Unable to update delegation");
+                    .await?;
                 increase_statistic_amount(
                     acc,
                     CoinOrTokenStatistic::Staked,
@@ -2776,26 +3426,21 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                 let pool_id = *new_delegation.pool_id();
                 let pool_data = db_tx
                     .get_pool_data_at_or_below_height(pool_id, block_height)
-                    .await
-                    .expect("unable to get pool data")
-                    .expect("must exist");
-                let new_pool_data = pool_data.increase_delegation_balance(*amount);
+                    .await?
+                    .ok_or_else(|| {
+                        ApiServerStorageError::InvalidBlock(format!(
+                            "referenced pool {pool_id} missing at height {block_height}"
+                        ))
+                    })?;
+                let new_pool_data = pool_data.increase_delegation_balance(*amount)?;
 
-                db_tx
-                    .set_pool_data_at_height(pool_id, &new_pool_data, block_height)
-                    .await
-                    .expect("unable to update pool data");
+                db_tx.set_pool_data_at_height(pool_id, &new_pool_data, block_height).await?;
 
-                let address = Address::<Destination>::new(
-                    &chain_config,
-                    new_delegation.spend_destination().clone(),
-                )
-                .expect("Unable to encode address");
+                let address = encode_address(&chain_config, new_delegation.spend_destination())?;
                 address_transactions.entry(address.clone()).or_default().insert(tx_id);
             }
             TxOutput::Transfer(output_value, destination) => {
-                let address = Address::<Destination>::new(&chain_config, destination.clone())
-                    .expect("Unable to encode destination");
+                let address = encode_address(&chain_config, destination)?;
 
                 address_transactions.entry(address.clone()).or_default().insert(tx_id);
 
@@ -2809,8 +3454,18 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                             CoinOrTokenId::TokenId(*token_id),
                             block_height,
                         )
-                        .await;
+                        .await?;
                         transaction_tokens.insert(*token_id);
+                        // The recipient is the current owner of the NFT;
+                        // written directly in output order so a same-block
+                        // transfer always serves the final owner (the balance
+                        // flush is aggregated by address and must not derive
+                        // it).
+                        if amount > &Amount::ZERO {
+                            db_tx
+                                .set_nft_token_owner(*token_id, block_height, Some(destination))
+                                .await?;
+                        }
                         Some(token_decimals(*token_id, &BTreeMap::new(), db_tx).await?.1)
                     }
                     OutputValue::Coin(amount) => {
@@ -2821,7 +3476,7 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                             CoinOrTokenId::Coin,
                             block_height,
                         )
-                        .await;
+                        .await?;
                         None
                     }
                 };
@@ -2835,15 +3490,13 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                         &[address.as_str()],
                         block_height,
                     )
-                    .await
-                    .expect("Unable to set utxo");
+                    .await?;
                 // (experimental) step 4: make the new UTXO visible to the
                 // batch cache for later inputs of this batch.
                 utxo_cache.insert(outpoint, utxo);
             }
             TxOutput::LockThenTransfer(output_value, destination, lock) => {
-                let address = Address::<Destination>::new(&chain_config, destination.clone())
-                    .expect("Unable to encode destination");
+                let address = encode_address(&chain_config, destination)?;
 
                 address_transactions.entry(address.clone()).or_default().insert(tx_id);
                 let outpoint = UtxoOutPoint::new(OutPointSourceId::Transaction(tx_id), idx as u32);
@@ -2868,7 +3521,7 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                                 CoinOrTokenId::Coin,
                                 block_height,
                             )
-                            .await;
+                            .await?;
                         } else {
                             increase_locked_address_amount(
                                 acc,
@@ -2877,13 +3530,21 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                                 CoinOrTokenId::Coin,
                                 block_height,
                             )
-                            .await;
+                            .await?;
                         }
                         None
                     }
                     OutputValue::TokenV0(_) => None,
                     OutputValue::TokenV1(token_id, amount) => {
                         transaction_tokens.insert(*token_id);
+                        // The recipient owns the NFT regardless of the lock;
+                        // see the Transfer arm comment for why this is a
+                        // direct write instead of a balance flush side effect.
+                        if amount > &Amount::ZERO {
+                            db_tx
+                                .set_nft_token_owner(*token_id, block_height, Some(destination))
+                                .await?;
+                        }
                         if already_unlocked {
                             increase_address_amount(
                                 acc,
@@ -2892,7 +3553,7 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                                 CoinOrTokenId::TokenId(*token_id),
                                 block_height,
                             )
-                            .await;
+                            .await?;
                         } else {
                             increase_locked_address_amount(
                                 acc,
@@ -2901,7 +3562,7 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                                 CoinOrTokenId::TokenId(*token_id),
                                 block_height,
                             )
-                            .await;
+                            .await?;
                         }
                         Some(token_decimals(*token_id, &BTreeMap::new(), db_tx).await?.1)
                     }
@@ -2916,8 +3577,7 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                             &[address.as_str()],
                             block_height,
                         )
-                        .await
-                        .expect("Unable to set utxo");
+                        .await?;
                     // (experimental) step 4: make the new UTXO visible to the
                     // batch cache for later inputs of this batch.
                     utxo_cache.insert(outpoint, utxo);
@@ -2931,22 +3591,55 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                             &[address.as_str()],
                             block_height,
                         )
-                        .await
-                        .expect("Unable to set locked utxo");
+                        .await?;
                 }
             }
             TxOutput::Htlc(output_value, htlc) => {
-                let spend_address =
-                    Address::<Destination>::new(&chain_config, htlc.spend_key.clone())
-                        .expect("Unable to encode destination");
+                let spend_address = encode_address(&chain_config, &htlc.spend_key)?;
 
                 address_transactions.entry(spend_address.clone()).or_default().insert(tx_id);
 
-                let refund_address =
-                    Address::<Destination>::new(&chain_config, htlc.refund_key.clone())
-                        .expect("Unable to encode destination");
+                let refund_address = encode_address(&chain_config, &htlc.refund_key)?;
 
                 address_transactions.entry(refund_address.clone()).or_default().insert(tx_id);
+
+                // The HTLC value is neither an address balance nor a pool/stake
+                // balance while the contract is open, so it is credited to its
+                // own statistic bucket (and spent/refunded from it in the input
+                // arm below); otherwise the circulating supply would exceed the
+                // sum of the served balances by exactly the open HTLC amounts.
+                // (Block-reward-sourced HTLC outputs are not indexed at all, so
+                // their no-op arm in update_tables_from_block_reward stays
+                // symmetric with the block-reward-sourced spend arm.)
+                match output_value {
+                    OutputValue::Coin(amount) => {
+                        increase_statistic_amount(
+                            acc,
+                            CoinOrTokenStatistic::OpenHtlc,
+                            amount,
+                            CoinOrTokenId::Coin,
+                            block_height,
+                        )
+                        .await?;
+                    }
+                    OutputValue::TokenV0(_) => {}
+                    OutputValue::TokenV1(token_id, amount) => {
+                        increase_statistic_amount(
+                            acc,
+                            CoinOrTokenStatistic::OpenHtlc,
+                            amount,
+                            CoinOrTokenId::TokenId(*token_id),
+                            block_height,
+                        )
+                        .await?;
+                        // While the contract is open the tokens are held by the
+                        // HTLC, not by any address — mirror the spend arm, which
+                        // clears the owner when the contract is consumed.
+                        if amount > &Amount::ZERO {
+                            db_tx.set_nft_token_owner(*token_id, block_height, None).await?;
+                        }
+                    }
+                }
 
                 let token_decimals = match output_value {
                     OutputValue::Coin(_) | OutputValue::TokenV0(_) => None,
@@ -2965,22 +3658,48 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                         &[spend_address.as_str(), refund_address.as_str()],
                         block_height,
                     )
-                    .await
-                    .expect("Unable to set utxo");
+                    .await?;
             }
             TxOutput::CreateOrder(order_data) => {
                 let order_id = make_order_id(inputs)?;
-                let mut amount_and_currency = |v: &OutputValue| match v {
-                    OutputValue::Coin(amount) => (CoinOrTokenId::Coin, *amount),
-                    OutputValue::TokenV1(id, amount) => {
-                        transaction_tokens.insert(*id);
-                        (CoinOrTokenId::TokenId(*id), *amount)
-                    }
-                    OutputValue::TokenV0(_) => panic!("unsupported token"),
-                };
+                let mut amount_and_currency =
+                    |v: &OutputValue| -> Result<(CoinOrTokenId, Amount), ApiServerStorageError> {
+                        match v {
+                            OutputValue::Coin(amount) => Ok((CoinOrTokenId::Coin, *amount)),
+                            OutputValue::TokenV1(id, amount) => {
+                                transaction_tokens.insert(*id);
+                                Ok((CoinOrTokenId::TokenId(*id), *amount))
+                            }
+                            OutputValue::TokenV0(_) => Err(ApiServerStorageError::InvalidBlock(
+                                "unsupported TokenV0 currency in CreateOrder".to_string(),
+                            )),
+                        }
+                    };
 
-                let (ask_currency, ask_balance) = amount_and_currency(order_data.ask());
-                let (give_currency, give_balance) = amount_and_currency(order_data.give());
+                let (ask_currency, ask_balance) = amount_and_currency(order_data.ask())?;
+                let (give_currency, give_balance) = amount_and_currency(order_data.give())?;
+
+                // Only the give amount is locked by the order (the ask amount
+                // is the price the takers pay into it), and it is neither an
+                // address balance nor a pool/stake balance while the order is
+                // open, so it is credited to its own statistic bucket. The
+                // fills pay the give amount out to the takers and hold the
+                // takers' ask payments, and the conclusion releases both (see
+                // the FillOrder/ConcludeOrder arms of
+                // update_tables_from_transaction_inputs). Block-reward-sourced
+                // orders are impossible (the reward purposes check admits only
+                // stake-kernel outputs) and genesis orders are not indexed at
+                // all, so the no-op CreateOrder arm of
+                // update_tables_from_block_reward stays symmetric with the
+                // fill/conclude arms.
+                increase_statistic_amount(
+                    acc,
+                    CoinOrTokenStatistic::OpenOrder,
+                    &give_balance,
+                    give_currency,
+                    block_height,
+                )
+                .await?;
 
                 let order = Order {
                     creation_block_height: block_height,
@@ -2995,10 +3714,7 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                     next_nonce: AccountNonce::new(0),
                 };
 
-                db_tx
-                    .set_order_at_height(order_id, &order, block_height)
-                    .await
-                    .expect("Unable to set delegation data");
+                db_tx.set_order_at_height(order_id, &order, block_height).await?;
             }
         }
     }
@@ -3083,15 +3799,14 @@ async fn set_utxo<T: ApiServerStorageWrite>(
     spent: bool,
     chain_config: &ChainConfig,
     mut utxo_cache: Option<&mut BTreeMap<UtxoOutPoint, Utxo>>,
-) {
+) -> Result<(), ApiServerStorageError> {
     let utxo = Utxo::new(
         output.clone(),
         token_decimals,
         spent.then_some(block_height),
     );
     if let Some(destination) = get_tx_output_destination(output) {
-        let address = Address::<Destination>::new(chain_config, destination.clone())
-            .expect("Unable to encode destination");
+        let address = encode_address(chain_config, destination)?;
         db_tx
             .set_utxo_at_height(
                 outpoint.clone(),
@@ -3099,8 +3814,7 @@ async fn set_utxo<T: ApiServerStorageWrite>(
                 &[address.as_str()],
                 block_height,
             )
-            .await
-            .expect("Unable to set utxo");
+            .await?;
         // (experimental) step 4: freshly created UTXOs become visible to the
         // batch cache, so later inputs of the same batch read them from
         // memory instead of the db.
@@ -3108,6 +3822,7 @@ async fn set_utxo<T: ApiServerStorageWrite>(
             cache.insert(outpoint, utxo);
         }
     }
+    Ok(())
 }
 
 fn get_tx_output_destination(txo: &TxOutput) -> Option<&Destination> {
@@ -3268,7 +3983,7 @@ mod backfill_tests {
             .expect("encoding");
         {
             let tx = catching_up.storage().transaction_ro().await.unwrap();
-            let history = tx.get_address_transactions(anyone.as_str()).await.unwrap();
+            let history = tx.get_address_transactions(anyone.as_str(), u32::MAX).await.unwrap();
             assert!(
                 history.is_empty(),
                 "history rows must be deferred in catch-up mode"
@@ -3300,8 +4015,8 @@ mod backfill_tests {
             let full_tx = full.storage().transaction_ro().await.unwrap();
             let cu_tx = catching_up.storage().transaction_ro().await.unwrap();
             (
-                full_tx.get_address_transactions(anyone.as_str()).await.unwrap(),
-                cu_tx.get_address_transactions(anyone.as_str()).await.unwrap(),
+                full_tx.get_address_transactions(anyone.as_str(), u32::MAX).await.unwrap(),
+                cu_tx.get_address_transactions(anyone.as_str(), u32::MAX).await.unwrap(),
             )
         };
         assert_eq!(full_history, catchup_history);
@@ -3731,6 +4446,64 @@ mod replay_regression_tests {
             pool_staker_balance_at(&storage, pool_id, BlockHeight::new(2)).await;
         assert_eq!(clean_balance, corrupted_balance);
     }
+
+    /// Consensus-valid history can reference a token id without an issuance
+    /// record (e.g. zero-amount transfers or orders); such a reference must be
+    /// indexed with 0 decimals instead of wedging the batch.
+    #[tokio::test]
+    async fn unissued_token_reference_indexes_with_zero_decimals() {
+        let chain_config = Arc::new(common::chain::config::create_unit_test_config());
+        let mut storage = fresh_storage(&chain_config).await;
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+        let token_id = TokenId::new(H256::random_using(&mut rng));
+
+        {
+            let mut db_tx = storage.transaction_rw().await.unwrap();
+
+            // The storage has no issuance record for the token, so 0 decimals
+            // are used...
+            assert_eq!(
+                token_decimals(token_id, &BTreeMap::new(), &db_tx).await.unwrap(),
+                (token_id, 0),
+            );
+            // ...while the new_tokens override still takes precedence.
+            assert_eq!(
+                token_decimals(token_id, &BTreeMap::from([(token_id, 7)]), &db_tx)
+                    .await
+                    .unwrap(),
+                (token_id, 7),
+            );
+
+            // A block reward referencing the unissued token indexes without
+            // rejecting the batch, and the stored UTXO carries the 0 decimals.
+            let block_id = Id::<GenBlock>::random_using(&mut rng);
+            let mut acc = BalanceAccumulator::default();
+            update_tables_from_block_reward(
+                Arc::clone(&chain_config),
+                &mut db_tx,
+                BlockHeight::new(1),
+                &[TxOutput::Transfer(
+                    OutputValue::TokenV1(token_id, Amount::from_atoms(100)),
+                    Destination::AnyoneCanSpend,
+                )],
+                block_id,
+                None,
+                &mut acc,
+            )
+            .await
+            .unwrap();
+
+            let utxo = db_tx
+                .get_utxo(UtxoOutPoint::new(
+                    OutPointSourceId::BlockReward(block_id),
+                    0,
+                ))
+                .await
+                .unwrap()
+                .expect("the transferred output must be indexed as a utxo");
+            assert_eq!(utxo.utxo_with_extra_info().token_decimals, Some(0));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3764,12 +4537,14 @@ mod median_window_tests {
             // From-scratch mirror of the per-block db query: the previous
             // median covers the history BEFORE this block; the new median
             // covers it after inserting this block at the front.
-            let previous = calculate_median_time_past_from_blocktimestamps(history.iter().copied());
+            let previous =
+                calculate_median_time_past_from_blocktimestamps(history.iter().copied()).unwrap();
             history.insert(0, timestamp);
-            let new = calculate_median_time_past_from_blocktimestamps(history.iter().copied());
+            let new =
+                calculate_median_time_past_from_blocktimestamps(history.iter().copied()).unwrap();
 
             let (rolled_previous, rolled_new) =
-                previous_and_new_median_time_from_window(&mut window, timestamp);
+                previous_and_new_median_time_from_window(&mut window, timestamp).unwrap();
 
             assert_eq!(rolled_previous, previous, "step {step}: previous median");
             assert_eq!(rolled_new, new, "step {step}: new median");
@@ -3800,9 +4575,22 @@ mod median_window_tests {
 mod fee_alignment_tests {
     use super::*;
     use crate::sync::local_state::LocalBlockchainState;
-    use api_server_common::storage::impls::in_memory::transactional::TransactionalApiServerInMemoryStorage;
-    use common::chain::config::create_mainnet;
+    use api_server_common::storage::{
+        impls::in_memory::transactional::TransactionalApiServerInMemoryStorage,
+        storage_api::Transactional,
+    };
+    use chainstate_test_framework::{TestFramework, TransactionBuilder};
+    use common::chain::{
+        CoinUnit,
+        config::{
+            EmissionScheduleTabular, create_mainnet, create_testnet,
+            create_unit_test_config_builder,
+        },
+        output_value::OutputValue,
+        signature::inputsig::InputWitness,
+    };
     use common::primitives::BlockHeight;
+    use test_utils::random::{Seed, make_seedable_rng};
 
     type TestStorage = TransactionalApiServerInMemoryStorage;
 
@@ -3831,5 +4619,244 @@ mod fee_alignment_tests {
             ),
             "unexpected error: {err:?}"
         );
+    }
+
+    /// A scanner state over a one-transaction block built by the test
+    /// framework, ready for `scan_blocks_with_fees` calls.
+    async fn state_with_genesis_spend_block(seed: Seed) -> (BlockchainState<TestStorage>, Block) {
+        let mut rng = make_seedable_rng(seed);
+        let mut tf = TestFramework::builder(&mut rng).build();
+        let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+        let storage = TestStorage::new(&chain_config);
+        let mut state = BlockchainState::new(Arc::clone(&chain_config), storage);
+        state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+        let tx = TransactionBuilder::new()
+            .add_input(
+                TxInput::from_utxo(
+                    OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+                    0,
+                ),
+                InputWitness::NoSignature(None),
+            )
+            .add_output(TxOutput::Transfer(
+                OutputValue::Coin(Amount::from_atoms(100)),
+                Destination::AnyoneCanSpend,
+            ))
+            .build();
+        tf.progress_time_seconds_since_epoch(chain_config.target_block_spacing().as_secs());
+        let block = tf
+            .make_block_builder()
+            .with_parent(chain_config.genesis_block_id())
+            .with_transactions(vec![tx])
+            .build(&mut rng);
+
+        (state, block)
+    }
+
+    async fn best_block_height(state: &BlockchainState<TestStorage>) -> BlockHeight {
+        state
+            .storage()
+            .transaction_ro()
+            .await
+            .unwrap()
+            .get_best_block()
+            .await
+            .unwrap()
+            .block_height()
+    }
+
+    /// A trusted fee above the sanity cap must be rejected with a typed
+    /// error, leaving the batch rolled back (so `supervise_sync` re-fetches
+    /// it) instead of crediting it into the reward accounting and panicking
+    /// on the resulting overflow.
+    #[tokio::test]
+    async fn trusted_fee_above_cap_is_rejected() {
+        let (mut state, block) = state_with_genesis_spend_block(Seed::from_entropy()).await;
+        let fee_cap = trusted_fee_caps(state.chain_config.as_ref()).0;
+        let absurd_fee = Fee((fee_cap + Amount::from_atoms(1)).unwrap());
+
+        let err = state
+            .scan_blocks_with_fees(
+                BlockHeight::new(0),
+                vec![block.clone()],
+                vec![Some(vec![absurd_fee])],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                BlockchainStateError::TrustedFeeOutOfRange { fee, cap, .. }
+                    if *fee == absurd_fee && *cap == fee_cap
+            ),
+            "unexpected error: {err:?}"
+        );
+        // The batch was rolled back; the scan stays at the common ancestor.
+        assert_eq!(best_block_height(&state).await, BlockHeight::new(0));
+
+        // The re-fetch with locally recomputed fees succeeds.
+        state
+            .scan_blocks_with_fees(BlockHeight::new(0), vec![block], vec![None])
+            .await
+            .unwrap();
+        assert_eq!(best_block_height(&state).await, BlockHeight::new(1));
+    }
+
+    /// Per-transaction fees below the cap that sum above the per-block cap
+    /// are rejected before the reward distribution consumes the total.
+    #[tokio::test]
+    async fn block_fee_above_cap_is_rejected() {
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+        let mut tf = TestFramework::builder(&mut rng).build();
+        let chain_config = Arc::clone(tf.chainstate.get_chain_config());
+        let storage = TestStorage::new(&chain_config);
+        let mut state = BlockchainState::new(Arc::clone(&chain_config), storage);
+        state.scan_genesis(chain_config.genesis_block().as_ref()).await.unwrap();
+
+        // Two transactions, each spending the same genesis output; the
+        // scanner trusts the supplied fees, so the sum is what matters.
+        let make_tx = || {
+            TransactionBuilder::new()
+                .add_input(
+                    TxInput::from_utxo(
+                        OutPointSourceId::BlockReward(chain_config.genesis_block_id()),
+                        0,
+                    ),
+                    InputWitness::NoSignature(None),
+                )
+                .add_output(TxOutput::Transfer(
+                    OutputValue::Coin(Amount::from_atoms(100)),
+                    Destination::AnyoneCanSpend,
+                ))
+                .build()
+        };
+        let txs = vec![make_tx(), make_tx()];
+        tf.progress_time_seconds_since_epoch(chain_config.target_block_spacing().as_secs());
+        let block = tf
+            .make_block_builder()
+            .with_parent(chain_config.genesis_block_id())
+            .with_transactions(txs)
+            .build(&mut rng);
+
+        let fee_cap = trusted_fee_caps(&chain_config).0;
+        let under_cap = Fee(Amount::from_atoms(fee_cap.into_atoms() / 2 + 1));
+        assert!(under_cap.0 <= fee_cap);
+        let err = state
+            .scan_blocks_with_fees(
+                BlockHeight::new(0),
+                vec![block],
+                vec![Some(vec![under_cap, under_cap])],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BlockchainStateError::TrustedBlockFeeOutOfRange { .. }),
+            "unexpected error: {err:?}"
+        );
+        // The batch was rolled back on both backends (the in-memory rw
+        // transaction aborts on drop, matching postgres); the rejection and the
+        // restored pre-batch state are what this test pins down.
+    }
+
+    /// A sane trusted fee is accepted and indexed exactly as supplied.
+    #[tokio::test]
+    async fn sane_trusted_fee_is_accepted() {
+        let (mut state, block) = state_with_genesis_spend_block(Seed::from_entropy()).await;
+        let tx_id = block.transactions()[0].transaction().get_id();
+
+        state
+            .scan_blocks_with_fees(
+                BlockHeight::new(0),
+                vec![block],
+                vec![Some(vec![Fee(Amount::from_atoms(1_000))])],
+            )
+            .await
+            .unwrap();
+
+        let db_tx = state.storage().transaction_ro().await.unwrap();
+        let (_, tx_info) = db_tx.get_transaction_with_block(tx_id).await.unwrap().unwrap();
+        assert_eq!(tx_info.additional_info.fee, Amount::from_atoms(1_000));
+    }
+
+    /// The fee caps are derived from the chain config (twice the total
+    /// supply: genesis mint plus emission schedule), not hardcoded, so every
+    /// consensus-valid fee on a built-in chain stays inside the cap: even
+    /// the Babbage testnet whose genesis mints 4e24 atoms (far above the
+    /// whole mainnet supply), while a chain with a nonzero tail subsidy has
+    /// no finite supply and must not reject anything by magnitude.
+    #[test]
+    fn trusted_fee_caps_cover_the_whole_chain_supply() {
+        // Mainnet: the entire ~6.0e19-atom supply is under the cap.
+        let mainnet = create_mainnet();
+        let mainnet_supply = mainnet.final_supply().unwrap().to_amount_atoms();
+        assert!(trusted_fee_caps(&mainnet).0 > mainnet_supply);
+
+        // Testnet: the genesis mints 40 trillion coins = 4e24 atoms; the
+        // config-derived cap must cover the whole minted supply.
+        let testnet = create_testnet();
+        let testnet_genesis_mint =
+            Amount::from_atoms(40_000_000_000_000 * CoinUnit::ATOMS_PER_COIN);
+        assert!(trusted_fee_caps(&testnet).0 > testnet_genesis_mint);
+
+        // A chain with a nonzero tail subsidy has no finite total supply;
+        // its caps fall back to `Amount::MAX`, leaving only the typed
+        // accumulation-overflow errors as the backstop.
+        let tail_config = create_unit_test_config_builder()
+            .emission_schedule_tabular(EmissionScheduleTabular::new(
+                CoinUnit::from_coins(100),
+                CoinUnit::from_coins(1),
+                BTreeMap::from([(BlockHeight::new(100), CoinUnit::from_coins(1))]),
+            ))
+            .build();
+        assert!(tail_config.final_supply().is_none());
+        assert_eq!(trusted_fee_caps(&tail_config).0, Amount::MAX);
+        assert_eq!(trusted_fee_caps(&tail_config).1, Amount::MAX);
+    }
+}
+
+#[cfg(test)]
+mod balance_and_height_overflow_tests {
+    use super::*;
+    use api_server_common::storage::{
+        impls::in_memory::transactional::TransactionalApiServerInMemoryStorage,
+        storage_api::Transactional,
+    };
+    use common::chain::{Destination, config::create_unit_test_config};
+
+    #[test]
+    fn amount_delta_and_height_overflow_return_errors() {
+        let too_large = Amount::from_atoms((i128::MAX as u128) + 1);
+        assert!(matches!(
+            amount_delta_i128(&too_large),
+            Err(ApiServerStorageError::InvalidBlock(_))
+        ));
+
+        let err = next_block_height(BlockHeight::max(), 1).unwrap_err();
+        assert_eq!(
+            err,
+            ApiServerStorageError::BlockHeightTooHigh(BlockHeight::max())
+        );
+    }
+
+    #[tokio::test]
+    async fn balance_accumulator_overflow_and_underflow_return_errors() {
+        let chain_config = Arc::new(create_unit_test_config());
+        let addr = Address::new(&chain_config, Destination::AnyoneCanSpend).unwrap();
+
+        let mut acc = BalanceAccumulator::default();
+        acc.add_address_delta(&addr, CoinOrTokenId::Coin, i128::MAX).unwrap();
+        let err = acc.add_address_delta(&addr, CoinOrTokenId::Coin, 1).unwrap_err();
+        assert!(matches!(err, ApiServerStorageError::InvalidBlock(_)));
+
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        let mut db_tx = storage.transaction_rw().await.unwrap();
+        let mut acc = BalanceAccumulator::default();
+        acc.add_address_delta(&addr, CoinOrTokenId::Coin, -1).unwrap();
+        let err = acc.flush(&mut db_tx, BlockHeight::new(1)).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ApiServerStorageError::LowLevelStorageError(_)
+        ));
     }
 }

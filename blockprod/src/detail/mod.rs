@@ -655,6 +655,10 @@ impl BlockProduction {
                 let mut block_timestamp_for_pos =
                     BlockTimestamp::from_int_seconds(block_timestamp_seconds.load());
 
+                // Kept aside so that it can still be modified after the search below consumes
+                // the original flag.
+                let stop_flag_for_result_send = Arc::clone(&stop_flag);
+
                 let finalize_consensus_result = consensus::finalize_consensus_data(
                     &chain_config,
                     &mut block_header,
@@ -674,9 +678,15 @@ impl BlockProduction {
                     let _send_whether_ended = ended_sender.send(());
                 });
 
-                result_sender
-                    .send(finalize_consensus_result)
-                    .expect("Failed to send block header back to main thread");
+                // The receiver of the result is dropped when the task that waits for it is
+                // dropped or aborted before completion, e.g. during runtime teardown. In that
+                // case nobody consumes the result anymore, so this solver is orphaned: signal
+                // the stop flag and exit the thread cleanly instead of panicking, which, with
+                // panic=abort, would bring down the whole node.
+                if result_sender.send(finalize_consensus_result).is_err() {
+                    stop_flag_for_result_send.store(true);
+                    log::debug!("The block production task is gone; the orphaned solver stops");
+                }
             }
         });
 

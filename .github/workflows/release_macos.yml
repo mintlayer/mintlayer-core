@@ -10,13 +10,16 @@ on:
 jobs:
   build:
     runs-on: macos-latest
+    permissions:
+      contents: read
     strategy:
       matrix:
         arch: [aarch64, x86_64]
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
+        persist-credentials: false  # the checkout is only built, never pushed
 
     - name: Extract version from tag
       id: get_version
@@ -34,7 +37,7 @@ jobs:
         echo "Version extracted: $VERSION"
 
     - name: Set up Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
       with:
         toolchain: stable
         targets: ${{ matrix.arch }}-apple-darwin
@@ -59,7 +62,7 @@ jobs:
         zip -r "Mintlayer_Node_macos_${VERSION}_${{ matrix.arch }}.zip" "Mintlayer_Node_macos_${VERSION}_${{ matrix.arch }}"
 
     - name: Upload Node Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: Mintlayer_Node_macos_${{ steps.get_version.outputs.VERSION }}_${{ matrix.arch }}
         path: Mintlayer_Node_macos_${{ steps.get_version.outputs.VERSION }}_${{ matrix.arch }}.zip

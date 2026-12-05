@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{ops::ControlFlow, path::PathBuf, sync::Arc};
+use std::{collections::VecDeque, ops::ControlFlow, path::PathBuf, sync::Arc};
 
-use futures::{future::BoxFuture, never::Never};
+use futures::future::BoxFuture;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use common::chain::ChainConfig;
@@ -89,16 +89,77 @@ where
     }
 
     async fn event_loop(mut self) {
+        // Commands that arrive while a unit of background work owns the wallet are
+        // buffered here and executed at the next work boundary.
+        let mut deferred_commands = VecDeque::<WalletCommand<N>>::new();
+        // Set when the command channel closes while a unit of background work owns
+        // the wallet; honored at the next work boundary so the in-flight unit is not
+        // cancelled mid-operation.
+        let mut command_channel_closed = false;
+        // One iteration of the background wallet sync, spawned so that a command or
+        // a shutdown request is only observed between iterations and can never cancel
+        // a sync, a block submission or a mempool event handler mid-flight. The
+        // wallet is moved into the task and returned when the iteration completes.
+        let mut background_work: Option<JoinHandle<WalletController<N>>> = None;
+
         loop {
+            // Buffered commands are processed before new ones to preserve their order,
+            // but only once any in-flight unit of background work has released the
+            // wallet; a shutdown request is likewise honored only between units.
+            if background_work.is_none() {
+                while let Some(command) = deferred_commands.pop_front() {
+                    match self.process_command(Some(command)).await {
+                        ControlFlow::Continue(()) => (),
+                        ControlFlow::Break(()) => return,
+                    }
+                }
+
+                if command_channel_closed {
+                    log::warn!("Wallet service channel closed; stopping");
+                    return;
+                }
+            }
+
             tokio::select! {
-                // Give priority to user request processing
                 biased;
 
-                // Process user command
-                command = self.command_rx.recv() => {
-                    match self.process_command(command).await {
-                        ControlFlow::Continue(()) => (),
-                        ControlFlow::Break(()) => break,
+                // A unit of background work completed; take the wallet back. This arm
+                // precedes the user request processing, because buffered commands can
+                // only run once the wallet has been reclaimed.
+                join_result = async {
+                    if let Some(handle) = background_work.as_mut() {
+                        Some(handle.await)
+                    } else {
+                        // With no in-flight unit of work, this arm must never resolve.
+                        std::future::pending().await
+                    }
+                } => {
+                    background_work = None;
+                    match join_result {
+                        Some(Ok(controller)) => self.controller = Some(controller),
+                        Some(Err(join_error)) => {
+                            // A failed unit of background work leaves the open wallet in
+                            // an unrecoverable state; stop the service instead of
+                            // silently running on without the wallet, so the failure
+                            // terminates the daemon (which also ends the RPC server) and
+                            // is observed, rather than just closing the wallet unnoticed.
+                            log::error!(
+                                "Wallet background work task failed; stopping the wallet service: {join_error}"
+                            );
+                            return;
+                        }
+                        // The arm future above never resolves without an in-flight unit.
+                        None => unreachable!("background work join resolved with no work"),
+                    }
+                }
+
+                // Give priority to user request processing
+                command = self.command_rx.recv(), if !command_channel_closed => {
+                    match command {
+                        // While background work owns the wallet, commands are buffered
+                        // and executed at the next work boundary.
+                        Some(command) => deferred_commands.push_back(command),
+                        None => command_channel_closed = true,
                     }
                 }
 
@@ -110,24 +171,21 @@ where
                     }
                 }
 
-                // Background wallet sync if there's nothing else to do
-                // TODO: due to being in a `select!` arm, the future returned by `background_task`
-                // can be cancelled. Currently it invokes the entire `Controller::run`, which
-                // performs staking and submits generated blocks, checks for mempool events (in
-                // a separate `select!` loop) etc. This may lead to a block not being submitted,
-                // mempool events being lost etc.
-                // So this must be refactored:
-                // 1. Only this `select!` should remain. Mempool events should be received at this
-                //    level and forwarded to the controller.
-                // 2. `Controller::run` should become `do_periodic_work`, i.e. it should perform
-                //    only one iteration of its work loop.
-                // 3. `do_periodic_work` should be called at regular intervals.
-                result = Self::background_task(&mut self.controller) => {
-                    match result {
-                        Ok(never) => match never {},
-                        Err(err) => log::error!("Wallet syncing error: {err}"),
-                    }
-                },
+                // With nothing else to process, run one iteration of the background
+                // wallet sync.
+                _ = std::future::ready(()), if background_work.is_none() && self.controller.is_some() => {
+                    let mut controller = self
+                        .controller
+                        .take()
+                        .expect("Wallet presence checked in the arm condition");
+                    background_work = Some(utils::tokio_spawn(
+                        async move {
+                            controller.do_periodic_work().await;
+                            controller
+                        },
+                        "Wallet background sync iteration",
+                    ));
+                }
             }
         }
     }
@@ -296,15 +354,6 @@ where
 
     pub fn subscribe(&mut self) -> EventStream {
         self.events_bcast.subscribe()
-    }
-
-    async fn background_task(
-        controller_opt: &mut Option<WalletController<N>>,
-    ) -> Result<Never, WalletControllerError<N>> {
-        match controller_opt.as_mut() {
-            Some(controller) => controller.run().await,
-            None => std::future::pending().await,
-        }
     }
 }
 

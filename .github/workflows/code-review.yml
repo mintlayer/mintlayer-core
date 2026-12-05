@@ -17,9 +17,9 @@ jobs:
     # Fork PRs cannot read secrets; skip them cleanly.
     if: github.event.pull_request.head.repo.fork == false
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
-      - uses: alibaba/open-code-review@494bf1c8d7a19196ab166960a06fef38d69a1d16 # v1.12.0
+      - uses: alibaba/open-code-review@90457245bcd4a0af3ad32856c8a4f03051c43e5f # v1.14.9
         with:
           llm_url: https://api.z.ai/api/coding/paas/v4
           llm_auth_token: ${{ secrets.OCR_LLM_TOKEN }}
@@ -33,4 +33,5 @@ jobs:
           route_severity_below: 'low'
           max_tokens_budget: '0' # unlimited; the review_task_timeout bounds cost
           review_task_timeout: '15'
+          review_concurrency: '2'
           stream_progress: 'true'

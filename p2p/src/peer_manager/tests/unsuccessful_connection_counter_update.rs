@@ -1130,7 +1130,7 @@ async fn expect_no_peer_state(
 }
 
 async fn peer_accepted_by_peer_mgr(
-    cmd_receiver: &mut mpsc::UnboundedReceiver<Command>,
+    cmd_receiver: &mut mpsc::Receiver<Command>,
     peer_mgr_notification_receiver: &mut mpsc::UnboundedReceiver<PeerManagerNotification>,
     peer_id: PeerId,
     peer_address: SocketAddress,
@@ -1166,7 +1166,7 @@ async fn close_connection(
 
 async fn inbound_full_relay_peer_connected_and_disconnected(
     conn_event_sender: &mpsc::UnboundedSender<ConnectivityEvent>,
-    cmd_receiver: &mut mpsc::UnboundedReceiver<Command>,
+    cmd_receiver: &mut mpsc::Receiver<Command>,
     peer_mgr_notification_receiver: &mut mpsc::UnboundedReceiver<PeerManagerNotification>,
     peer_address: SocketAddress,
     bind_address: SocketAddress,
@@ -1193,7 +1193,7 @@ async fn inbound_full_relay_peer_connected_and_disconnected(
 async fn start_and_close_manual_connection(
     conn_event_sender: &mpsc::UnboundedSender<ConnectivityEvent>,
     peer_mgr_event_sender: &mpsc::UnboundedSender<PeerManagerEvent>,
-    cmd_receiver: &mut mpsc::UnboundedReceiver<Command>,
+    cmd_receiver: &mut mpsc::Receiver<Command>,
     peer_mgr_notification_receiver: &mut mpsc::UnboundedReceiver<PeerManagerNotification>,
     peer_address: SocketAddress,
     bind_address: SocketAddress,
@@ -1239,7 +1239,7 @@ async fn start_and_close_manual_connection(
 async fn attempt_and_fail_manual_connection(
     conn_event_sender: &mpsc::UnboundedSender<ConnectivityEvent>,
     peer_mgr_event_sender: &mpsc::UnboundedSender<PeerManagerEvent>,
-    cmd_receiver: &mut mpsc::UnboundedReceiver<Command>,
+    cmd_receiver: &mut mpsc::Receiver<Command>,
     peer_mgr_notification_receiver: &mut mpsc::UnboundedReceiver<PeerManagerNotification>,
     peer_address: SocketAddress,
 ) {

@@ -101,3 +101,17 @@ fn check_hashlock_160_random_values_mismatch(#[case] seed: Seed) {
         ScriptError::Hashlock(HashlockError::HashMismatch)
     );
 }
+
+#[rstest::rstest]
+#[case(HashChallenge::Ripemd160([0u8; 20]))]
+#[case(HashChallenge::Sha1([0u8; 20]))]
+#[case(HashChallenge::Sha256([0u8; 32]))]
+#[case(HashChallenge::Hash256([0u8; 32]))]
+fn check_unsupported_hash_types_return_error(#[case] challenge: HashChallenge) {
+    let script = WitnessScript::hashlock(challenge, [0u8; 32]);
+    let mut checker = crate::ScriptChecker::full(EmptyContext);
+    assert_eq!(
+        script.verify(&mut checker),
+        Err(ScriptError::Hashlock(HashlockError::UnsupportedHashType))
+    );
+}

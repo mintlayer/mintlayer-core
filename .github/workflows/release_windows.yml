@@ -28,7 +28,7 @@ jobs:
         # C:/Users/runneradmin/.cargo/git/checkouts/mintlayer-trezor-firmware-04bdf62619936e0b/596b3eb/vendor/libtropic/scripts/tropic01_model/provisioning_data/2025-06-27T07-51-29Z__prod_C2S_T200__provisioning__lab_batch_package/cert_chain/tropicsquare_root_ca_certificate_sn_101.der
         CARGO_HOME: C:\crg
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
         fetch-depth: 0  # git describe needs history for the dispatch fallback version
@@ -56,7 +56,7 @@ jobs:
       shell: pwsh
 
     - name: Set up Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
       with:
         toolchain: stable
 
@@ -109,13 +109,13 @@ jobs:
       shell: pwsh
 
     - name: Upload Node ZIP Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: Mintlayer_Node_win_${{ steps.get_version.outputs.VERSION }}
         path: Mintlayer_Node_win_${{ steps.get_version.outputs.VERSION }}.zip
 
     - name: Upload Node NSIS Installer Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: Mintlayer_Node_win_${{ steps.get_version.outputs.VERSION }}_Setup
         path: Mintlayer_Node_win_${{ steps.get_version.outputs.VERSION }}_Setup.exe

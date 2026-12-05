@@ -146,19 +146,16 @@ impl<C, S: TransactionVerifierStorageRef + ShallowClone>
         OrdersAccountingDB<S>,
     >
 {
-    pub fn new(storage: S, chain_config: C) -> Self {
+    pub fn new(storage: S, chain_config: C) -> Result<Self, <S as UtxosStorageRead>::Error> {
         let accounting_delta_adapter =
             PoSAccountingDeltaAdapter::new(PoSAccountingDB::new(storage.shallow_clone()));
-        let utxo_cache = UtxosCache::new(UtxosDB::new(storage.shallow_clone()))
-            .expect("Utxo cache setup failed");
-        let best_block = storage
-            .get_best_block_for_utxos()
-            .expect("Database error while reading utxos best block");
+        let utxo_cache = UtxosCache::new(UtxosDB::new(storage.shallow_clone()))?;
+        let best_block = storage.get_best_block_for_utxos()?;
         let tokens_accounting_cache =
             TokensAccountingCache::new(TokensAccountingDB::new(storage.shallow_clone()));
         let orders_accounting_cache =
             OrdersAccountingCache::new(OrdersAccountingDB::new(storage.shallow_clone()));
-        Self {
+        Ok(Self {
             storage,
             chain_config,
             best_block,
@@ -173,7 +170,7 @@ impl<C, S: TransactionVerifierStorageRef + ShallowClone>
             orders_accounting_block_undo: AccountingBlockUndoCache::<OrdersAccountingUndo>::new(),
             dex_trade_matches: Vec::new(),
             account_nonce: BTreeMap::new(),
-        }
+        })
     }
 }
 
@@ -181,6 +178,7 @@ impl<C, S, U, A, T, O> TransactionVerifier<C, S, U, A, T, O>
 where
     S: TransactionVerifierStorageRef,
     U: UtxosView + Send + Sync,
+    <S as UtxosStorageRead>::Error: From<U::Error>,
     A: PoSAccountingView + Send + Sync,
     T: TokensAccountingView + Send + Sync,
     O: OrdersAccountingView + Send + Sync,
@@ -192,19 +190,14 @@ where
         accounting: A,
         tokens_accounting: T,
         orders_accounting: O,
-    ) -> Self {
-        // TODO: both "expect"s in this function may fire when the node is shutting down;
-        // get rid of them and return a proper Result.
-        // See https://github.com/mintlayer/mintlayer-core/issues/1221
-        let best_block = storage
-            .get_best_block_for_utxos()
-            .expect("Database error while reading utxos best block");
-        Self {
+    ) -> Result<Self, <S as UtxosStorageRead>::Error> {
+        let best_block = storage.get_best_block_for_utxos()?;
+        Ok(Self {
             storage,
             chain_config,
             best_block,
             token_issuance_cache: TokenIssuanceCache::new(),
-            utxo_cache: UtxosCache::new(utxos).expect("Utxo cache setup failed"),
+            utxo_cache: UtxosCache::new(utxos).map_err(<S as UtxosStorageRead>::Error::from)?,
             utxo_block_undo: UtxosBlockUndoCache::new(),
             pos_accounting_adapter: PoSAccountingDeltaAdapter::new(accounting),
             pos_accounting_block_undo: AccountingBlockUndoCache::<PoSAccountingUndo>::new(),
@@ -214,7 +207,7 @@ where
             orders_accounting_block_undo: AccountingBlockUndoCache::<OrdersAccountingUndo>::new(),
             dex_trade_matches: Vec::new(),
             account_nonce: BTreeMap::new(),
-        }
+        })
     }
 }
 
@@ -1347,7 +1340,12 @@ where
         Ok(())
     }
 
+    pub fn best_block(&self) -> Id<GenBlock> {
+        self.best_block
+    }
+
     pub fn set_best_block(&mut self, id: Id<GenBlock>) {
+        self.best_block = id;
         self.utxo_cache.set_best_block(id);
     }
 

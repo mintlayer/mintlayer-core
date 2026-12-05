@@ -350,7 +350,8 @@ impl BlockProcessingErrorClassification for tx_verifier::error::InputCheckErrorP
             Self::MissingUtxo(_)
             | Self::PoolNotFound(_)
             | Self::OrderNotFound(_)
-            | Self::NonUtxoKernelInput(_) => BlockProcessingErrorClass::BadBlock,
+            | Self::NonUtxoKernelInput(_)
+            | Self::InputsAndSignaturesCountMismatch { .. } => BlockProcessingErrorClass::BadBlock,
             Self::UtxoView(e) => e.classify(),
             Self::UtxoInfoProvider(e) => e.classify(),
             Self::PoolInfoProvider(e) => e.classify(),
@@ -370,7 +371,8 @@ impl BlockProcessingErrorClassification for mintscript::translate::TranslationEr
             | Self::PoolNotFound(_)
             | Self::DelegationNotFound(_)
             | Self::TokenNotFound(_)
-            | Self::OrderNotFound(_) => BlockProcessingErrorClass::BadBlock,
+            | Self::OrderNotFound(_)
+            | Self::Unsupported => BlockProcessingErrorClass::BadBlock,
 
             Self::PoSAccounting(e) => e.classify(),
             Self::TokensAccounting(e) => e.classify(),
@@ -416,7 +418,9 @@ where
 impl BlockProcessingErrorClassification for mintscript::checker::HashlockError {
     fn classify(&self) -> BlockProcessingErrorClass {
         match self {
-            Self::IncorrectHashSize | Self::HashMismatch => BlockProcessingErrorClass::BadBlock,
+            Self::IncorrectHashSize | Self::HashMismatch | Self::UnsupportedHashType => {
+                BlockProcessingErrorClass::BadBlock
+            }
         }
     }
 }
@@ -441,6 +445,7 @@ impl BlockProcessingErrorClassification for PropertyQueryError {
     fn classify(&self) -> BlockProcessingErrorClass {
         match self {
             PropertyQueryError::BestBlockIndexNotFound
+            | PropertyQueryError::BestBlockIdNotFound
             | PropertyQueryError::BlockNotFound(_)
             | PropertyQueryError::BlockIndexNotFound(_)
             | PropertyQueryError::PrevBlockIndexNotFound { .. }
@@ -450,9 +455,9 @@ impl BlockProcessingErrorClassification for PropertyQueryError {
             | PropertyQueryError::InvalidBlockHeightRange { .. }
             | PropertyQueryError::UnsupportedTokenV0InOrder(_)
             | PropertyQueryError::TokenInfoMissing(_)
-            | PropertyQueryError::InvariantErrorLocatorDistancesWrongOrder => {
-                BlockProcessingErrorClass::General
-            }
+            | PropertyQueryError::InvariantErrorLocatorDistancesWrongOrder
+            | PropertyQueryError::InvariantErrorGenesisAtNonZeroHeight(_)
+            | PropertyQueryError::EmptyTimestampWindow => BlockProcessingErrorClass::General,
             // Note: these errors are strange - sometimes they don't look like General, judging
             // by the code that uses them. But other times some of them seem to just wrap storage
             // errors.
@@ -544,6 +549,7 @@ impl BlockProcessingErrorClassification for UtxosBlockUndoError {
             UtxosBlockUndoError::UndoAlreadyExists(_)
             | UtxosBlockUndoError::UndoAlreadyExistsForReward
             | UtxosBlockUndoError::TxUndoWithDependency(_) => BlockProcessingErrorClass::BadBlock,
+            UtxosBlockUndoError::CacheInvariantViolation(_) => BlockProcessingErrorClass::General,
         }
     }
 }
@@ -556,6 +562,7 @@ impl BlockProcessingErrorClassification for accounting::BlockUndoError {
             BlockUndoError::UndoAlreadyExists(_)
             | BlockUndoError::MissingTxUndo(_)
             | BlockUndoError::UndoAlreadyExistsForReward => BlockProcessingErrorClass::BadBlock,
+            BlockUndoError::CacheInvariantViolation(_) => BlockProcessingErrorClass::General,
         }
     }
 }
@@ -664,7 +671,10 @@ impl BlockProcessingErrorClassification for ConsensusPoSError {
             | ConsensusPoSError::UnsupportedConsensusVersion
             | ConsensusPoSError::FailedToCalculateCappedBalance
             | ConsensusPoSError::InvalidOutputTypeInStakeKernel(_)
-            | ConsensusPoSError::PoolIdsInKernelUtxoAndPoSDataMismatch { .. } => {
+            | ConsensusPoSError::PoolIdsInKernelUtxoAndPoSDataMismatch { .. }
+            | ConsensusPoSError::KernelWitnessesAndInputsCountMismatch { .. }
+            | ConsensusPoSError::PrevBlockConsensusNotPoS(_)
+            | ConsensusPoSError::PrevBlockConsensusDataNotPoS(_) => {
                 BlockProcessingErrorClass::BadBlock
             }
 

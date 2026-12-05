@@ -16,7 +16,7 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use rstest::rstest;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 use common::{
     chain::{self, ChainConfig},
@@ -277,7 +277,7 @@ fn setup_peer_mgr(
     mut rng: impl Rng + Send + 'static,
 ) -> (
     PeerManager<TestNetworkingService, impl PeerDbStorage>,
-    UnboundedReceiver<Command>,
+    Receiver<Command>,
 ) {
     let mut another_rng = make_seedable_rng(rng.random());
 
@@ -331,7 +331,7 @@ fn expect_addresses_from(cmd: Command, expected_peer_id: PeerId) -> Vec<PeerAddr
 
 async fn accept_conn<T, S>(
     peer_mgr: &mut PeerManager<T, S>,
-    cmd_receiver: &mut UnboundedReceiver<Command>,
+    cmd_receiver: &mut Receiver<Command>,
     peer_addr: SocketAddr,
     bind_addr: SocketAddr,
     peer_info: &PeerInfo,

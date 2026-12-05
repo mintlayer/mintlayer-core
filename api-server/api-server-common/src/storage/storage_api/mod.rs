@@ -75,6 +75,8 @@ pub enum ApiServerStorageError {
     AddressableError,
     #[error("Block timestamp too high: {0}")]
     TimestampTooHigh(BlockTimestamp),
+    #[error("Block height too high: {0}")]
+    BlockHeightTooHigh(BlockHeight),
     #[error("Tx global index too high: {0}")]
     TxGlobalIndexTooHigh(u64),
     #[error("Id creation error: {0}")]
@@ -87,19 +89,49 @@ pub enum CoinOrTokenStatistic {
     Staked,
     Burned,
     Preminted,
+    /// The value currently locked in open HTLC outputs. An HTLC output is
+    /// neither an address balance nor a pool/stake balance, but its value
+    /// stays spendable while the contract is open, so it is tracked in its
+    /// own bucket: credited when an HTLC output is created and decremented
+    /// when it is spent or refunded. Without it the circulating supply would
+    /// exceed the sum of the served balances by exactly the open HTLC
+    /// amounts.
+    OpenHtlc,
+    /// The value currently locked in open order accounts. An order account
+    /// holds two live balances that no served balance bucket tracks: the
+    /// remaining give amount locked by the maker at creation, and the
+    /// accumulated ask-currency payments of the takers' fills (released to
+    /// the maker at conclusion). The bucket is credited with the give amount
+    /// when the order is created, pays out the give amount and holds the ask
+    /// payment on each fill, and is emptied by the conclusion; without it the
+    /// circulating supply would exceed the sum of the served balances by
+    /// exactly the open order amounts.
+    OpenOrder,
 }
 
 impl CoinOrTokenStatistic {
     /// Order matters: the array is serialized into the `ANY($1)` statistics filter
     /// as text (via `to_string`), so it must stay in sync with the enum variants
     /// AND their string spellings.
-    pub const VARIANTS: [Self; 4] = {
+    pub const VARIANTS: [Self; 6] = {
         // compile-time exhaustiveness guard: adding a variant without updating the
         // array below fails to compile here because this match has no wildcard
         match Self::CirculatingSupply {
-            Self::CirculatingSupply | Self::Staked | Self::Burned | Self::Preminted => {}
+            Self::CirculatingSupply
+            | Self::Staked
+            | Self::Burned
+            | Self::Preminted
+            | Self::OpenHtlc
+            | Self::OpenOrder => {}
         }
-        [Self::CirculatingSupply, Self::Staked, Self::Burned, Self::Preminted]
+        [
+            Self::CirculatingSupply,
+            Self::Staked,
+            Self::Burned,
+            Self::Preminted,
+            Self::OpenHtlc,
+            Self::OpenOrder,
+        ]
     };
 }
 
@@ -112,6 +144,8 @@ impl FromStr for CoinOrTokenStatistic {
             "Staked" => Self::Staked,
             "Burned" => Self::Burned,
             "Preminted" => Self::Preminted,
+            "OpenHtlc" => Self::OpenHtlc,
+            "OpenOrder" => Self::OpenOrder,
             _ => {
                 return Err(ApiServerStorageError::DeserializationError(format!(
                     "invalid coin or token statistic type: {s}"
@@ -130,6 +164,8 @@ impl Display for CoinOrTokenStatistic {
             Self::Staked => "Staked",
             Self::Burned => "Burned",
             Self::Preminted => "Preminted",
+            Self::OpenHtlc => "OpenHtlc",
+            Self::OpenOrder => "OpenOrder",
         };
 
         f.write_str(str)
@@ -182,14 +218,17 @@ impl Delegation {
         &self.next_nonce
     }
 
-    pub fn stake(self, rewards: Amount) -> Self {
-        Self {
+    pub fn stake(self, rewards: Amount) -> Result<Self, ApiServerStorageError> {
+        let balance = (self.balance + rewards).ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("delegation balance overflow".to_string())
+        })?;
+        Ok(Self {
             spend_destination: self.spend_destination,
             pool_id: self.pool_id,
-            balance: (self.balance + rewards).expect("no overflow"),
+            balance,
             next_nonce: self.next_nonce,
             creation_block_height: self.creation_block_height,
-        }
+        })
     }
 
     pub fn spend_share(self, amount: Amount, nonce: AccountNonce) -> Result<Self, PosError> {
@@ -217,11 +256,14 @@ impl PoolDataWithExtraInfo {
         }
     }
 
-    pub fn increase_delegation_balance(self, stake: Amount) -> Self {
-        Self {
+    pub fn increase_delegation_balance(self, stake: Amount) -> Result<Self, ApiServerStorageError> {
+        let delegations_balance = (self.delegations_balance + stake).ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("pool delegations balance overflow".to_string())
+        })?;
+        Ok(Self {
             pool_data: self.pool_data,
-            delegations_balance: (self.delegations_balance + stake).expect("no overflow"),
-        }
+            delegations_balance,
+        })
     }
 
     pub fn decrease_delegation_balance(self, stake: Amount) -> Result<Self, PosError> {
@@ -268,6 +310,13 @@ impl PoolDataWithExtraInfo {
     }
 }
 
+/// Freezing an already frozen order means the indexed state diverged from the
+/// chain (the consensus rules only allow one freeze), so callers surface it as
+/// an error instead of panicking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("Attempt to freeze an already frozen order")]
+pub struct OrderAlreadyFrozenError;
+
 #[derive(Debug, Eq, PartialEq, Clone, Encode, Decode)]
 pub struct Order {
     pub creation_block_height: BlockHeight,
@@ -292,7 +341,7 @@ impl Order {
         chain_config: &ChainConfig,
         block_height: BlockHeight,
         fill_amount_in_ask_currency: Amount,
-    ) -> Self {
+    ) -> Result<Self, ApiServerStorageError> {
         let (ask_balance, give_balance) = match chain_config
             .chainstate_upgrades()
             .version_at_height(block_height)
@@ -307,24 +356,40 @@ impl Order {
             give_balance,
             fill_amount_in_ask_currency,
         )
-        .expect("must succeed");
+        .ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("order fill calculation overflow".to_string())
+        })?;
 
-        Self {
+        let give_balance = (self.give_balance - filled_amount).ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("order give balance underflow".to_string())
+        })?;
+        let ask_balance = (self.ask_balance - fill_amount_in_ask_currency).ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("order ask balance underflow".to_string())
+        })?;
+        let next_nonce = self.next_nonce.increment().ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("order nonce overflow".to_string())
+        })?;
+
+        Ok(Self {
             creation_block_height: self.creation_block_height,
             conclude_destination: self.conclude_destination,
             give_currency: self.give_currency,
             initially_given: self.initially_given,
-            give_balance: (self.give_balance - filled_amount).expect("no overflow"),
+            give_balance,
             ask_currency: self.ask_currency,
             initially_asked: self.initially_asked,
-            ask_balance: (self.ask_balance - fill_amount_in_ask_currency).expect("no overflow"),
+            ask_balance,
             is_frozen: self.is_frozen,
-            next_nonce: self.next_nonce.increment().expect("no overflow"),
-        }
+            next_nonce,
+        })
     }
 
-    pub fn conclude(self) -> Self {
-        Self {
+    pub fn conclude(self) -> Result<Self, ApiServerStorageError> {
+        let next_nonce = self.next_nonce.increment().ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("order nonce overflow".to_string())
+        })?;
+
+        Ok(Self {
             creation_block_height: self.creation_block_height,
             conclude_destination: self.conclude_destination,
             give_currency: self.give_currency,
@@ -334,13 +399,15 @@ impl Order {
             initially_asked: self.initially_asked,
             ask_balance: Amount::ZERO,
             is_frozen: self.is_frozen,
-            next_nonce: self.next_nonce.increment().expect("no overflow"),
-        }
+            next_nonce,
+        })
     }
 
-    pub fn freeze(self) -> Self {
-        assert!(!self.is_frozen);
-        Self {
+    pub fn freeze(self) -> Result<Self, OrderAlreadyFrozenError> {
+        if self.is_frozen {
+            return Err(OrderAlreadyFrozenError);
+        }
+        Ok(Self {
             creation_block_height: self.creation_block_height,
             conclude_destination: self.conclude_destination,
             give_currency: self.give_currency,
@@ -351,30 +418,68 @@ impl Order {
             ask_balance: self.ask_balance,
             is_frozen: true,
             next_nonce: self.next_nonce,
-        }
+        })
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UtxoLock {
     UntilHeight(BlockHeight),
     UntilTime(BlockTimestamp),
 }
 
 impl UtxoLock {
+    // Largest lock expiry the storage schema can represent: the postgres backend
+    // stores expiries as `i64` (see `block_height_to_postgres_friendly` and
+    // `block_time_to_postgres_friendly`), so saturating an out-of-range
+    // consensus-valid lock to `u64::MAX` would make the write path reject it.
+    // Realistic block timestamps and heights stay far below this bound, so a
+    // saturated lock is still locked effectively forever.
+    const MAX_REPRESENTABLE_TIMESTAMP: BlockTimestamp =
+        BlockTimestamp::from_int_seconds(i64::MAX as u64);
+    const MAX_REPRESENTABLE_HEIGHT: BlockHeight = BlockHeight::new(i64::MAX as u64);
+
+    /// Saturate an expiry computation to [`Self::MAX_REPRESENTABLE_TIMESTAMP`]:
+    /// `None` (arithmetic overflow) and results beyond the representable range
+    /// both map to the sentinel.
+    fn saturate_time(expires: Option<BlockTimestamp>) -> BlockTimestamp {
+        expires
+            .unwrap_or(Self::MAX_REPRESENTABLE_TIMESTAMP)
+            .min(Self::MAX_REPRESENTABLE_TIMESTAMP)
+    }
+
+    /// Saturate an expiry computation to [`Self::MAX_REPRESENTABLE_HEIGHT`]:
+    /// `None` (arithmetic overflow) and results beyond the representable range
+    /// both map to the sentinel.
+    fn saturate_height(expires: Option<BlockHeight>) -> BlockHeight {
+        expires
+            .unwrap_or(Self::MAX_REPRESENTABLE_HEIGHT)
+            .min(Self::MAX_REPRESENTABLE_HEIGHT)
+    }
+
     pub fn from_output_lock(
         lock: OutputTimeLock,
         block_timestamp: BlockTimestamp,
         block_height: BlockHeight,
     ) -> Self {
         match lock {
-            OutputTimeLock::UntilTime(time) => UtxoLock::UntilTime(time),
-            OutputTimeLock::UntilHeight(height) => UtxoLock::UntilHeight(height),
+            OutputTimeLock::UntilTime(time) => {
+                UtxoLock::UntilTime(time.min(Self::MAX_REPRESENTABLE_TIMESTAMP))
+            }
+            OutputTimeLock::UntilHeight(height) => {
+                UtxoLock::UntilHeight(height.min(Self::MAX_REPRESENTABLE_HEIGHT))
+            }
             OutputTimeLock::ForSeconds(time) => {
-                UtxoLock::UntilTime(block_timestamp.add_int_seconds(time).expect("no overflow"))
+                // Consensus-valid inputs may carry unbounded lock durations; saturate to
+                // the representable maximum instead of aborting (locked effectively
+                // forever).
+                UtxoLock::UntilTime(Self::saturate_time(block_timestamp.add_int_seconds(time)))
             }
             OutputTimeLock::ForBlockCount(height) => {
-                UtxoLock::UntilHeight(block_height.checked_add(height).expect("no overflow"))
+                // Consensus-valid inputs may carry unbounded lock durations; saturate to
+                // the representable maximum instead of aborting (locked effectively
+                // forever).
+                UtxoLock::UntilHeight(Self::saturate_height(block_height.checked_add(height)))
             }
         }
     }
@@ -520,46 +625,76 @@ impl FungibleTokenData {
         }
     }
 
-    pub fn mint_tokens(mut self, amount: Amount, nonce: AccountNonce) -> Self {
-        self.circulating_supply = (self.circulating_supply + amount).expect("no overflow");
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+    fn next_token_nonce(nonce: AccountNonce) -> Result<AccountNonce, ApiServerStorageError> {
+        nonce
+            .increment()
+            .ok_or_else(|| ApiServerStorageError::InvalidBlock("token nonce overflow".to_string()))
     }
 
-    pub fn unmint_tokens(mut self, amount: Amount, nonce: AccountNonce) -> Self {
-        self.circulating_supply = (self.circulating_supply - amount).expect("no underflow");
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+    pub fn mint_tokens(
+        mut self,
+        amount: Amount,
+        nonce: AccountNonce,
+    ) -> Result<Self, ApiServerStorageError> {
+        self.circulating_supply = (self.circulating_supply + amount).ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("token circulating supply overflow".to_string())
+        })?;
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
     }
 
-    pub fn freeze(mut self, is_token_unfreezable: IsTokenUnfreezable, nonce: AccountNonce) -> Self {
+    pub fn unmint_tokens(
+        mut self,
+        amount: Amount,
+        nonce: AccountNonce,
+    ) -> Result<Self, ApiServerStorageError> {
+        self.circulating_supply = (self.circulating_supply - amount).ok_or_else(|| {
+            ApiServerStorageError::InvalidBlock("token circulating supply underflow".to_string())
+        })?;
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
+    }
+
+    pub fn freeze(
+        mut self,
+        is_token_unfreezable: IsTokenUnfreezable,
+        nonce: AccountNonce,
+    ) -> Result<Self, ApiServerStorageError> {
         self.frozen = IsTokenFrozen::Yes(is_token_unfreezable);
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
     }
 
-    pub fn unfreeze(mut self, nonce: AccountNonce) -> Self {
+    pub fn unfreeze(mut self, nonce: AccountNonce) -> Result<Self, ApiServerStorageError> {
         self.frozen = IsTokenFrozen::No(IsTokenFreezable::Yes);
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
     }
 
-    pub fn lock(mut self, nonce: AccountNonce) -> Self {
+    pub fn lock(mut self, nonce: AccountNonce) -> Result<Self, ApiServerStorageError> {
         self.is_locked = true;
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
     }
 
-    pub fn change_authority(mut self, authority: Destination, nonce: AccountNonce) -> Self {
+    pub fn change_authority(
+        mut self,
+        authority: Destination,
+        nonce: AccountNonce,
+    ) -> Result<Self, ApiServerStorageError> {
         self.authority = authority;
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
     }
 
-    pub fn change_metadata_uri(mut self, metadata_uri: Vec<u8>, nonce: AccountNonce) -> Self {
+    pub fn change_metadata_uri(
+        mut self,
+        metadata_uri: Vec<u8>,
+        nonce: AccountNonce,
+    ) -> Result<Self, ApiServerStorageError> {
         self.metadata_uri = metadata_uri;
-        self.next_nonce = nonce.increment().expect("no overflow");
-        self
+        self.next_nonce = Self::next_token_nonce(nonce)?;
+        Ok(self)
     }
 }
 
@@ -647,9 +782,14 @@ pub trait ApiServerStorageRead: Sync {
         coin_or_token_id: CoinOrTokenId,
     ) -> Result<Option<Amount>, ApiServerStorageError>;
 
+    /// Returns at most `max_rows` transaction ids of the address, newest blocks
+    /// first, so one read cannot make the backend materialize and transfer the
+    /// complete history of a hot address. The web listing reads `max_rows + 1`
+    /// and reports the overflow as a `truncated` response flag.
     async fn get_address_transactions(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<Id<Transaction>>, ApiServerStorageError>;
 
     /// Returns a page of transaction IDs that reference this `token_id`, limited to `len` entries
@@ -710,9 +850,14 @@ pub trait ApiServerStorageRead: Sync {
         delegation_id: DelegationId,
     ) -> Result<Option<Delegation>, ApiServerStorageError>;
 
+    /// Returns at most `max_rows` delegations of the pool (the ones with the
+    /// smallest delegation ids), so one read cannot make the backend materialize
+    /// and transfer the complete delegation set of a hot pool. The web listing
+    /// reads `max_rows + 1` and reports the overflow as a `truncated` flag.
     async fn get_pool_delegations(
         &self,
         pool_id: PoolId,
+        max_rows: u32,
     ) -> Result<BTreeMap<DelegationId, Delegation>, ApiServerStorageError>;
 
     async fn get_main_chain_block_id(
@@ -826,25 +971,52 @@ pub trait ApiServerStorageRead: Sync {
         Ok(result)
     }
 
+    /// Each listing returns at most `max_rows` UTXOs of the address (a
+    /// deterministic subset in outpoint order), so one read cannot make the
+    /// backend materialize and transfer the complete UTXO set of a hot address.
+    /// The web listings read `max_rows + 1` and report the overflow as a
+    /// `truncated` response flag.
     async fn get_address_available_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError>;
 
     async fn get_address_all_utxos(
         &self,
         address: &str,
+        max_rows: u32,
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError>;
 
+    /// Returns the locked UTXOs whose lock expires at `block_height` or whose
+    /// time lock crossed between the two median times.
+    ///
+    /// Retention note: expired rows are kept (never purged at expiry) by
+    /// design. The row is the replay source for the unlock transition: a
+    /// reorg that disconnects blocks above the expiry height rolls the
+    /// balance moves and the unlocked UTXO rows back, and reconnecting the
+    /// expiry block re-drives them from this query. Deleting expired rows
+    /// would permanently lose the unlock (the balance would stay locked and
+    /// the UTXO unservable), so rows are only removed by the reorg cleanup
+    /// above the lock's creation height. This holds for already-consumed
+    /// locks too: the rollback also deletes the unlocked UTXO row stamped at
+    /// the expiry height, and re-driving the unlock is what lets the
+    /// reconnected spending block consume it again.
     async fn get_locked_utxos_until_now(
         &self,
         block_height: BlockHeight,
         time_range: (BlockTimestamp, BlockTimestamp),
     ) -> Result<Vec<(UtxoOutPoint, UtxoWithExtraInfo)>, ApiServerStorageError>;
 
+    /// Returns at most `max_rows` delegations whose spend destination is
+    /// `address` (a deterministic subset in delegation-id order), so one read
+    /// cannot make the backend materialize and transfer the complete delegation
+    /// set of a hot address. The web listing reads `max_rows + 1` and reports
+    /// the overflow as a `truncated` response flag.
     async fn get_delegations_from_address(
         &self,
         address: &Destination,
+        max_rows: u32,
     ) -> Result<Vec<(DelegationId, Delegation)>, ApiServerStorageError>;
 
     async fn get_fungible_tokens_by_authority(
@@ -855,6 +1027,15 @@ pub trait ApiServerStorageRead: Sync {
     async fn get_fungible_token_issuance(
         &self,
         token_id: TokenId,
+    ) -> Result<Option<FungibleTokenData>, ApiServerStorageError>;
+
+    /// Point-in-time variant of [`Self::get_fungible_token_issuance`]: returns the token
+    /// issuance state as of `block_height`, i.e. the latest history row with
+    /// `block_height <= block_height`.
+    async fn get_fungible_token_issuance_at_or_below_height(
+        &self,
+        token_id: TokenId,
+        block_height: BlockHeight,
     ) -> Result<Option<FungibleTokenData>, ApiServerStorageError>;
 
     async fn get_nft_token_issuance(
@@ -892,6 +1073,14 @@ pub trait ApiServerStorageRead: Sync {
     ) -> Result<BTreeMap<CoinOrTokenStatistic, Amount>, ApiServerStorageError>;
 
     async fn get_order(&self, order_id: OrderId) -> Result<Option<Order>, ApiServerStorageError>;
+
+    /// Point-in-time variant of [`Self::get_order`]: returns the order state as of
+    /// `block_height`, i.e. the latest history row with `block_height <= block_height`.
+    async fn get_order_at_or_below_height(
+        &self,
+        order_id: OrderId,
+        block_height: BlockHeight,
+    ) -> Result<Option<Order>, ApiServerStorageError>;
 
     async fn get_all_orders(
         &self,
@@ -1039,6 +1228,26 @@ pub trait ApiServerStorageWrite: ApiServerStorageRead {
         block_aux_data: &BlockAuxData,
     ) -> Result<(), ApiServerStorageError>;
 
+    /// Deletes the transactions owned by the main-chain blocks above
+    /// `block_height`; part of the reorg rollback.
+    ///
+    /// Note: the disconnected blocks are identified through their main-chain
+    /// heights, which `del_main_chain_blocks_above_height` clears, so this must
+    /// be called before it (see `disconnect_tables_above_height`).
+    async fn del_transactions_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError>;
+
+    /// Deletes the aux data of the main-chain blocks above `block_height`;
+    /// part of the reorg rollback.
+    ///
+    /// Note: the same ordering constraint as `del_transactions_above_height`.
+    async fn del_block_aux_data_above_height(
+        &mut self,
+        block_height: BlockHeight,
+    ) -> Result<(), ApiServerStorageError>;
+
     async fn del_main_chain_blocks_above_height(
         &mut self,
         block_height: BlockHeight,
@@ -1082,6 +1291,10 @@ pub trait ApiServerStorageWrite: ApiServerStorageRead {
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError>;
 
+    /// Deletes the locked UTXOs created above `block_height` (the reorg
+    /// cleanup). Rows at or below `block_height` are retained even when their
+    /// lock has already expired: see `get_locked_utxos_until_now` for the
+    /// retention semantics.
     async fn del_locked_utxo_above_height(
         &mut self,
         block_height: BlockHeight,
@@ -1107,6 +1320,20 @@ pub trait ApiServerStorageWrite: ApiServerStorageRead {
         block_height: BlockHeight,
         issuance: NftIssuance,
         owner: &Destination,
+    ) -> Result<(), ApiServerStorageError>;
+
+    /// Sets the owner of an already-issued NFT at `block_height`, inserting a
+    /// new versioned issuance row (or updating the row at this height) that
+    /// carries the latest issuance payload and the given owner. The scan
+    /// tracks the current owner with this write in transaction/output order;
+    /// address balance writes do not derive it implicitly.
+    /// An unknown `token_id` is ignored, mirroring the reads that serve `None`
+    /// for unissued tokens.
+    async fn set_nft_token_owner(
+        &mut self,
+        token_id: TokenId,
+        block_height: BlockHeight,
+        owner: Option<&Destination>,
     ) -> Result<(), ApiServerStorageError>;
 
     async fn del_token_issuance_above_height(
@@ -1255,6 +1482,21 @@ mod tests {
         assert_eq!(spent.next_nonce(), &AccountNonce::new(9));
     }
 
+    /// The `VARIANTS` array is serialized into the postgres `ANY($1)` statistics
+    /// filter as text and the rows are parsed back with `from_str` (see the
+    /// comment on `VARIANTS`), so every variant's `Display` spelling must
+    /// round-trip through `FromStr`: a drift would make the historical rows
+    /// unparseable or silently unmatched by the filter.
+    #[test]
+    fn coin_or_token_statistic_spelling_roundtrips() {
+        for variant in CoinOrTokenStatistic::VARIANTS {
+            assert_eq!(
+                CoinOrTokenStatistic::from_str(&variant.to_string()),
+                Ok(variant)
+            );
+        }
+    }
+
     #[test]
     fn decrease_delegation_balance_underflow_returns_error() {
         let mut rng = make_seedable_rng(Seed::from(1u64));
@@ -1271,5 +1513,174 @@ mod tests {
             .decrease_delegation_balance(Amount::from_atoms(1))
             .expect_err("underflow must be an error");
         assert!(matches!(err, PosError::DelegationBalanceSubtractionError));
+    }
+
+    /// Consensus-valid inputs may carry unbounded lock durations or direct
+    /// until-values beyond the storage schema's `i64` range, so locks must
+    /// saturate to the largest schema-representable expiry (locked effectively
+    /// forever) instead of panicking or producing an unwritable value.
+    #[test]
+    fn utxo_lock_from_output_lock_saturates_on_overflow() {
+        let block_timestamp = BlockTimestamp::from_int_seconds(1);
+        let block_height = BlockHeight::new(1);
+        let max_representable_timestamp = BlockTimestamp::from_int_seconds(i64::MAX as u64);
+        let max_representable_height = BlockHeight::new(i64::MAX as u64);
+
+        // arithmetic overflow saturates to the representable maximum
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::ForSeconds(u64::MAX),
+                block_timestamp,
+                block_height,
+            ),
+            UtxoLock::UntilTime(max_representable_timestamp),
+        );
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::ForBlockCount(u64::MAX),
+                block_timestamp,
+                block_height,
+            ),
+            UtxoLock::UntilHeight(max_representable_height),
+        );
+
+        // a direct until-value beyond the representable range is clamped
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::UntilTime(BlockTimestamp::from_int_seconds(u64::MAX)),
+                block_timestamp,
+                block_height,
+            ),
+            UtxoLock::UntilTime(max_representable_timestamp),
+        );
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::UntilHeight(BlockHeight::new(u64::MAX)),
+                block_timestamp,
+                block_height,
+            ),
+            UtxoLock::UntilHeight(max_representable_height),
+        );
+
+        // a sum that fits u64 but exceeds the representable range is clamped
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::ForSeconds(1),
+                BlockTimestamp::from_int_seconds(i64::MAX as u64),
+                block_height,
+            ),
+            UtxoLock::UntilTime(max_representable_timestamp),
+        );
+
+        // in-range locks are preserved as-is
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::UntilTime(block_timestamp),
+                block_timestamp,
+                block_height,
+            ),
+            UtxoLock::UntilTime(block_timestamp),
+        );
+        assert_eq!(
+            UtxoLock::from_output_lock(
+                OutputTimeLock::UntilHeight(block_height),
+                block_timestamp,
+                block_height,
+            ),
+            UtxoLock::UntilHeight(block_height),
+        );
+    }
+
+    #[test]
+    fn storage_model_arithmetic_overflow_and_underflow_return_errors() {
+        use common::{
+            chain::{
+                config::create_unit_test_config,
+                tokens::{IsTokenFreezable, IsTokenFrozen, TokenTotalSupply},
+            },
+            primitives::{H256, per_thousand::PerThousand},
+        };
+        use crypto::{
+            key::{KeyKind, PrivateKey},
+            vrf::{VRFKeyKind, VRFPrivateKey},
+        };
+        use test_utils::random::Seed;
+
+        let mut rng = test_utils::random::make_seedable_rng(Seed(42));
+        let (_, pk) = PrivateKey::new_from_rng(&mut rng, KeyKind::Secp256k1Schnorr);
+        let (_, vrf_pk) = VRFPrivateKey::new_from_rng(&mut rng, VRFKeyKind::Schnorrkel);
+        let chain_config = create_unit_test_config();
+
+        let delegation = Delegation::new(
+            BlockHeight::new(1),
+            Destination::AnyoneCanSpend,
+            PoolId::new(H256::zero()),
+            Amount::MAX,
+            AccountNonce::new(0),
+        );
+        assert!(matches!(
+            delegation.stake(Amount::from_atoms(1)),
+            Err(ApiServerStorageError::InvalidBlock(_))
+        ));
+
+        let mut pool_data = PoolDataWithExtraInfo::new(PoolData::new(
+            Destination::PublicKey(pk),
+            Amount::from_atoms(100),
+            Amount::ZERO,
+            vrf_pk,
+            PerThousand::new(0).unwrap(),
+            Amount::ZERO,
+        ));
+        pool_data.delegations_balance = Amount::MAX;
+        assert!(matches!(
+            pool_data.increase_delegation_balance(Amount::from_atoms(1)),
+            Err(ApiServerStorageError::InvalidBlock(_))
+        ));
+
+        let order = Order {
+            creation_block_height: BlockHeight::new(1),
+            conclude_destination: Destination::AnyoneCanSpend,
+            initially_asked: Amount::from_atoms(10),
+            initially_given: Amount::from_atoms(10),
+            ask_balance: Amount::from_atoms(10),
+            ask_currency: CoinOrTokenId::Coin,
+            give_balance: Amount::from_atoms(10),
+            give_currency: CoinOrTokenId::Coin,
+            is_frozen: false,
+            next_nonce: AccountNonce::new(u64::MAX),
+        };
+        assert!(matches!(
+            order.clone().fill(&chain_config, BlockHeight::new(1), Amount::from_atoms(1)),
+            Err(ApiServerStorageError::InvalidBlock(_))
+        ));
+        assert!(matches!(
+            order.conclude(),
+            Err(ApiServerStorageError::InvalidBlock(_))
+        ));
+
+        let token = FungibleTokenData {
+            token_ticker: b"TKN".to_vec(),
+            number_of_decimals: 2,
+            metadata_uri: vec![],
+            circulating_supply: Amount::MAX,
+            total_supply: TokenTotalSupply::Unlimited,
+            is_locked: false,
+            frozen: IsTokenFrozen::No(IsTokenFreezable::Yes),
+            authority: Destination::AnyoneCanSpend,
+            next_nonce: AccountNonce::new(0),
+        };
+        assert!(matches!(
+            token.clone().mint_tokens(Amount::from_atoms(1), AccountNonce::new(0)),
+            Err(ApiServerStorageError::InvalidBlock(_))
+        ));
+
+        let empty_token = FungibleTokenData {
+            circulating_supply: Amount::ZERO,
+            ..token
+        };
+        assert!(matches!(
+            empty_token.unmint_tokens(Amount::from_atoms(1), AccountNonce::new(0)),
+            Err(ApiServerStorageError::InvalidBlock(_))
+        ));
     }
 }

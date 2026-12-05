@@ -1,3 +1,9 @@
+[graph]
+# Lint the dependency graph of the release builds too: the release feature set
+# (trezor, ledger) pulls in git-sourced hardware-wallet dependencies that the
+# default-feature graph never sees.
+all-features = true
+
 [sources]
 # Temporary overlays (RUSTSEC-2026-0543 chrono removal) — narrow, exact-URL allows
 # instead of an org-wide expansion; remove when upstream releases land

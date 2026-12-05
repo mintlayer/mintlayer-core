@@ -43,8 +43,8 @@ use common::{
     Uint256,
     address::Address,
     chain::{
-        Block, ChainConfig, Destination, OutPointSourceId, SignedTransaction, Transaction,
-        TxOutput, UtxoOutPoint,
+        AccountCommand, Block, ChainConfig, Destination, OutPointSourceId, SignedTransaction,
+        Transaction, TxInput, TxOutput, UtxoOutPoint,
         block::timestamp::BlockTimestamp,
         make_token_id,
         tokens::{IsTokenFreezable, IsTokenFrozen, IsTokenUnfreezable, TokenId},
@@ -69,9 +69,59 @@ use crate::ApiServerWebServerState;
 
 use super::json_helpers::{nft_with_owner_to_json, to_json_string};
 
+fn next_inclusion_height(best_height: BlockHeight) -> Result<BlockHeight, ApiServerWebServerError> {
+    best_height.checked_add(1).ok_or_else(|| {
+        logging::log::error!("block height overflow advancing {best_height}");
+        ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
+    })
+}
+
 pub const API_VERSION: &str = "2.0.0";
 
 const TX_BODY_LIMIT: usize = 10240;
+
+/// The hard row cap of the unpaginated listings (the address transaction history,
+/// the address UTXO listings and the delegations listings). The paginated listings
+/// are instead bounded by the shared page cap (see `get_offset_and_items`). Without
+/// a cap, such a request pays for materializing and rendering the complete history
+/// of the queried entity, which lets any unauthenticated client turn one request
+/// into an arbitrarily large response. The cap is enforced by the storage reads
+/// themselves (they stop at [`UNPAGINATED_LISTING_MAX_ROWS_READ`] rows) and the
+/// web layer truncates the result and reports the truncation.
+const UNPAGINATED_LISTING_MAX_ROWS: usize = 1_000;
+
+/// Caps the rows of an unpaginated listing at [`UNPAGINATED_LISTING_MAX_ROWS`];
+/// the returned flag reports whether the cap truncated the result, so the caller
+/// can surface it to the client (see `capped_listing_response`).
+fn cap_listing_rows<Row>(rows: &mut Vec<Row>) -> bool {
+    let truncated = rows.len() > UNPAGINATED_LISTING_MAX_ROWS;
+    rows.truncate(UNPAGINATED_LISTING_MAX_ROWS);
+    truncated
+}
+
+/// The row budget the capped listings read from the storage: one row more than
+/// [`UNPAGINATED_LISTING_MAX_ROWS`], so `cap_listing_rows` can tell a truncated
+/// listing from a complete one. The cap is enforced by the storage reads
+/// themselves (a `max_rows` parameter on the backing queries), so a request can
+/// no longer make the backend materialize and transfer the complete history.
+const UNPAGINATED_LISTING_MAX_ROWS_READ: u32 = UNPAGINATED_LISTING_MAX_ROWS as u32 + 1;
+
+/// Renders the response of an unpaginated listing: the plain row array, or, when
+/// the hard row cap truncated the result, an object that carries the capped rows
+/// plus a `truncated` flag, so a partial listing is never silently presented as
+/// complete. The flag follows the additive `truncated` field of the order book
+/// listing (which responds with an object anyway); the array shape is kept for the
+/// common non-truncated case for backward compatibility.
+fn capped_listing_response(items: Vec<serde_json::Value>, truncated: bool) -> serde_json::Value {
+    if truncated {
+        json!({
+            "items": items,
+            "truncated": true,
+        })
+    } else {
+        serde_json::Value::Array(items)
+    }
+}
 
 /// The maximum number of the concurrently served requests to the mempool-proxying
 /// endpoints, whose cost is proportional to the size of the mempool of the node
@@ -304,6 +354,14 @@ pub async fn chain_at_height<T: ApiServerStorage>(
         ApiServerWebServerError::ClientError(ApiServerWebServerClientError::InvalidBlockHeight)
     })?;
 
+    // Heights beyond the storage layer's bigint range are a bad request, not an
+    // internal storage error.
+    if i64::try_from(block_height.into_int()).is_err() {
+        return Err(ApiServerWebServerError::ClientError(
+            ApiServerWebServerClientError::InvalidBlockHeight,
+        ));
+    }
+
     let block_id = state
         .db
         .transaction_ro()
@@ -432,8 +490,15 @@ pub async fn feerate<T: ApiServerStorage>(
         }
     };
 
-    let (min_size, max_feerate) = feerate_points.first_key_value().expect("not empty");
-    let (max_size, min_feerate) = feerate_points.last_key_value().expect("not empty");
+    // Note: the points come from the node's RPC, so an empty set (no usable fee rate
+    // estimate) is a reachable condition, not an internal error: it is reported as a
+    // typed "unavailable" the client can retry, instead of unwrapping into a panic.
+    let Some((min_size, max_feerate)) = feerate_points.first_key_value() else {
+        return Err(ApiServerWebServerError::FeerateUnavailable);
+    };
+    let Some((max_size, min_feerate)) = feerate_points.last_key_value() else {
+        return Err(ApiServerWebServerError::FeerateUnavailable);
+    };
     let feerate = if in_top_x_mb <= *min_size {
         *max_feerate
     } else if in_top_x_mb >= *max_size {
@@ -467,7 +532,14 @@ pub async fn submit_transaction<T: ApiServerStorage>(
     let tx_id = tx.transaction().get_id();
 
     state.rpc.submit_tx(tx).await.map_err(|e| {
-        ApiServerWebServerError::ServerError(ApiServerWebServerServerError::RpcError(e.to_string()))
+        // Note: the node's error text can disclose internal details (its state, its
+        // configuration, the exact mempool rejection reasons), so it is kept in the
+        // server log and the client gets a generic error instead. The log line is at
+        // the debug level: the endpoint is unauthenticated where it is enabled, so a
+        // hostile client must not be able to flood the log with one line per request
+        // (the same policy as the failed RPC authentication attempts).
+        logging::log::debug!("transaction submission failed: {e}");
+        ApiServerWebServerError::ClientError(ApiServerWebServerClientError::TransactionSubmitFailed)
     })?;
 
     Ok(Json(
@@ -519,10 +591,11 @@ impl FromStr for TxOrdering {
 /// entries carry no utxo details; the number of the input entries still matches the
 /// number of the transaction inputs.
 ///
-/// The decimals of the tokens transferred by the outputs are resolved from the
-/// api-server storage or, if the issuance of the token is part of the pending listing
-/// itself, from the issuing transaction; tokens whose decimals cannot be known are
-/// rendered with zero decimals.
+/// The decimals of the tokens transferred by the outputs or referenced by the
+/// inputs (like a token minted by the transaction without being transferred by
+/// any output) are resolved from the api-server storage or, if the issuance of
+/// the token is part of the pending listing itself, from the issuing transaction;
+/// tokens whose decimals cannot be known are rendered with zero decimals.
 async fn pending_tx_additional_info<S: ApiServerStorageRead>(
     db_tx: &S,
     tx: &SignedTransaction,
@@ -603,9 +676,36 @@ fn pending_issuance_decimals(
     decimals
 }
 
-/// The ids of the version 1 tokens transferred by the outputs of the transaction.
+/// The ids of the version 1 tokens referenced by the transaction: the ones
+/// transferred by the outputs and the ones referenced by the account command
+/// inputs, like a token minted by the transaction without being transferred
+/// by any of its outputs.
 fn tx_token_ids(tx: &SignedTransaction) -> BTreeSet<TokenId> {
-    common::chain::output_values_holder::collect_token_v1_ids_from_output_values_holder(tx)
+    let mut token_ids =
+        common::chain::output_values_holder::collect_token_v1_ids_from_output_values_holder(tx);
+    for input in tx.transaction().inputs() {
+        if let TxInput::AccountCommand(_, cmd) = input {
+            match cmd {
+                AccountCommand::MintTokens(token_id, _)
+                | AccountCommand::UnmintTokens(token_id)
+                | AccountCommand::FreezeToken(token_id, _)
+                | AccountCommand::UnfreezeToken(token_id)
+                | AccountCommand::LockTokenSupply(token_id)
+                | AccountCommand::ChangeTokenAuthority(token_id, _)
+                | AccountCommand::ChangeTokenMetadataUri(token_id, _) => {
+                    token_ids.insert(*token_id);
+                }
+                // The tokens of an order-referencing command are those of the
+                // referenced order, which may not be indexed yet (it can be
+                // created by a transaction still pending in the same mempool),
+                // and the rendered responses of these commands carry no decimal
+                // amounts, so unlike the confirmed-path collection in the
+                // scanner, the orders are not looked up here.
+                AccountCommand::ConcludeOrder(_) | AccountCommand::FillOrder(..) => {}
+            }
+        }
+    }
+    token_ids
 }
 
 pub async fn mempool_transactions<
@@ -640,7 +740,7 @@ pub async fn mempool_transactions<
 
     // Note: the tip of the storage is read once and used for both the token id
     // derivation of the dependency ordering and of the pending issuances.
-    let inclusion_height = best_block(&state).await?.block_height().next_height();
+    let inclusion_height = next_inclusion_height(best_block(&state).await?.block_height())?;
 
     let mut txs = state.rpc.mempool_transactions().await.map_err(|e| {
         logging::log::error!("internal error: {e}");
@@ -764,7 +864,16 @@ pub async fn transactions<T: ApiServerStorage>(
         ));
     }
 
-    let offset_and_items = get_offset_and_items(&params)?;
+    let offset_and_items = match offset_mode {
+        // the absolute mode is a seek: its offset parameter is a transaction
+        // global index bound, not a skip count, so it is exempt from the skip
+        // cap and bounded by the transaction index range instead; a request
+        // carrying a cursor has rejected the offset modes above, so the cursor
+        // mode takes the legacy branch, where the cap only gates the offset
+        // the cursor ignores
+        OffsetMode::Absolute => get_absolute_offset_and_items(&params)?,
+        OffsetMode::Legacy => get_offset_and_items(&params)?,
+    };
 
     let db_tx = state.db.transaction_ro().await.map_err(|e| {
         logging::log::error!("internal error: {e}");
@@ -933,14 +1042,24 @@ pub async fn transaction<
                 .ok_or(ApiServerWebServerError::NotFound(
                     ApiServerWebServerNotFoundError::TransactionNotFound,
                 ))?;
-            // If the transaction transfers tokens whose issuance is pending as
-            // well, the decimals are taken from the mempool listing, like in
-            // the listing endpoint; otherwise the storage is the only source.
-            // The listing (bounded by the query permits) is only fetched if
-            // some of the transferred tokens is not indexed yet, i.e. it may
-            // be an issuance pending in the mempool itself, so that the cost
-            // of the request does not scale with the size of the mempool for
-            // the transactions transferring the already known tokens.
+            // If the transaction transfers or references (e.g. mints) tokens
+            // whose issuance is pending as well, the decimals are taken from
+            // the mempool listing, like in the listing endpoint; otherwise the
+            // storage is the only source. The listing is only fetched if some
+            // of the referenced tokens is not indexed yet, i.e. it may be an
+            // issuance pending in the mempool itself, so that the cost of the
+            // request does not scale with the size of the mempool for the
+            // transactions transferring the already known tokens.
+            //
+            // The query permit is acquired before any storage connection is
+            // opened: the wait for a permit can last up to
+            // MEMPOOL_QUERY_WAIT_TIMEOUT, and the requests that wait must not
+            // hold pool connections, or a burst of pending-transaction queries
+            // would starve the whole pool. After the acquisition the permit is
+            // held only briefly: the indexed decimals are resolved from the
+            // storage and only the missing ones need the mempool listing. The
+            // number of the concurrently served mempool queries is bounded, and
+            // a request that waits for a permit for too long is rejected.
             //
             // Note that a transaction referencing a token that does not exist
             // at all keeps taking this path: the cost of a listing fetch per
@@ -948,6 +1067,24 @@ pub async fn transaction<
             // listing endpoint itself, and the concurrency (and the wait for
             // it) is bounded by the query permits.
             let token_ids = tx_token_ids(&tx);
+            let _query_permit = if token_ids.is_empty() {
+                None
+            } else {
+                Some(
+                    tokio::time::timeout(
+                        MEMPOOL_QUERY_WAIT_TIMEOUT,
+                        MEMPOOL_QUERY_PERMITS.acquire(),
+                    )
+                    .await
+                    .map_err(|_timed_out| ApiServerWebServerError::TooManyMempoolRequests)?
+                    .map_err(|e| {
+                        logging::log::error!("internal error: {e}");
+                        ApiServerWebServerError::ServerError(
+                            ApiServerWebServerServerError::InternalServerError,
+                        )
+                    })?,
+                )
+            };
             let db_tx = state.db.transaction_ro().await.map_err(|e| {
                 logging::log::error!("internal error: {e}");
                 ApiServerWebServerError::ServerError(
@@ -982,28 +1119,14 @@ pub async fn transaction<
                 if pending_token_ids.is_empty() {
                     BTreeMap::new()
                 } else {
-                    // Note: like in the listing endpoint, the number of the
-                    // concurrently served mempool queries is bounded, and a
-                    // request that waits for a permit for too long is rejected.
-                    let _query_permit = tokio::time::timeout(
-                        MEMPOOL_QUERY_WAIT_TIMEOUT,
-                        MEMPOOL_QUERY_PERMITS.acquire(),
-                    )
-                    .await
-                    .map_err(|_timed_out| ApiServerWebServerError::TooManyMempoolRequests)?
-                    .map_err(|e| {
-                        logging::log::error!("internal error: {e}");
-                        ApiServerWebServerError::ServerError(
-                            ApiServerWebServerServerError::InternalServerError,
-                        )
-                    })?;
                     let mempool_txs = state.rpc.mempool_transactions().await.map_err(|e| {
                         logging::log::error!("internal error: {e}");
                         ApiServerWebServerError::ServerError(
                             ApiServerWebServerServerError::InternalServerError,
                         )
                     })?;
-                    let inclusion_height = best_block(&state).await?.block_height().next_height();
+                    let inclusion_height =
+                        next_inclusion_height(best_block(&state).await?.block_height())?;
                     pending_issuance_decimals(&mempool_txs, &state.chain_config, inclusion_height)
                 }
             };
@@ -1118,12 +1241,22 @@ pub async fn transaction_merkle_path<T: ApiServerStorage>(
 ) -> Result<impl IntoResponse, ApiServerWebServerError> {
     let (block, transaction) = match get_transaction(&transaction_id, &state).await? {
         (Some(block_data), tx_info) => {
-            let block = get_block(
+            // Note: this second read runs in its own read-only transaction, so a
+            // reorg can commit between the two reads; the first read only proves
+            // membership at its own snapshot. Re-check the main-chain membership
+            // here: a disconnected block row keeps its data but has no height,
+            // so the proof below is never served for a reorged-out block.
+            let block_info = get_block(
                 &block_data.block_id().to_hash().encode_hex::<String>(),
                 &state,
             )
-            .await?
-            .block;
+            .await?;
+            if block_info.height.is_none() {
+                return Err(ApiServerWebServerError::NotFound(
+                    ApiServerWebServerNotFoundError::TransactionNotPartOfBlock,
+                ));
+            }
+            let block = block_info.block;
             (block, tx_info.tx.transaction().clone())
         }
         (None, _) => {
@@ -1194,17 +1327,48 @@ pub async fn address<T: ApiServerStorage>(
         ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
     })?;
 
-    let transaction_history =
-        tx.get_address_transactions(&address.to_string()).await.map_err(|e| {
+    let mut transaction_history = tx
+        .get_address_transactions(&address.to_string(), UNPAGINATED_LISTING_MAX_ROWS_READ)
+        .await
+        .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    // if there is no transaction history then return not found
-    ensure!(
-        !transaction_history.is_empty(),
-        ApiServerWebServerError::NotFound(ApiServerWebServerNotFoundError::AddressNotFound,)
-    );
+    // If there is no transaction history, the address is reported as unknown
+    // — unless the scanner is in fast catch-up: in that mode the history
+    // rows are deferred and rebuilt by the backfill pass, so an empty
+    // history cannot distinguish an unknown address from one whose rows are
+    // not rebuilt yet. When the secondary-history watermark is behind the
+    // best height, report the lookup as retryable (503) instead of a wrong
+    // 404; once the watermark reaches the tip the answer is final again.
+    if transaction_history.is_empty() {
+        let watermark = tx.secondary_indexed_height().await.map_err(|e| {
+            logging::log::error!("internal error: {e}");
+            ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
+        })?;
+        let best_height = tx
+            .get_best_block()
+            .await
+            .map_err(|e| {
+                logging::log::error!("internal error: {e}");
+                ApiServerWebServerError::ServerError(
+                    ApiServerWebServerServerError::InternalServerError,
+                )
+            })?
+            .block_height();
+        if watermark.is_some_and(|watermark| watermark < best_height) {
+            return Err(ApiServerWebServerError::CatchupInProgress);
+        }
+        return Err(ApiServerWebServerError::NotFound(
+            ApiServerWebServerNotFoundError::AddressNotFound,
+        ));
+    }
+
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // additive `truncated` flag tells the client that the history is partial.
+    let history_truncated = cap_listing_rows(&mut transaction_history);
 
     let address_balances = tx.get_address_balances(&address.to_string()).await.map_err(|e| {
         logging::log::error!("internal error: {e}");
@@ -1240,12 +1404,17 @@ pub async fn address<T: ApiServerStorage>(
         }
     }
 
-    Ok(Json(json!({
+    let mut response = json!({
         "coin_balance": amount_to_json(coin_balance.amount, coin_balance.decimals),
         "locked_coin_balance": amount_to_json(locked_coin_balance, state.chain_config.coin_decimals()),
         "transaction_history": transaction_history,
         "tokens": tokens
-    })))
+    });
+    if history_truncated {
+        response["truncated"] = json!(true);
+    }
+
+    Ok(Json(response))
 }
 
 pub async fn address_utxos<T: ApiServerStorage>(
@@ -1265,28 +1434,32 @@ pub async fn address_utxos<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?
-        .get_address_available_utxos(&address.to_string())
+        .get_address_available_utxos(&address.to_string(), UNPAGINATED_LISTING_MAX_ROWS_READ)
         .await
         .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    Ok(Json(
-        utxos
-            .into_iter()
-            .map(|utxo| {
-                json!({
-                    "outpoint": utxo_outpoint_to_json(&utxo.0),
-                    "utxo": txoutput_to_json(
-                        &utxo.1.output,
-                        &state.chain_config,
-                        &TokenDecimals::Single(utxo.1.token_decimals),
-                    ),
-                })
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // response is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let mut utxos: Vec<_> = utxos
+        .into_iter()
+        .map(|utxo| {
+            json!({
+                "outpoint": utxo_outpoint_to_json(&utxo.0),
+                "utxo": txoutput_to_json(
+                    &utxo.1.output,
+                    &state.chain_config,
+                    &TokenDecimals::Single(utxo.1.token_decimals),
+                ),
             })
-            .collect::<Vec<_>>(),
-    ))
+        })
+        .collect();
+    let truncated = cap_listing_rows(&mut utxos);
+
+    Ok(Json(capped_listing_response(utxos, truncated)))
 }
 
 pub async fn all_address_utxos<T: ApiServerStorage>(
@@ -1306,28 +1479,32 @@ pub async fn all_address_utxos<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?
-        .get_address_all_utxos(&address.to_string())
+        .get_address_all_utxos(&address.to_string(), UNPAGINATED_LISTING_MAX_ROWS_READ)
         .await
         .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    Ok(Json(
-        utxos
-            .into_iter()
-            .map(|utxo| {
-                json!({
-                    "outpoint": utxo_outpoint_to_json(&utxo.0),
-                    "utxo": txoutput_to_json(
-                        &utxo.1.output,
-                        &state.chain_config,
-                        &TokenDecimals::Single(utxo.1.token_decimals),
-                    ),
-                })
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // response is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let mut utxos: Vec<_> = utxos
+        .into_iter()
+        .map(|utxo| {
+            json!({
+                "outpoint": utxo_outpoint_to_json(&utxo.0),
+                "utxo": txoutput_to_json(
+                    &utxo.1.output,
+                    &state.chain_config,
+                    &TokenDecimals::Single(utxo.1.token_decimals),
+                ),
             })
-            .collect::<Vec<_>>(),
-    ))
+        })
+        .collect();
+    let truncated = cap_listing_rows(&mut utxos);
+
+    Ok(Json(capped_listing_response(utxos, truncated)))
 }
 
 pub async fn address_delegations<T: ApiServerStorage>(
@@ -1347,15 +1524,21 @@ pub async fn address_delegations<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?
-        .get_delegations_from_address(&address.into_object())
+        .get_delegations_from_address(&address.into_object(), UNPAGINATED_LISTING_MAX_ROWS_READ)
         .await
         .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    Ok(Json(
-        delegations.into_iter().map(|(delegation_id, delegation)|
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // response is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let mut delegations: Vec<_> = delegations.into_iter().collect();
+    let truncated = cap_listing_rows(&mut delegations);
+    let delegations = delegations
+        .into_iter()
+        .map(|(delegation_id, delegation)|
             json!({
                 "delegation_id": Address::new(&state.chain_config, delegation_id)
                     .expect("no error in encoding")
@@ -1372,8 +1555,9 @@ pub async fn address_delegations<T: ApiServerStorage>(
                 .as_str(),
                 "balance": amount_to_json(*delegation.balance(), state.chain_config.coin_decimals()),
             })
-        ).collect::<Vec<_>>(),
-    ))
+        ).collect::<Vec<_>>();
+
+    Ok(Json(capped_listing_response(delegations, truncated)))
 }
 
 pub async fn address_token_authority<T: ApiServerStorage>(
@@ -1652,6 +1836,19 @@ pub struct TimeFilter {
     to: u64,
 }
 
+/// The time range of a pool block stats request is fully caller-chosen; unbounded, the
+/// COUNT in `get_pool_block_stats` would scan the pool's entire per-block history (one
+/// row per PoS block). Clamp the derived height span so a single request stays bounded.
+const POOL_BLOCK_STATS_MAX_RANGE: u64 = 100_000;
+
+fn clamp_pool_block_stats_range(
+    (from_height, to_height): (BlockHeight, BlockHeight),
+) -> (BlockHeight, BlockHeight) {
+    let clamped_to =
+        u64::from(to_height).min(u64::from(from_height).saturating_add(POOL_BLOCK_STATS_MAX_RANGE));
+    (from_height, BlockHeight::new(clamped_to))
+}
+
 pub async fn pool_block_stats<T: ApiServerStorage>(
     Path(pool_id): Path<String>,
     Query(params): Query<TimeFilter>,
@@ -1678,6 +1875,8 @@ pub async fn pool_block_stats<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
+
+    let block_range = clamp_pool_block_stats_range(block_range);
 
     let pool_block_stats = tx
         .get_pool_block_stats(pool_id, block_range)
@@ -1713,15 +1912,21 @@ pub async fn pool_delegations<T: ApiServerStorage>(
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?
-        .get_pool_delegations(pool_id)
+        .get_pool_delegations(pool_id, UNPAGINATED_LISTING_MAX_ROWS_READ)
         .await
         .map_err(|e| {
             logging::log::error!("internal error: {e}");
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    Ok(Json(
-        delegations.into_iter().map(|(delegation_id, delegation)|
+    // Note: the storage read above returns at most one row more than the hard row
+    // cap, so `cap_listing_rows` bounds the response size; when it is hit, the
+    // response is wrapped with the `truncated` flag (see `capped_listing_response`).
+    let mut delegations: Vec<_> = delegations.into_iter().collect();
+    let truncated = cap_listing_rows(&mut delegations);
+    let delegations = delegations
+        .into_iter()
+        .map(|(delegation_id, delegation)|
             json!({
                 "delegation_id": Address::new(&state.chain_config, delegation_id)
                     .expect("no error in encoding")
@@ -1736,8 +1941,9 @@ pub async fn pool_delegations<T: ApiServerStorage>(
                 "balance": amount_to_json(*delegation.balance(), state.chain_config.coin_decimals()),
                 "creation_block_height": delegation.creation_block_height(),
             })
-        ).collect::<Vec<_>>(),
-    ))
+        ).collect::<Vec<_>>();
+
+    Ok(Json(capped_listing_response(delegations, truncated)))
 }
 
 pub async fn delegation<T: ApiServerStorage>(
@@ -1913,6 +2119,22 @@ pub async fn coin_statistics<T: ApiServerStorage>(
             statistics.remove(&CoinOrTokenStatistic::Staked).unwrap_or(Amount::ZERO),
             state.chain_config.coin_decimals(),
         ),
+        // The value locked in open HTLC outputs and open order accounts; the
+        // reconciliation identity of the served balances reads
+        // circulating_supply == sum(address balances) + locked balances +
+        // staked + open_htlc + open_order (each unit of circulating supply is
+        // attributable to exactly one of the buckets).
+        "open_htlc": amount_to_json(
+            statistics.remove(&CoinOrTokenStatistic::OpenHtlc).unwrap_or(Amount::ZERO),
+            state.chain_config.coin_decimals(),
+        ),
+        // The value locked in open order accounts: the makers' remaining give
+        // amounts plus the takers' accumulated ask payments, both released at
+        // the conclusion (the scanner's OpenOrder statistic).
+        "open_order": amount_to_json(
+            statistics.remove(&CoinOrTokenStatistic::OpenOrder).unwrap_or(Amount::ZERO),
+            state.chain_config.coin_decimals(),
+        ),
     })))
 }
 
@@ -1967,6 +2189,16 @@ pub async fn token_statistics<T: ApiServerStorage>(
             statistics.remove(&CoinOrTokenStatistic::Staked).unwrap_or(Amount::ZERO),
             token_decimals,
         ),
+        // The token amount locked in open HTLC outputs and open order
+        // accounts; see the reconciliation note in coin_statistics above.
+        "open_htlc": amount_to_json(
+            statistics.remove(&CoinOrTokenStatistic::OpenHtlc).unwrap_or(Amount::ZERO),
+            token_decimals,
+        ),
+        "open_order": amount_to_json(
+            statistics.remove(&CoinOrTokenStatistic::OpenOrder).unwrap_or(Amount::ZERO),
+            token_decimals,
+        ),
     })))
 }
 
@@ -1998,6 +2230,14 @@ async fn holders_response<T: ApiServerStorage>(
         Some(cursor_str) => match Cursor::decode_start(cursor_str)? {
             Some(cursor) => {
                 let (keys, tie_break_id) = cursor.into_parts("holders")?;
+                // the holders cursor carries exactly one key; reject anything else
+                // instead of silently ignoring extra entries
+                ensure!(
+                    keys.len() == 1,
+                    ApiServerWebServerError::ClientError(
+                        ApiServerWebServerClientError::InvalidCursor
+                    )
+                );
                 // `Amount::from_atoms` does not range-check, so reject atoms above
                 // the representable maximum up front: a fabricated boundary amount
                 // would otherwise be handed to the storage layer unchecked
@@ -2285,6 +2525,12 @@ async fn get_tokens_decimals(
 ) -> Result<BTreeMap<TokenId, u8>, ApiServerWebServerError> {
     let mut token_decimals = BTreeMap::new();
     for token_id in token_ids {
+        // Consensus-valid history can reference a token id without an issuance
+        // record (e.g. zero-amount transfers or orders); such a reference
+        // carries no decimals information, so default to 0 (display-only)
+        // instead of failing the whole listing, consistent with the scanner
+        // indexer. The default may misgroup the digits of a token that is
+        // issued only later, until a re-index.
         let decimals = db_tx
             .get_token_num_decimals(token_id)
             .await
@@ -2294,9 +2540,7 @@ async fn get_tokens_decimals(
                     ApiServerWebServerServerError::InternalServerError,
                 )
             })?
-            .ok_or(ApiServerWebServerError::NotFound(
-                ApiServerWebServerNotFoundError::TokenNotFound,
-            ))?;
+            .unwrap_or(0);
         token_decimals.insert(token_id, decimals);
     }
     Ok(token_decimals)
@@ -2521,6 +2765,12 @@ pub async fn order_pair_book<T: ApiServerStorage>(
                 // the book cursor keys are exactly (numerator, denominator) and the
                 // tie-break id is always empty; reject anything else up front
                 ensure!(
+                    keys.len() == 2,
+                    ApiServerWebServerError::ClientError(
+                        ApiServerWebServerClientError::InvalidCursor
+                    )
+                );
+                ensure!(
                     tie_break_id.is_empty(),
                     ApiServerWebServerError::ClientError(
                         ApiServerWebServerClientError::InvalidCursor
@@ -2559,44 +2809,7 @@ pub async fn order_pair_book<T: ApiServerStorage>(
             ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
         })?;
 
-    // aggregate the remaining balances into price levels; the storage layer caps
-    // the input at ORDER_BOOK_MAX_ORDERS entries, so each request (regardless of
-    // the requested page size) pays one O(ORDER_BOOK_MAX_ORDERS) scan+aggregate —
-    // acceptable for the capped input, but worth knowing before adding pages to
-    // the walk
-    let mut levels = BTreeMap::<Rational<u128>, u128>::new();
-    for (ask_balance, give_balance) in entries {
-        // defensive: the storage layer filters these out, but a zero balance would
-        // yield a zero-denominator price whose `Ord` compares equal to every other
-        // key and silently corrupts the level map, so skip it here as well
-        if ask_balance == Amount::ZERO || give_balance == Amount::ZERO {
-            continue;
-        }
-        let (price, base_amount) = if base_is_ask {
-            (
-                Rational::new(give_balance.into_atoms(), ask_balance.into_atoms()),
-                ask_balance.into_atoms(),
-            )
-        } else {
-            (
-                Rational::new(ask_balance.into_atoms(), give_balance.into_atoms()),
-                give_balance.into_atoms(),
-            )
-        };
-        // reduce the fraction so equal prices always map to the same level; a zero
-        // denominator would corrupt the level ordering, so it maps to an internal
-        // server error instead of degrading silently
-        let price = reduce_rational(price).ok_or_else(|| {
-            logging::log::error!("order book price with a zero denominator reached reduction");
-            ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
-        })?;
-
-        let level = levels.entry(price).or_insert(0);
-        *level = level.checked_add(base_amount).ok_or_else(|| {
-            logging::log::error!("order book level amount overflow");
-            ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
-        })?;
-    }
+    let levels = aggregate_order_book_levels(entries, base_is_ask)?;
 
     // the ask book is ordered by the ascending price, the bid book by the descending one
     let mut levels: Vec<_> = levels.into_iter().collect();
@@ -2762,6 +2975,53 @@ fn reduce_rational(rational: Rational<u128>) -> Option<Rational<u128>> {
     ))
 }
 
+/// Aggregates the remaining balances of the book entries into price levels: the
+/// map key is the price in quote atoms per one base atom (reduced, so equal
+/// prices always map to the same level), the value is the summed base amount.
+fn aggregate_order_book_levels(
+    entries: Vec<(Amount, Amount)>,
+    base_is_ask: bool,
+) -> Result<BTreeMap<Rational<u128>, u128>, ApiServerWebServerError> {
+    // the storage layer caps the input at ORDER_BOOK_MAX_ORDERS entries, so each
+    // request (regardless of the requested page size) pays one
+    // O(ORDER_BOOK_MAX_ORDERS) scan+aggregate — acceptable for the capped input,
+    // but worth knowing before adding pages to the walk
+    let mut levels = BTreeMap::<Rational<u128>, u128>::new();
+    for (ask_balance, give_balance) in entries {
+        // defensive: the storage layer filters these out, but a zero balance would
+        // yield a zero-denominator price whose `Ord` compares equal to every other
+        // key and silently corrupts the level map, so skip it here as well
+        if ask_balance == Amount::ZERO || give_balance == Amount::ZERO {
+            continue;
+        }
+        let (price, base_amount) = if base_is_ask {
+            (
+                Rational::new(give_balance.into_atoms(), ask_balance.into_atoms()),
+                ask_balance.into_atoms(),
+            )
+        } else {
+            (
+                Rational::new(ask_balance.into_atoms(), give_balance.into_atoms()),
+                give_balance.into_atoms(),
+            )
+        };
+        // reduce the fraction so equal prices always map to the same level; a zero
+        // denominator would corrupt the level ordering, so it maps to an internal
+        // server error instead of degrading silently
+        let price = reduce_rational(price).ok_or_else(|| {
+            logging::log::error!("order book price with a zero denominator reached reduction");
+            ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
+        })?;
+
+        let level = levels.entry(price).or_insert(0);
+        // the levels are display-only aggregations; a few orders at one price
+        // level can overflow the summed amount, so saturate the level instead of
+        // failing the whole book for the pair
+        *level = level.saturating_add(base_amount);
+    }
+    Ok(levels)
+}
+
 async fn currency_decimals_for_pair(
     db_tx: &impl ApiServerStorageRead,
     base: &CoinOrTokenId,
@@ -2773,6 +3033,12 @@ async fn currency_decimals_for_pair(
 
     for currency in [base, quote] {
         if let CoinOrTokenId::TokenId(token_id) = currency {
+            // Consensus-valid history can reference a token id without an issuance
+            // record (e.g. zero-amount transfers or orders); such a reference
+            // carries no decimals information, so default to 0 (display-only)
+            // instead of failing the whole book, consistent with the listing's
+            // get_tokens_decimals. The default may misgroup the digits of a token
+            // that is issued only later, until a re-index.
             let token_decimals = db_tx
                 .get_token_num_decimals(*token_id)
                 .await
@@ -2782,9 +3048,7 @@ async fn currency_decimals_for_pair(
                         ApiServerWebServerServerError::InternalServerError,
                     )
                 })?
-                .ok_or(ApiServerWebServerError::NotFound(
-                    ApiServerWebServerNotFoundError::TokenNotFound,
-                ))?;
+                .unwrap_or(0);
             decimals.insert(*currency, token_decimals);
         }
     }
@@ -2792,27 +3056,42 @@ async fn currency_decimals_for_pair(
     Ok(decimals)
 }
 
+/// The largest accepted `offset` of the legacy offset pagination. A positional
+/// offset cannot seek: the backend (a Postgres `OFFSET`, the in-memory `skip`) has
+/// to produce and discard the skipped rows on every request, so an unbounded offset
+/// lets a single request force a near-complete walk of the underlying index (the
+/// order book listing even window-functions the complete order history first). The
+/// cap bounds one request to skipping at most a million rows, which covers the
+/// plausible reach of the existing skip-count consumers with a wide margin; clients
+/// walking deeper into a listing must use its keyset (cursor) pagination, which
+/// carries no skipped-row cost.
+const OFFSET_MAX: u64 = 1_000_000;
+
 struct OffsetAndItems {
     offset: u64,
     items: u32,
 }
 
-fn get_offset_and_items(
-    params: &BTreeMap<String, String>,
-) -> Result<OffsetAndItems, ApiServerWebServerError> {
+/// Parses the `offset` query parameter as an unsigned decimal.
+fn parse_offset(params: &BTreeMap<String, String>) -> Result<u64, ApiServerWebServerError> {
     const OFFSET: &str = "offset";
-    const ITEMS: &str = "items";
-    const DEFAULT_NUM_ITEMS: u32 = 10;
-    const MAX_NUM_ITEMS: u32 = 100;
 
-    let offset = params
+    Ok(params
         .get(OFFSET)
         .map(|offset| u64::from_str(offset))
         .transpose()
         .map_err(|_| {
             ApiServerWebServerError::ClientError(ApiServerWebServerClientError::InvalidOffset)
         })?
-        .unwrap_or_default();
+        .unwrap_or_default())
+}
+
+/// Parses the `items` query parameter into a page size bounded by `MAX_NUM_ITEMS`,
+/// defaulting to `DEFAULT_NUM_ITEMS` when the parameter is absent.
+fn parse_num_items(params: &BTreeMap<String, String>) -> Result<u32, ApiServerWebServerError> {
+    const ITEMS: &str = "items";
+    const DEFAULT_NUM_ITEMS: u32 = 10;
+    const MAX_NUM_ITEMS: u32 = 100;
 
     let items = params
         .get(ITEMS)
@@ -2834,7 +3113,56 @@ fn get_offset_and_items(
         ApiServerWebServerError::ClientError(ApiServerWebServerClientError::InvalidNumItems)
     );
 
-    Ok(OffsetAndItems { offset, items })
+    Ok(items)
+}
+
+/// The parser of the legacy offset pagination: the offset is a skip count, capped
+/// at [`OFFSET_MAX`] rows.
+fn get_offset_and_items(
+    params: &BTreeMap<String, String>,
+) -> Result<OffsetAndItems, ApiServerWebServerError> {
+    let offset = parse_offset(params)?;
+    // past the documented cap the request is rejected as a client error instead of
+    // being served; the error names the cap and points at the cursor pagination
+    ensure!(
+        offset <= OFFSET_MAX,
+        ApiServerWebServerError::ClientError(ApiServerWebServerClientError::OffsetTooLarge(
+            OFFSET_MAX
+        ))
+    );
+
+    Ok(OffsetAndItems {
+        offset,
+        items: parse_num_items(params)?,
+    })
+}
+
+/// The parser of the absolute offset mode of `/api/v2/transaction`: its `offset`
+/// parameter is a transaction global index bound the backends seek with
+/// (`WHERE tx_global_index < $1` in the Postgres backend, `range(..tx_global_index)`
+/// in the in-memory one), not a skip count, so the skipped-row cap of
+/// [`get_offset_and_items`] doesn't apply and the index is only bounded by the
+/// signed 64-bit range it occupies in the Postgres storage; past that range the
+/// request is rejected here as a client error instead of surfacing as the
+/// storage-layer `TxGlobalIndexTooHigh` overflow, which the endpoint maps to an
+/// internal server error.
+fn get_absolute_offset_and_items(
+    params: &BTreeMap<String, String>,
+) -> Result<OffsetAndItems, ApiServerWebServerError> {
+    const TX_GLOBAL_INDEX_MAX: u64 = i64::MAX as u64;
+
+    let offset = parse_offset(params)?;
+    ensure!(
+        offset <= TX_GLOBAL_INDEX_MAX,
+        ApiServerWebServerError::ClientError(ApiServerWebServerClientError::TxGlobalIndexTooHigh(
+            TX_GLOBAL_INDEX_MAX
+        ))
+    );
+
+    Ok(OffsetAndItems {
+        offset,
+        items: parse_num_items(params)?,
+    })
 }
 
 #[cfg(test)]
@@ -2875,6 +3203,292 @@ mod tests {
         assert!(
             obj.contains_key("fee"),
             "tx_to_json must emit the `fee` key: {obj:?}"
+        );
+    }
+
+    /// A transaction that mints a token without transferring it by any output
+    /// references the token from the account command input alone: the pending
+    /// rendering must resolve the decimals of such a token too, like it does
+    /// for the tokens transferred by the outputs.
+    #[test]
+    fn tx_token_ids_include_the_tokens_of_the_account_command_inputs() {
+        use common::chain::{AccountCommand, AccountNonce, tokens::TokenId};
+
+        let minted_token_id = TokenId::new(H256::zero());
+        let tx = TransactionBuilder::new()
+            .add_input(
+                TxInput::from_command(
+                    AccountNonce::new(0),
+                    AccountCommand::MintTokens(minted_token_id, Amount::from_atoms(1000)),
+                ),
+                InputWitness::NoSignature(None),
+            )
+            .build();
+
+        let token_ids = tx_token_ids(&tx);
+
+        assert_eq!(token_ids.iter().collect::<Vec<_>>(), vec![&minted_token_id]);
+    }
+
+    /// The hard row cap of the unpaginated listings truncates the result and reports
+    /// it, while a result that fits is passed through unchanged.
+    #[test]
+    fn unpaginated_listing_rows_are_capped_and_the_truncation_is_reported() {
+        let mut rows: Vec<usize> = (0..UNPAGINATED_LISTING_MAX_ROWS + 1).collect();
+        assert!(cap_listing_rows(&mut rows));
+        assert_eq!(rows.len(), UNPAGINATED_LISTING_MAX_ROWS);
+        assert_eq!(rows[0], 0);
+        assert_eq!(
+            rows[UNPAGINATED_LISTING_MAX_ROWS - 1],
+            UNPAGINATED_LISTING_MAX_ROWS - 1
+        );
+
+        let mut rows: Vec<usize> = (0..UNPAGINATED_LISTING_MAX_ROWS).collect();
+        assert!(!cap_listing_rows(&mut rows));
+        assert_eq!(rows.len(), UNPAGINATED_LISTING_MAX_ROWS);
+    }
+
+    /// The pool block stats height span is clamped to `POOL_BLOCK_STATS_MAX_RANGE` while
+    /// an in-range span passes through unchanged.
+    #[test]
+    fn pool_block_stats_range_is_clamped_to_the_max_span() {
+        let from = BlockHeight::new(1_000);
+
+        // A span past the cap is cut to `from + cap`.
+        assert_eq!(
+            clamp_pool_block_stats_range((
+                from,
+                BlockHeight::new(1_000 + POOL_BLOCK_STATS_MAX_RANGE + 500)
+            )),
+            (from, BlockHeight::new(1_000 + POOL_BLOCK_STATS_MAX_RANGE)),
+        );
+
+        // The cap boundary itself is kept intact.
+        assert_eq!(
+            clamp_pool_block_stats_range((
+                from,
+                BlockHeight::new(1_000 + POOL_BLOCK_STATS_MAX_RANGE)
+            )),
+            (from, BlockHeight::new(1_000 + POOL_BLOCK_STATS_MAX_RANGE)),
+        );
+
+        // A small span passes through unchanged.
+        assert_eq!(
+            clamp_pool_block_stats_range((from, BlockHeight::new(2_000))),
+            (from, BlockHeight::new(2_000)),
+        );
+    }
+
+    /// The capped array-shaped listings keep the plain array response in the common
+    /// (non-truncated) case, and wrap the rows with the `truncated` flag only when
+    /// the cap was hit.
+    #[test]
+    fn capped_listing_response_carries_the_truncated_flag_only_when_truncated() {
+        let response = capped_listing_response(vec![json!(1), json!(2)], false);
+        assert_eq!(response, serde_json::Value::Array(vec![json!(1), json!(2)]));
+
+        let response = capped_listing_response(vec![json!(1), json!(2)], true);
+        assert_eq!(
+            response,
+            json!({
+                "items": [1, 2],
+                "truncated": true,
+            })
+        );
+    }
+
+    /// The legacy offset parser rejects an offset past the skip cap as a client
+    /// error naming the cap, and accepts the cap boundary.
+    #[test]
+    fn legacy_offset_parser_caps_the_skip_count() {
+        let params = BTreeMap::from([("offset".to_string(), "1000001".to_string())]);
+        assert!(matches!(
+            get_offset_and_items(&params),
+            Err(ApiServerWebServerError::ClientError(
+                ApiServerWebServerClientError::OffsetTooLarge(OFFSET_MAX)
+            ))
+        ));
+
+        let params = BTreeMap::from([("offset".to_string(), "1000000".to_string())]);
+        let offset_and_items =
+            get_offset_and_items(&params).expect("the cap boundary offset is valid");
+        assert_eq!(offset_and_items.offset, OFFSET_MAX);
+    }
+
+    /// The absolute offset parser is exempt from the skip cap: its offset is a
+    /// transaction global index bound, not a skip count, so an index past the cap
+    /// parses fine and only the signed 64-bit range of the index is rejected.
+    #[test]
+    fn absolute_offset_parser_is_exempt_from_the_skip_cap() {
+        let params = BTreeMap::from([("offset".to_string(), "1000001".to_string())]);
+        let offset_and_items =
+            get_absolute_offset_and_items(&params).expect("a seek bound needs no skip cap");
+        assert_eq!(offset_and_items.offset, 1000001);
+
+        let params = BTreeMap::from([("offset".to_string(), (i64::MAX as u64 + 1).to_string())]);
+        let index_range_bound = i64::MAX as u64;
+        assert!(matches!(
+            get_absolute_offset_and_items(&params),
+            Err(ApiServerWebServerError::ClientError(
+                ApiServerWebServerClientError::TxGlobalIndexTooHigh(bound)
+            )) if bound == index_range_bound
+        ));
+
+        let params = BTreeMap::from([("offset".to_string(), i64::MAX.to_string())]);
+        let offset_and_items =
+            get_absolute_offset_and_items(&params).expect("the index range boundary is valid");
+        assert_eq!(offset_and_items.offset, i64::MAX as u64);
+    }
+
+    /// The order book level aggregation is a display-only sum: entries at the
+    /// same price level whose base amounts sum past the u128 bound saturate the
+    /// level instead of failing the whole book, while the levels that fit are
+    /// summed exactly.
+    #[test]
+    fn order_book_level_aggregation_saturates_instead_of_failing() {
+        // two asks of the same price (one quote atom per one base atom) whose
+        // base amounts sum past the u128 bound
+        let levels = aggregate_order_book_levels(
+            vec![
+                (Amount::from_atoms(u128::MAX), Amount::from_atoms(1)),
+                (Amount::from_atoms(u128::MAX), Amount::from_atoms(1)),
+            ],
+            true,
+        )
+        .expect("the aggregation must not fail");
+        assert_eq!(levels.get(&Rational::new(1, u128::MAX)), Some(&u128::MAX));
+
+        let levels = aggregate_order_book_levels(
+            vec![
+                (Amount::from_atoms(10), Amount::from_atoms(10)),
+                (Amount::from_atoms(20), Amount::from_atoms(20)),
+            ],
+            true,
+        )
+        .expect("the aggregation must not fail");
+        assert_eq!(levels.get(&Rational::new(1, 1)), Some(&30));
+    }
+
+    /// Consensus-valid history can reference a token without an issuance record
+    /// (e.g. an order referencing a token issued later), so a missing token
+    /// must not fail the whole listing: it gets the display-only default of 0
+    /// decimals, consistent with the scanner indexer, while the issued token
+    /// keeps its stored decimals.
+    #[tokio::test]
+    async fn unissued_token_reference_gets_zero_decimals() {
+        use api_server_common::storage::impls::in_memory::transactional::TransactionalApiServerInMemoryStorage;
+        use api_server_common::storage::storage_api::{
+            ApiServerStorageWrite as _, ApiServerTransactionRw as _, FungibleTokenData,
+            Transactional as _,
+        };
+        use common::chain::{
+            AccountNonce, Destination,
+            tokens::{IsTokenFreezable, IsTokenFrozen, TokenTotalSupply},
+        };
+        use common::primitives::BlockHeight;
+        use test_utils::random::{Seed, make_seedable_rng};
+
+        let chain_config = create_regtest();
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+
+        let issued_token_id = TokenId::new(H256::random_using(&mut rng));
+        {
+            let mut db_tx = storage.transaction_rw().await.unwrap();
+            db_tx
+                .set_fungible_token_issuance(
+                    issued_token_id,
+                    BlockHeight::new(1),
+                    FungibleTokenData {
+                        token_ticker: b"XYZ".to_vec(),
+                        number_of_decimals: 5,
+                        metadata_uri: Vec::new(),
+                        circulating_supply: Amount::ZERO,
+                        total_supply: TokenTotalSupply::Unlimited,
+                        is_locked: false,
+                        frozen: IsTokenFrozen::No(IsTokenFreezable::No),
+                        authority: Destination::AnyoneCanSpend,
+                        next_nonce: AccountNonce::new(0),
+                    },
+                )
+                .await
+                .unwrap();
+            db_tx.commit().await.unwrap();
+        }
+
+        let unissued_token_id = TokenId::new(H256::random_using(&mut rng));
+
+        let db_tx = storage.transaction_ro().await.unwrap();
+        let decimals =
+            get_tokens_decimals(&db_tx, [issued_token_id, unissued_token_id].into_iter())
+                .await
+                .unwrap();
+        assert_eq!(
+            decimals,
+            BTreeMap::from([(issued_token_id, 5), (unissued_token_id, 0)]),
+        );
+    }
+
+    /// The order book pair decimals follow the same display-only tolerance as the
+    /// listing: a pair referencing a token without an issuance record must not
+    /// fail the whole book, so the unissued currency gets the default of 0
+    /// decimals while the coin and the issued token keep their real decimals.
+    #[tokio::test]
+    async fn order_book_pair_with_unissued_currency_gets_zero_decimals() {
+        use api_server_common::storage::impls::in_memory::transactional::TransactionalApiServerInMemoryStorage;
+        use api_server_common::storage::storage_api::{
+            ApiServerStorageWrite as _, ApiServerTransactionRw as _, FungibleTokenData,
+            Transactional as _,
+        };
+        use common::chain::{
+            AccountNonce, Destination,
+            tokens::{IsTokenFreezable, IsTokenFrozen, TokenTotalSupply},
+        };
+        use common::primitives::BlockHeight;
+        use test_utils::random::{Seed, make_seedable_rng};
+
+        let chain_config = create_regtest();
+        let mut storage = TransactionalApiServerInMemoryStorage::new(&chain_config);
+        let mut rng = make_seedable_rng(Seed::from_entropy());
+
+        let issued_token_id = TokenId::new(H256::random_using(&mut rng));
+        {
+            let mut db_tx = storage.transaction_rw().await.unwrap();
+            db_tx
+                .set_fungible_token_issuance(
+                    issued_token_id,
+                    BlockHeight::new(1),
+                    FungibleTokenData {
+                        token_ticker: b"XYZ".to_vec(),
+                        number_of_decimals: 5,
+                        metadata_uri: Vec::new(),
+                        circulating_supply: Amount::ZERO,
+                        total_supply: TokenTotalSupply::Unlimited,
+                        is_locked: false,
+                        frozen: IsTokenFrozen::No(IsTokenFreezable::No),
+                        authority: Destination::AnyoneCanSpend,
+                        next_nonce: AccountNonce::new(0),
+                    },
+                )
+                .await
+                .unwrap();
+            db_tx.commit().await.unwrap();
+        }
+
+        let unissued_token_id = TokenId::new(H256::random_using(&mut rng));
+        let base = CoinOrTokenId::TokenId(issued_token_id);
+        let quote = CoinOrTokenId::TokenId(unissued_token_id);
+
+        let db_tx = storage.transaction_ro().await.unwrap();
+        let decimals =
+            currency_decimals_for_pair(&db_tx, &base, &quote, &chain_config).await.unwrap();
+        assert_eq!(
+            decimals,
+            BTreeMap::from([
+                (CoinOrTokenId::Coin, chain_config.coin_decimals()),
+                (base, 5),
+                (quote, 0),
+            ]),
         );
     }
 }

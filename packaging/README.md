@@ -29,7 +29,10 @@ They are produced as `.deb` (Debian), `.rpm` (Fedora) and `.pkg.tar.zst`
     — driven by `ARGS` from `/etc/mintlayer/<chain>/<service>.env` (see the
     shipped templates and each tool's `--help`)
   - all units ship hardening (`ProtectSystem=strict`, `NoNewPrivileges`, …)
-    and log to the journal
+    and log to the journal. journald applies its own size limits and rotation
+    to this stderr output (see `SystemMaxUse`/`SystemKeepFree` in
+    `journald.conf`), so a long-running instance does not fill the disk by
+    default; the file sink, if enabled, is rotated by the node itself.
 - **Preset policy**: only `mintlayer-node@mainnet.service` is enabled on
   install; everything else is opt-in. On Debian it is applied by postinst
   (`systemctl preset`), on Fedora via `90-mintlayer.preset` +

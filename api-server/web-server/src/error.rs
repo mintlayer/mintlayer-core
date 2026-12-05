@@ -31,6 +31,8 @@ pub enum ApiServerWebServerInitError {
     InvalidConfig(String),
     #[error("Postgres connection error: {0}")]
     PostgresConnectionError(ApiServerStorageError),
+    #[error("Web server I/O error: {0}")]
+    IoError(#[from] std::io::Error),
 }
 
 #[derive(Debug, Error, Serialize)]
@@ -47,6 +49,16 @@ pub enum ApiServerWebServerError {
     TooManyStreamConnections,
     #[error("Too many concurrent mempool requests")]
     TooManyMempoolRequests,
+    /// The feerate estimation could not be produced from the data of the connected node
+    /// (e.g. it served no fee rate points); the request is safe to retry.
+    #[error("Feerate estimation is unavailable")]
+    FeerateUnavailable,
+    /// The scanner is in fast catch-up and the requested data (e.g. the
+    /// address history this endpoint tests existence by) has not been
+    /// backfilled yet; the request is safe to retry once the catch-up and
+    /// the backfill pass have completed.
+    #[error("Indexing catch-up in progress")]
+    CatchupInProgress,
 }
 
 #[derive(Debug, Error, Serialize)]
@@ -97,6 +109,12 @@ pub enum ApiServerWebServerClientError {
     InvalidPoolId,
     #[error("Invalid offset")]
     InvalidOffset,
+    #[error("Offset too large: legacy offset pagination is capped at {0}, use cursor pagination")]
+    OffsetTooLarge(u64),
+    #[error(
+        "Offset too large: in the absolute offset mode the offset is a transaction global index, which cannot exceed {0}"
+    )]
+    TxGlobalIndexTooHigh(u64),
     #[error("Invalid offset mode")]
     InvalidOffsetMode,
     #[error("Invalid transaction ordering")]
@@ -107,6 +125,8 @@ pub enum ApiServerWebServerClientError {
     InvalidPoolsSortOrder,
     #[error("Invalid signed transaction")]
     InvalidSignedTransaction,
+    #[error("Transaction submission failed")]
+    TransactionSubmitFailed,
     #[error("Invalid token Id")]
     InvalidTokenId,
     #[error("Invalid NFT Id")]
@@ -154,6 +174,12 @@ impl IntoResponse for ApiServerWebServerError {
             }
             ApiServerWebServerError::TooManyMempoolRequests => {
                 (StatusCode::TOO_MANY_REQUESTS, self.to_string())
+            }
+            ApiServerWebServerError::FeerateUnavailable => {
+                (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
+            }
+            ApiServerWebServerError::CatchupInProgress => {
+                (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
             }
         };
 

@@ -14,12 +14,13 @@
 // limitations under the License.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     num::NonZeroUsize,
     time::Duration,
 };
 
 use futures::StreamExt;
+use logging::log;
 
 use blockprod::{TimestampSearchData, rpc::BlockProductionRpcClient};
 use chainstate::{ChainInfo, rpc::ChainstateRpcClient};
@@ -30,12 +31,13 @@ use common::{
         RpcOrderInfo, SignedTransaction, Transaction, TxOutput, UtxoOutPoint,
         tokens::{RPCTokenInfo, TokenId},
     },
+    primitives::Idable,
     primitives::{Amount, BlockHeight, Id, time::Time},
 };
 use consensus::GenerateBlockInputData;
 use crypto::ephemeral_e2e::EndToEndPublicKey;
 use mempool::{
-    FeeRate, MempoolConfig, rpc::MempoolRpcClient, rpc_event::RpcEvent,
+    FeeRate, MempoolConfig, rpc, rpc::MempoolRpcClient, rpc_event::RpcEvent,
     tx_accumulator::PackingStrategy, tx_options::TxOptionsOverrides,
 };
 use p2p::{
@@ -47,9 +49,26 @@ use serialization::hex_encoded::HexEncoded;
 use utils_networking::IpOrSocketAddress;
 use wallet_types::wallet_type::WalletControllerMode;
 
+// Note: the `mempool::rpc` module is imported as `rpc` above, so the rpc crate is
+// referenced by its absolute path.
+use ::rpc::ClientError as RpcClientError;
+
 use crate::node_traits::{MempoolEvent, MempoolEvents, NodeInterface};
 
 use super::{NodeRpcClient, NodeRpcError};
+
+/// Returns `true` if the error is the mempool's typed "cursor expired" report. The RPC
+/// transport only carries the error's Display text, so the case is detected by its
+/// stable message (`mempool::rpc::CURSOR_EXPIRED_ERROR_MSG`), mirroring the
+/// `blockprod::RECOVERABLE_MEMPOOL_ERROR_MSG` classification in `super`.
+fn is_cursor_expired_error(err: &RpcClientError) -> bool {
+    match err {
+        RpcClientError::Call(err_obj) => {
+            err_obj.message().starts_with(mempool::rpc::CURSOR_EXPIRED_ERROR_MSG)
+        }
+        _ => false,
+    }
+}
 
 #[async_trait::async_trait]
 impl NodeInterface for NodeRpcClient {
@@ -429,10 +448,67 @@ impl NodeInterface for NodeRpcClient {
     }
 
     async fn mempool_get_transactions(&self) -> Result<Vec<SignedTransaction>, Self::Error> {
-        MempoolRpcClient::get_all_transactions_in_insertion_order(&*self.rpc_client)
-            .await
-            .map_err(NodeRpcError::ResponseError)
-            .map(|txs| txs.into_iter().map(|tx| tx.take()).collect())
+        // The node bounds the response of `mempool.transactions`, so the (re)scan pages
+        // through the pool with the largest page the node accepts instead of expecting
+        // one unbounded response. A page shorter than the requested count ends the scan.
+        // A cursor transaction that has left the pool (confirmed, evicted or replaced
+        // meanwhile) is reported by the node as a typed error; the scan then restarts
+        // from the beginning once, skipping the transactions already collected, instead
+        // of stopping and silently hiding all the transactions inserted after the cursor
+        // left the pool.
+        const MAX_SCAN_PAGES: usize = 100;
+
+        let mut txs = Vec::new();
+        let mut seen_tx_ids = HashSet::new();
+        let mut after = None;
+        let mut restart_used = false;
+
+        for _ in 0..MAX_SCAN_PAGES {
+            let page = MempoolRpcClient::get_all_transactions_in_insertion_order(
+                &*self.rpc_client,
+                Some(rpc::MAX_COUNT),
+                after,
+            )
+            .await;
+
+            let page = match page {
+                Ok(page) => page,
+                Err(err) if !restart_used && is_cursor_expired_error(&err) => {
+                    restart_used = true;
+                    log::warn!(
+                        "Mempool pagination cursor expired; restarting the scan from the beginning"
+                    );
+                    after = None;
+                    continue;
+                }
+                Err(err) => return Err(NodeRpcError::ResponseError(err)),
+            };
+
+            let end_reached = page.len() < rpc::MAX_COUNT;
+            let last_tx_id = page.last().map(|tx| tx.as_ref().transaction().get_id());
+            for tx in page {
+                let tx = tx.take();
+                // The pages of a single pass are disjoint; the deduplication only
+                // matters for the transactions already collected before the restart.
+                if seen_tx_ids.insert(tx.transaction().get_id()) {
+                    txs.push(tx);
+                }
+            }
+
+            if end_reached {
+                return Ok(txs);
+            }
+            after = Some(last_tx_id.expect("a full page is never empty"));
+        }
+
+        // Bounded under sustained admission: the pool would have to keep admitting
+        // `MAX_SCAN_PAGES * rpc::MAX_COUNT` transactions during one scan to get here.
+        Err(NodeRpcError::ResponseError(RpcClientError::Custom(
+            format!(
+                "Mempool transaction scan did not finish within {MAX_SCAN_PAGES} pages; \
+             the node likely keeps admitting transactions"
+            ),
+        )))
     }
 
     async fn mempool_subscribe_to_events(&self) -> Result<MempoolEvents, Self::Error> {

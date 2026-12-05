@@ -16,6 +16,7 @@
 mod error;
 mod rpc_auth;
 pub mod rpc_creds;
+mod rpc_rate_limit;
 pub mod subscription;
 
 /// Data structures describing an RPC interface
@@ -33,7 +34,7 @@ use http::{HeaderValue, header};
 use jsonrpsee::{
     core::middleware::RpcServiceBuilder,
     http_client::{HttpClient, HttpClientBuilder, RpcService, transport::HttpBackend},
-    server::{ServerBuilder, ServerHandle},
+    server::{BatchRequestConfig, ServerBuilder, ServerHandle},
 };
 
 use logging::log;
@@ -143,11 +144,31 @@ impl Rpc {
             ValidateRequestHeaderLayer::custom(RpcAuth::new(creds.username(), creds.password()))
         });
 
-        let middleware = tower::ServiceBuilder::new().layer(tower::util::option_layer(auth_layer));
+        // Note: the rate limit runs in front of the authentication, so that the rate at
+        // which authentication attempts (and any other request) are driven is bounded
+        // whatever their outcome; see rpc_rate_limit for the limits and their rationale.
+        let middleware = tower::ServiceBuilder::new()
+            .layer(rpc_rate_limit::RateLimitLayer::default())
+            .layer(tower::util::option_layer(auth_layer));
 
         let http = {
             let http_server = ServerBuilder::new()
+                .set_config(
+                    jsonrpsee::server::ServerConfig::builder()
+                        // Note: the batch bound and the JSON-RPC service rate limit complement
+                        // the HTTP rate limit below: a batch is capped at MAX_BATCH_REQUESTS
+                        // elements, and every method execution (a call, a notification or a
+                        // batch element, over either transport) takes a token of its own; see
+                        // rpc_rate_limit.
+                        .set_batch_request_config(BatchRequestConfig::Limit(
+                            rpc_rate_limit::MAX_BATCH_REQUESTS,
+                        ))
+                        .build(),
+                )
                 .set_http_middleware(middleware.clone())
+                .set_rpc_middleware(
+                    RpcServiceBuilder::new().layer(rpc_rate_limit::RpcRateLimitLayer::default()),
+                )
                 .build(http_bind_addr)
                 .await
                 .inspect_err(|_| {

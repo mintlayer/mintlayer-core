@@ -238,12 +238,13 @@ where
                 Ok(())
             }
             PeerManagerMessage::PingRequest(PingRequest { nonce }) => {
-                self.conn
+                let _ = self
+                    .conn
                     .send_peer_manager_message(
                         peer_id,
                         PeerManagerMessage::PingResponse(PingResponse { nonce }),
                     )
-                    .expect("send_message must succeed");
+                    .log_lvl_pfx(log::Level::Debug, "sending ping response failed");
 
                 Ok(())
             }
@@ -303,7 +304,14 @@ where
                 node_address_as_seen_by_peer: _,
             } => {
                 // Allow reading input messages from the connected peer
-                self.conn.accept(peer_info.peer_id).expect("accept must succeed");
+                if let Err(err) = self.conn.accept(peer_info.peer_id) {
+                    log::debug!(
+                        "Failed to accept outbound peer {} at {}: {err}",
+                        peer_info.peer_id,
+                        peer_address
+                    );
+                    return;
+                }
 
                 self.send_crawler_event(CrawlerEvent::Connected {
                     peer_info,
@@ -316,7 +324,7 @@ where
                 peer_info: _,
                 node_address_as_seen_by_peer: _,
             } => {
-                unreachable!("unexpected inbound connection");
+                log::warn!("Ignoring unexpected inbound connection in DNS crawler");
             }
             ConnectivityEvent::ConnectionError {
                 peer_address,
@@ -385,19 +393,24 @@ where
     ) {
         match cmd {
             CrawlerCommand::Connect { address } => {
-                conn.connect(address, None).expect("connect must succeed");
+                let _ = conn
+                    .connect(address, None)
+                    .log_lvl_pfx(log::Level::Debug, "crawler connect failed");
             }
             CrawlerCommand::RequestAddresses { peer_id } => {
                 log::debug!("Requesting addresses from peer {peer_id}");
 
-                conn.send_peer_manager_message(
-                    peer_id,
-                    PeerManagerMessage::AddrListRequest(AddrListRequest {}),
-                )
-                .expect("send_message must succeed");
+                let _ = conn
+                    .send_peer_manager_message(
+                        peer_id,
+                        PeerManagerMessage::AddrListRequest(AddrListRequest {}),
+                    )
+                    .log_lvl_pfx(log::Level::Debug, "requesting addresses failed");
             }
             CrawlerCommand::Disconnect { peer_id } => {
-                conn.disconnect(peer_id, None).expect("disconnect must succeed");
+                let _ = conn
+                    .disconnect(peer_id, None)
+                    .log_lvl_pfx(log::Level::Debug, "crawler disconnect failed");
             }
             CrawlerCommand::UpdateAddress {
                 address,
@@ -419,52 +432,62 @@ where
                     is_reachable,
                 ) {
                     (Some(ip), false, true) => {
-                        let connection_info = new_state
-                            .connection_info()
-                            .expect("Connection info must be present for a reachable address");
-                        dns_server_cmd_tx
-                            .send(DnsServerCommand::AddAddress(
+                        if let Some(connection_info) = new_state.connection_info() {
+                            if let Err(err) = dns_server_cmd_tx.send(DnsServerCommand::AddAddress(
                                 ip,
                                 connection_info.peer_software_info.clone(),
-                            ))
-                            .expect("sending must succeed (AddAddress)");
+                            )) {
+                                log::error!(
+                                    "Failed to send AddAddress to DNS server for {ip}: {err}"
+                                );
+                            }
+                        } else {
+                            log::error!("Connection info missing for reachable address {address}");
+                        }
                     }
                     (Some(ip), true, false) => {
-                        dns_server_cmd_tx
-                            .send(DnsServerCommand::DelAddress(ip))
-                            .expect("sending must succeed (DelAddress)");
+                        if let Err(err) = dns_server_cmd_tx.send(DnsServerCommand::DelAddress(ip)) {
+                            log::error!("Failed to send DelAddress to DNS server for {ip}: {err}");
+                        }
                     }
                     _ => {}
                 }
 
                 if new_state.is_persistent() {
-                    let connection_info = new_state
-                        .connection_info()
-                        .expect("Connection info must be present for a persistent address");
-                    update_db(storage, |tx| {
-                        tx.add_address(
-                            &address,
-                            &AddressInfo {
-                                software_info: connection_info.peer_software_info.clone(),
-                                last_addr_list_request_time: connection_info
-                                    .last_addr_list_request_time
-                                    .map(|time| time.as_duration_since_epoch()),
-                            },
-                        )
-                    })
-                    .expect("update_db must succeed (add_address)");
-                } else if old_state.is_persistent() {
-                    update_db(storage, |tx| tx.del_address(&address))
-                        .expect("update_db must succeed (del_address)");
+                    if let Some(connection_info) = new_state.connection_info() {
+                        if let Err(err) = update_db(storage, |tx| {
+                            tx.add_address(
+                                &address,
+                                &AddressInfo {
+                                    software_info: connection_info.peer_software_info.clone(),
+                                    last_addr_list_request_time: connection_info
+                                        .last_addr_list_request_time
+                                        .map(|time| time.as_duration_since_epoch()),
+                                },
+                            )
+                        }) {
+                            log::error!("DB failure when adding address {address}: {err}");
+                        }
+                    } else {
+                        log::error!("Connection info missing for persistent address {address}");
+                    }
+                } else if old_state.is_persistent()
+                    && let Err(err) = update_db(storage, |tx| tx.del_address(&address))
+                {
+                    log::error!("DB failure when deleting address {address}: {err}");
                 }
             }
             CrawlerCommand::MarkAsBanned { address, ban_until } => {
-                update_db(storage, |tx| tx.add_banned_address(&address, ban_until))
-                    .expect("update_db must succeed (add_banned_address)");
+                if let Err(err) =
+                    update_db(storage, |tx| tx.add_banned_address(&address, ban_until))
+                {
+                    log::error!("DB failure when marking address {address:?} as banned: {err}");
+                }
             }
             CrawlerCommand::RemoveBannedStatus { address } => {
-                update_db(storage, |tx| tx.del_banned_address(&address))
-                    .expect("update_db must succeed (del_banned_address)");
+                if let Err(err) = update_db(storage, |tx| tx.del_banned_address(&address)) {
+                    log::error!("DB failure when removing banned status for {address:?}: {err}");
+                }
             }
         }
     }

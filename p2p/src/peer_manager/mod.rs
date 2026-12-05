@@ -104,8 +104,37 @@ pub const ADDR_RATE_INITIAL_SIZE: u32 = 1;
 /// Bucket size used to rate limit address announcements from a peer.
 pub const ADDR_RATE_BUCKET_SIZE: u32 = 10;
 
+/// The rate of repeated (or otherwise unexpected) address list requests tolerated from a
+/// peer without a punishment (in tokens per second), mirroring `MAX_ADDR_RATE_PER_SECOND`.
+/// A peer is allowed only one address list request per connection, but the bucket below
+/// absorbs stray repeats, while a sustained flood of these empty-struct messages gets
+/// punished instead of being able to produce a log entry per frame.
+const REPEATED_ADDR_LIST_REQUESTS_RATE_PER_SECOND: f64 = 0.1;
+/// The initial token count of the repeated address list requests rate limiter.
+/// Use 1 to tolerate one stray repeated request right after the first one.
+const REPEATED_ADDR_LIST_REQUESTS_INITIAL_TOKENS: u32 = 1;
+/// The bucket size of the repeated address list requests rate limiter.
+const REPEATED_ADDR_LIST_REQUESTS_BUCKET_SIZE: u32 = 10;
+/// The ban score of a repeated address list request that exceeds the tolerated rate.
+const REPEATED_ADDR_LIST_REQUESTS_BAN_SCORE: u32 = 20;
+
+/// The ban score of a WillDisconnect reason that exceeds the protocol bound (see
+/// `WillDisconnectMessage::REASON_MAX_CHARS`), following the soft-limit score convention:
+/// a few offenses reach the discouragement threshold, so a reconnecting abuser is
+/// discouraged instead of being able to repeat the abuse indefinitely.
+const WILL_DISCONNECT_OVERSIZED_REASON_BAN_SCORE: u32 = 20;
+
+/// Token bucket limits for inbound `PingRequest` handling per peer.
+const PING_REQUESTS_RATE_PER_SECOND: f64 = 0.5;
+const PING_REQUESTS_INITIAL_TOKENS: u32 = 5;
+const PING_REQUESTS_BUCKET_SIZE: u32 = 5;
+const PING_REQUESTS_BAN_SCORE: u32 = 20;
+
 /// To how many peers resend received address
 const PEER_ADDRESS_RESEND_COUNT: usize = 2;
+
+/// Maximum per-tick catch-up iterations when resending local addresses.
+const MAX_RESEND_OWN_ADDRESS_PER_TICK: usize = 128;
 
 // Use the same parameters as Bitcoin Core (last 5000 addresses)
 const PEER_ADDRESSES_ROLLING_BLOOM_FILTER_SIZE: usize = 5000;
@@ -482,13 +511,25 @@ where
         score: u32,
         adjustment_reason: &(impl std::fmt::Display + ?Sized),
     ) {
+        // Note: adjustments for a peer that is already being disconnected are pointless,
+        // so skip them. This also bounds the volume of score adjustment logs and
+        // (already pending) disconnection attempts that a message flood can produce after
+        // the peer got discouraged.
+        if self.pending_disconnects.contains_key(&peer_id) {
+            return;
+        }
+
         let peer = match self.peers.get(&peer_id) {
             Some(peer) => peer,
             None => return,
         };
 
         if self.is_whitelisted_node(peer.peer_role, &peer.peer_address) {
-            log::info!(
+            // Note: this log is at debug level, because a peer can trigger score adjustments
+            // at message rate, which would otherwise allow it to produce an info log per
+            // message. A whitelisted peer never reaches a state transition worth reporting,
+            // since its score adjustments are always ignored.
+            log::debug!(
                 "[peer id = {}] Ignoring peer score adjustment because the peer is whitelisted (adjustment: {}, reason: {})",
                 peer_id,
                 score,
@@ -504,7 +545,10 @@ where
 
         peer.score = peer.score.saturating_add(score);
 
-        log::info!(
+        // Note: this log is at debug level, because a peer can trigger score adjustments
+        // at message rate (e.g. by spamming messages that carry a ban score each), which
+        // would otherwise allow it to produce an info log per message.
+        log::debug!(
             "[peer id = {}] Adjusting peer score by {}, new score: {}, reason: {}",
             peer_id,
             score,
@@ -547,24 +591,75 @@ where
         };
 
         if score < *self.p2p_config.ban_config.discouragement_threshold {
-            log::info!(
-                concat!(
-                    "Ignoring peer score adjustment on {} for peer at address {} ",
-                    "because the adjustment is below the threshold and will not have any effect ",
-                    "(adjustment: {}, reason: {}, threshold: {})"
-                ),
-                context,
-                peer_address,
-                score,
-                adjustment_reason,
-                *self.p2p_config.ban_config.discouragement_threshold
-            );
+            if self.is_whitelisted_node(peer_role, &peer_address) {
+                // Note: this log is at debug level, because a peer can trigger this path at
+                // connection attempt rate, which would otherwise allow it to produce an
+                // info log per attempt.
+                log::debug!(
+                    concat!(
+                        "Ignoring peer score adjustment on {} for peer at address {} ",
+                        "because the peer is whitelisted (adjustment: {}, reason: {})"
+                    ),
+                    context,
+                    peer_address,
+                    score,
+                    adjustment_reason,
+                );
+            } else {
+                // A single sub-threshold offense doesn't have any immediate effect, but it
+                // is remembered, so that repeated offenses (e.g. rapid reconnect attempts
+                // after a misbehavior) accumulate into a discouragement instead of being
+                // reset over and over. See `PeerDb::record_recent_offense`.
+                let address = peer_address.as_bannable();
+                let accumulated = self.peerdb.record_recent_offense(address, score);
+                // Note: the already-discouraged check bounds the log volume: a discouraged
+                // address can keep offending at connection attempt rate (inbound
+                // connections from it are still accepted while below the connection cap),
+                // so without it the discouragement would be repeated, producing an info
+                // log per attempt. This mirrors the same check in the disconnection
+                // handler.
+                if accumulated >= *self.p2p_config.ban_config.discouragement_threshold
+                    && !self.peerdb.is_address_discouraged(&address)
+                {
+                    log::info!(
+                        "Discouraging peer at address {} after repeated offenses (accumulated score: {}, reason: {})",
+                        peer_address,
+                        accumulated,
+                        adjustment_reason,
+                    );
+                    self.discourage(address);
+                } else {
+                    // Note: this log is at debug level, because a peer can trigger this
+                    // path at connection rate (e.g. by repeating a sub-threshold offense,
+                    // by repeating an offense while already discouraged, or by a zero-score
+                    // connection rejection like the inbound cap), which would otherwise
+                    // allow it to produce an info log per attempt. The discouragement
+                    // transition above is the operator-worthy, bounded summary.
+                    log::debug!(
+                        concat!(
+                            "Remembering a peer score adjustment on {} for peer at address {} ",
+                            "because it has no immediate effect (the accumulated score is below ",
+                            "the threshold or the address is already discouraged) ",
+                            "(adjustment: {}, reason: {}, accumulated score: {}, threshold: {})"
+                        ),
+                        context,
+                        peer_address,
+                        score,
+                        adjustment_reason,
+                        accumulated,
+                        *self.p2p_config.ban_config.discouragement_threshold
+                    );
+                }
+            }
 
             return;
         }
 
         if self.is_whitelisted_node(peer_role, &peer_address) {
-            log::info!(
+            // Note: this log is at debug level, because a peer can trigger this path at
+            // connection attempt rate, which would otherwise allow it to produce an info
+            // log per attempt.
+            log::debug!(
                 concat!(
                     "Ignoring peer score adjustment on {} for peer at address {} ",
                     "because the peer is whitelisted (adjustment: {}, reason: {})"
@@ -575,7 +670,14 @@ where
                 adjustment_reason,
             );
         } else {
-            log::info!(
+            // Note: this log is at debug level, because an offense that reaches the
+            // threshold can repeat at connection attempt rate (e.g. several handshake
+            // offenses carry a ban score equal to the discouragement threshold, and
+            // inbound connections from discouraged addresses are still accepted while
+            // below the connection cap), which would otherwise allow it to produce an
+            // info log per attempt. The discouragement in `discourage` below is logged at
+            // info only on the transition into the discouraged state.
+            log::debug!(
                 "Adjusting peer score of a peer at address {} by {} on {}, reason: {}",
                 peer_address,
                 score,
@@ -654,13 +756,27 @@ where
     fn discourage(&mut self, address: BannableAddress) {
         let to_disconnect = self.bannable_peers_for_addr(address);
 
-        log::info!(
-            "Discouraging {:?}, the following peers will be disconnected: {:?}",
-            address,
-            to_disconnect
-        );
+        // Note: an already discouraged address can keep committing offenses that reach
+        // the threshold (inbound connections from it are still accepted while below the
+        // connection cap), so a repeated discouragement would produce an info log per
+        // connection attempt; only the transition into the discouraged state is logged
+        // at info. The disconnections and the observer notification below still happen
+        // on every call.
+        if self.peerdb.is_address_discouraged(&address) {
+            log::debug!(
+                "Peer address {:?} is already discouraged; the following peers will be disconnected: {:?}",
+                address,
+                to_disconnect
+            );
+        } else {
+            log::info!(
+                "Discouraging {:?}, the following peers will be disconnected: {:?}",
+                address,
+                to_disconnect
+            );
+        }
 
-        self.peerdb.discourage(address);
+        self.peerdb.discourage_if_needed(address);
 
         if let Some(o) = self.observer.as_mut() {
             o.on_peer_discouragement(address);
@@ -890,7 +1006,9 @@ where
                     >= *self.p2p_config.peer_manager_config.max_inbound_connections
                 {
                     if self.peerdb.is_address_discouraged(&address.as_bannable()) {
-                        log::info!(
+                        // Peer-triggerable (connection rate), so debug; see also the logging
+                        // TODO comment in the backend's connection accept loop.
+                        log::debug!(
                             "Rejecting inbound connection from a discouraged address - too many peers"
                         );
                         return Err(P2pError::ConnectionValidationFailed(
@@ -899,7 +1017,7 @@ where
                     }
 
                     if !self.try_evict_random_inbound_connection() {
-                        log::info!(
+                        log::debug!(
                             "Rejecting inbound connection - too many peers and none of them can be evicted"
                         );
                         return Err(P2pError::ConnectionValidationFailed(
@@ -972,7 +1090,10 @@ where
         );
 
         if let Some(peer_id) = peer_id_opt {
-            log::info!("Inbound peer {peer_id} is selected for eviction");
+            // Peer-triggerable at inbound connection rate (the eviction happens on each
+            // rejected attempt at the inbound cap), so debug; see also the logging TODO
+            // comment in the backend's connection accept loop.
+            log::debug!("Inbound peer {peer_id} is selected for eviction");
             self.disconnect(
                 peer_id,
                 PeerDisconnectionDbAction::Keep,
@@ -1068,7 +1189,16 @@ where
 
         self.peer_connectivity_handle.accept(peer_id)?;
 
-        log::info!(
+        // An inbound acceptance is peer-triggerable at connection rate, so it's reported at
+        // debug for inbound peers (see also the logging TODO comment in the backend's
+        // connection accept loop), while node-initiated connections stay operator-worthy.
+        let log_level = if peer_role == PeerRole::Inbound {
+            log::Level::Debug
+        } else {
+            log::Level::Info
+        };
+        log::log!(
+            log_level,
             "New peer accepted, peer_id: {}, address: {:?}, role: {:?}, protocol_version: {:?}, user agent: {} v{}",
             peer_id,
             peer_address,
@@ -1098,6 +1228,36 @@ where
             ADDR_RATE_BUCKET_SIZE,
         );
 
+        let repeated_addr_list_requests_rate_limiter = RateLimiter::new(
+            self.time_getter.get_time(),
+            REPEATED_ADDR_LIST_REQUESTS_RATE_PER_SECOND,
+            REPEATED_ADDR_LIST_REQUESTS_INITIAL_TOKENS,
+            REPEATED_ADDR_LIST_REQUESTS_BUCKET_SIZE,
+        );
+
+        let ping_requests_rate_limiter = RateLimiter::new(
+            self.time_getter.get_time(),
+            PING_REQUESTS_RATE_PER_SECOND,
+            PING_REQUESTS_INITIAL_TOKENS,
+            PING_REQUESTS_BUCKET_SIZE,
+        );
+
+        // Inherit (part of) the recent offenses of the peer's address, so that a rapid
+        // reconnect can't reset the ban score accumulated before the disconnection.
+        // See `PeerDb::record_recent_offense`.
+        let inherited_score = if self.is_whitelisted_node(peer_role, &peer_address) {
+            0
+        } else {
+            self.peerdb.inherited_recent_offense_score(&peer_address.as_bannable())
+        };
+        if inherited_score > 0 {
+            log::info!(
+                "Peer at address {:?} inherits the offense score {} from its recent reconnects",
+                peer_address,
+                inherited_score,
+            );
+        }
+
         let announced_addresses = RollingBloomFilter::new(
             PEER_ADDRESSES_ROLLING_BLOOM_FILTER_SIZE,
             PEER_ADDRESSES_ROLLING_BLOOM_FPP,
@@ -1117,7 +1277,7 @@ where
             peer_address,
             bind_address,
             peer_role,
-            score: 0,
+            score: inherited_score,
             sent_ping: None,
             ping_last: None,
             ping_min: None,
@@ -1125,6 +1285,8 @@ where
             addr_list_resp_received: SetFlag::new(),
             announced_addresses,
             address_rate_limiter,
+            ping_requests_rate_limiter,
+            repeated_addr_list_requests_rate_limiter,
             discovered_own_address,
             last_tip_block_time: None,
             last_tx_time: None,
@@ -1325,6 +1487,23 @@ where
                     peer.peer_address,
                     Self::lock_rng(&self.rng).deref_mut(),
                 );
+            }
+
+            // Remember the peer's offenses for a while, so that a rapid reconnect from the
+            // same address can't reset its ban score. See `PeerDb::record_recent_offense`.
+            if peer.score > 0 && !self.is_whitelisted_node(peer.peer_role, &peer.peer_address) {
+                let address = peer.peer_address.as_bannable();
+                let accumulated = self.peerdb.record_recent_offense(address, peer.score);
+                if accumulated >= *self.p2p_config.ban_config.discouragement_threshold
+                    && !self.peerdb.is_address_discouraged(&address)
+                {
+                    log::info!(
+                        "Discouraging peer at address {:?} after repeated offenses (accumulated score: {})",
+                        peer.peer_address,
+                        accumulated,
+                    );
+                    self.discourage(address);
+                }
             }
 
             if let Some(PendingDisconnect {
@@ -1644,7 +1823,7 @@ where
                     self.handle_ping_response(peer_id, msg.nonce);
                 }
                 PeerManagerMessage::WillDisconnect(msg) => {
-                    self.handle_will_disconnect_messgae(peer_id, msg);
+                    self.handle_will_disconnect_message(peer_id, msg);
                 }
             },
             PeerManagerMessageExt::FirstSyncMessageReceived => {}
@@ -1690,7 +1869,20 @@ where
         if !Self::should_send_addresses_to(peer.peer_role)
             || peer.addr_list_req_received.test_and_set()
         {
-            log::warn!("Ignore unexpected address list request from peer {peer_id}");
+            // The volume of such requests is bounded by a token bucket: requests that
+            // exceed the tolerated rate accrue ban score, so a peer that keeps spamming
+            // this message is eventually discouraged.
+            log::debug!("Ignore unexpected address list request from peer {peer_id}");
+            let over_rate = !peer
+                .repeated_addr_list_requests_rate_limiter
+                .accept(self.time_getter.get_time());
+            if over_rate {
+                self.adjust_peer_score(
+                    peer_id,
+                    REPEATED_ADDR_LIST_REQUESTS_BAN_SCORE,
+                    "Too many unexpected address list requests",
+                );
+            }
             return;
         }
 
@@ -1780,10 +1972,18 @@ where
         }
     }
 
-    fn handle_ping_request(&mut self, peer: PeerId, nonce: u64) {
+    fn handle_ping_request(&mut self, peer_id: PeerId, nonce: u64) {
+        let now = self.time_getter.get_time();
+        let peer = self.peers.get_mut(&peer_id).expect("peer must be known");
+        if !peer.ping_requests_rate_limiter.accept(now) {
+            log::debug!("Ping request rate limit exceeded for peer {peer_id}");
+            self.adjust_peer_score(peer_id, PING_REQUESTS_BAN_SCORE, "Too many ping requests");
+            return;
+        }
+
         Self::send_peer_message(
             &mut self.peer_connectivity_handle,
-            peer,
+            peer_id,
             PeerManagerMessage::PingResponse(PingResponse { nonce }),
         );
     }
@@ -1818,15 +2018,36 @@ where
         }
     }
 
-    fn handle_will_disconnect_messgae(&mut self, peer_id: PeerId, msg: WillDisconnectMessage) {
-        log::info!(
+    fn handle_will_disconnect_message(&mut self, peer_id: PeerId, msg: WillDisconnectMessage) {
+        // The reason is attacker-controlled and only bounded by the message size limit, so
+        // a reason longer than the protocol bound is a protocol abuse that accrues a ban
+        // score. This must happen while the peer is still connected, so that the score is
+        // remembered for the peer's address when the disconnection is completed by
+        // `connection_closed`.
+        if msg.oversized_reason() {
+            self.adjust_peer_score(
+                peer_id,
+                WILL_DISCONNECT_OVERSIZED_REASON_BAN_SCORE,
+                "Oversized WillDisconnect reason",
+            );
+        }
+
+        // The reason is peer-supplied and now both punished and truncated, so the
+        // per-connection log entry is kept out of the default verbosity (a peer can
+        // produce one line per connection otherwise; see the logging TODO comment in the
+        // backend's connection accept loop).
+        log::debug!(
             "Peer {peer_id} is going to disconnect us with the reason: {}",
-            msg.reason
+            msg.reason_for_log()
         );
 
         // Initiate the disconnection as well, to prevent malfunctioning/malicious peers from
         // flooding us with "WillDisconnect", while not actually disconnecting.
-        self.disconnect(peer_id, PeerDisconnectionDbAction::Keep, None, None);
+        // Skip it if the score adjustment above has already initiated a disconnection
+        // (i.e. by discouraging the peer).
+        if !self.pending_disconnects.contains_key(&peer_id) {
+            self.disconnect(peer_id, PeerDisconnectionDbAction::Keep, None, None);
+        }
     }
 
     /// Handle control event.
@@ -1913,15 +2134,13 @@ where
                 response_sender.send(Ok(()));
             }
             PeerManagerEvent::Unban(address, response_sender) => {
-                self.peerdb.unban(&address);
-                response_sender.send(Ok(()));
+                response_sender.send(self.peerdb.unban(&address));
             }
             PeerManagerEvent::ListDiscouraged(response_sender) => {
                 response_sender.send(self.peerdb.list_discouraged().collect())
             }
             PeerManagerEvent::Undiscourage(address, response_sender) => {
-                self.peerdb.undiscourage(&address);
-                response_sender.send(Ok(()));
+                response_sender.send(self.peerdb.undiscourage(&address));
             }
             PeerManagerEvent::EnableNetworking {
                 enable,
@@ -2014,14 +2233,10 @@ where
                 software_version: context.info.software_version.to_string(),
                 ping_wait: context.sent_ping.as_ref().map(|sent_ping| {
                     duration_to_int(&(now - sent_ping.timestamp).unwrap_or_default())
-                        .expect("valid timestamp expected (ping_wait)")
+                        .unwrap_or(u64::MAX)
                 }),
-                ping_last: context.ping_last.map(|time| {
-                    duration_to_int(&time).expect("valid timestamp expected (ping_last)")
-                }),
-                ping_min: context.ping_min.map(|time| {
-                    duration_to_int(&time).expect("valid timestamp expected (ping_min)")
-                }),
+                ping_last: context.ping_last.map(|time| duration_to_int(&time).unwrap_or(u64::MAX)),
+                ping_min: context.ping_min.map(|time| duration_to_int(&time).unwrap_or(u64::MAX)),
                 last_tip_block_time: context
                     .last_tip_block_time
                     .map(|time| time.as_secs_since_epoch()),
@@ -2170,8 +2385,8 @@ where
             // If a ping has already been sent, wait for a reply first, do not send another ping request!
             match &peer.sent_ping {
                 Some(sent_ping) => {
-                    let timeout_time = (sent_ping.timestamp + *self.p2p_config.ping_timeout)
-                        .expect("Both times are local, so this can't happen");
+                    let timeout_time =
+                        sent_ping.timestamp.saturating_duration_add(*self.p2p_config.ping_timeout);
                     if now >= timeout_time {
                         log::info!("Ping check: dead peer detected: {peer_id}");
                         dead_peers.push(*peer_id);
@@ -2219,9 +2434,9 @@ where
         let last_heartbeat_time = self.last_heartbeat_time.unwrap_or(self.init_time);
 
         let next_heartbeat_min_time =
-            (last_heartbeat_time + HEARTBEAT_INTERVAL_MIN).expect("Cannot happen");
+            last_heartbeat_time.saturating_duration_add(HEARTBEAT_INTERVAL_MIN);
         let next_heartbeat_max_time =
-            (last_heartbeat_time + HEARTBEAT_INTERVAL_MAX).expect("Cannot happen");
+            last_heartbeat_time.saturating_duration_add(HEARTBEAT_INTERVAL_MAX);
 
         (now >= next_heartbeat_min_time && is_early_heartbeat) || now >= next_heartbeat_max_time
     }
@@ -2252,7 +2467,7 @@ where
         let last_time = self.last_dns_query_time.unwrap_or(self.init_time);
 
         let now = self.time_getter.get_time();
-        let next_time = (last_time + DNS_SEED_QUERY_INTERVAL).expect("Cannot happen");
+        let next_time = last_time.saturating_duration_add(DNS_SEED_QUERY_INTERVAL);
 
         // Query the dns seed if some time has passed, but we still don't have peers
         // or if the tip is stale.
@@ -2267,8 +2482,7 @@ where
         if ping_check_enabled {
             let now = self.time_getter.get_time();
             let last_time = self.last_ping_check_time.unwrap_or(self.init_time);
-            let next_time =
-                (last_time + *self.p2p_config.ping_check_period).expect("Cannot happen");
+            let next_time = last_time.saturating_duration_add(*self.p2p_config.ping_check_period);
 
             now >= next_time
         } else {
@@ -2449,9 +2663,11 @@ where
                     self.ping_check();
                 }
 
-                // Advertise local address regularly
+                // Cap per-tick address resend catch-up after large forward clock steps.
+                let mut resends = 0;
                 while next_time_resend_own_address <= now {
                     self.resend_own_address_randomly();
+                    resends += 1;
 
                     // Pick a random outbound peer to resend the listening address to.
                     // The delay has this value because normally there are at most
@@ -2465,8 +2681,12 @@ where
                     let delay = (RESEND_OWN_ADDRESS_TO_PEER_PERIOD / delay_divisor as u32).mul_f64(
                         utils::exp_rand::exponential_rand(Self::lock_rng(&self.rng).deref_mut()),
                     );
-                    next_time_resend_own_address = (next_time_resend_own_address + delay)
-                        .expect("Time derived from local clock; cannot fail");
+                    if resends >= MAX_RESEND_OWN_ADDRESS_PER_TICK {
+                        next_time_resend_own_address = now.saturating_duration_add(delay);
+                        break;
+                    }
+                    next_time_resend_own_address =
+                        next_time_resend_own_address.saturating_duration_add(delay);
                 }
             }
         }

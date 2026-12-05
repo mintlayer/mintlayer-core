@@ -29,6 +29,31 @@ use crate::{FeeRate, MempoolMaxSize, RpcMempoolConfig, TxStatus, rpc_event::RpcE
 
 use rpc::RpcResult;
 
+/// The number of transactions returned by `mempool.transactions` when `max_count` is
+/// omitted.
+pub const DEFAULT_MAX_COUNT: usize = 1000;
+
+/// The hard cap on a single `mempool.transactions` response, so one call can never make
+/// the mempool event loop clone (and the RPC task encode) an arbitrary part of the pool:
+/// a client that needs more than this pages through the pool with the `after` cursor.
+pub const MAX_COUNT: usize = 5000;
+
+/// The stable message of [`MempoolRpcError::CursorExpired`]. The RPC transport only
+/// carries the error's Display text, so RPC clients detect the case by this message
+/// (see also `blockprod::RECOVERABLE_MEMPOOL_ERROR_MSG` for the same convention).
+pub const CURSOR_EXPIRED_ERROR_MSG: &str = "Mempool cursor expired";
+
+/// Errors of the paged mempool queries.
+#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
+pub enum MempoolRpcError {
+    /// The cursor transaction is no longer in the pool: it has been confirmed, evicted
+    /// or replaced while the client was paging. It is reported as an error (instead of
+    /// an empty page) so that a paging client notices the gap instead of silently
+    /// missing every transaction inserted after the cursor left the pool.
+    #[error("{CURSOR_EXPIRED_ERROR_MSG}: transaction {tx_id:x}")]
+    CursorExpired { tx_id: Id<Transaction> },
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rpc::description::HasValueHint)]
 pub struct GetTxResponse {
     pub id: Id<Transaction>,
@@ -56,12 +81,29 @@ trait MempoolRpc {
     #[method(name = "get_transaction")]
     async fn get_transaction(&self, tx_id: Id<Transaction>) -> RpcResult<Option<GetTxResponse>>;
 
-    /// Get all mempool transactions, in the insertion order.
+    /// Get mempool transactions in the insertion order, up to `max_count` of them,
+    /// starting strictly after the transaction `after` (or from the beginning when
+    /// `after` is `None`).
+    ///
+    /// The response is bounded so that a single call cannot make the mempool clone and
+    /// encode an arbitrary part of the pool on its event loop: when `max_count` is
+    /// `None`, up to `mempool::rpc::DEFAULT_MAX_COUNT` transactions are returned, and a
+    /// `max_count` above `mempool::rpc::MAX_COUNT` is treated as that cap.
+    ///
+    /// A client that needs the whole pool pages through it: each page starts at the last
+    /// transaction of the previous page, and a page that comes back shorter than the
+    /// requested count means the end has been reached. If the cursor transaction has
+    /// since left the pool (it has been confirmed, evicted or replaced), the call fails
+    /// with the `mempool::rpc::CURSOR_EXPIRED_ERROR_MSG` message; a paging client should
+    /// then restart the pagination from the beginning instead of stopping, otherwise it
+    /// would silently miss every transaction inserted after the cursor left the pool.
     ///
     /// Note that this call may be expensive.
     #[method(name = "transactions")]
     async fn get_all_transactions_in_insertion_order(
         &self,
+        max_count: Option<usize>,
+        after: Option<Id<Transaction>>,
     ) -> RpcResult<Vec<HexEncoded<SignedTransaction>>>;
 
     /// Submit a transaction to the mempool.
@@ -110,7 +152,16 @@ trait MempoolRpc {
 
     /// Subscribe to mempool events, such as tx processed.
     ///
-    /// After a successful subscription, the node will message the subscriber with a message on every event.
+    /// After a successful subscription, the node will message the subscriber with a message
+    /// on every event.
+    ///
+    /// Delivery policy: the node keeps up with the events, not with the subscribers. At most
+    /// 8 subscriptions are served at a time (a further one is rejected; try again later), and
+    /// at most 1024 events are buffered per subscriber. A subscriber that falls behind by a
+    /// full buffer loses its subscription, which the client sees as the
+    /// "subscription closed by the node: the subscriber fell behind or the stream ended"
+    /// error; a client that cannot keep up re-subscribes and re-derives what it missed
+    /// through the regular mempool queries.
     #[subscription(name = "subscribe_to_events", item = RpcEvent)]
     async fn subscribe_to_events(&self) -> rpc::subscription::Reply;
 }
@@ -127,13 +178,19 @@ impl MempoolRpcServer for super::MempoolHandle {
 
     async fn get_all_transactions_in_insertion_order(
         &self,
+        max_count: Option<usize>,
+        after: Option<Id<Transaction>>,
     ) -> rpc::RpcResult<Vec<HexEncoded<SignedTransaction>>> {
-        rpc::handle_result(
-            self.call(move |this| -> Vec<HexEncoded<SignedTransaction>> {
-                this.get_all_in_insertion_order().into_iter().map(HexEncoded::new).collect()
+        let max_count = max_count.unwrap_or(DEFAULT_MAX_COUNT).min(MAX_COUNT);
+        let txs: Vec<SignedTransaction> = rpc::handle_result(
+            self.call(move |this| {
+                this.get_transactions_in_insertion_order(after.as_ref(), max_count)
             })
             .await,
-        )
+        )?;
+        // Note: the hex encoding runs on the RPC task; the mempool event loop only
+        // clones the requested page of transactions.
+        Ok(txs.into_iter().map(HexEncoded::new).collect())
     }
 
     async fn get_transaction(
@@ -161,6 +218,12 @@ impl MempoolRpcServer for super::MempoolHandle {
         tx: HexEncoded<SignedTransaction>,
         options: TxOptionsOverrides,
     ) -> rpc::RpcResult<()> {
+        // The documented-but-unimplemented Trusted policy is rejected at the boundary
+        // instead of silently applying the standard checks.
+        // Enforce the trust-policy override rules at the RPC boundary, before the
+        // overrides are merged; the mempool admission path enforces the same rule.
+        rpc::handle_result::<_, (), _>(options.reject_unsupported_trust_policy())?;
+
         let origin = LocalTxOrigin::Mempool;
         let options = TxOptions::default_for(origin.into()).with_overrides(options);
         let res = self
@@ -205,6 +268,11 @@ impl MempoolRpcServer for super::MempoolHandle {
         pending: rpc::subscription::Pending,
     ) -> rpc::subscription::Reply {
         let event_rx = self.call_mut(move |this| this.subscribe_to_rpc_events()).await?;
-        rpc::subscription::connect_broadcast_map(event_rx, pending, RpcEvent::from_event).await
+        // Note: the subscription is bounded (a subscriber cap and a per-subscriber event
+        // buffer with a slow-subscriber drop policy), so a credential holder reading slower
+        // than the events are produced cannot make the node buffer them without bound; see
+        // the trait documentation for the delivery policy.
+        rpc::subscription::connect_bounded_broadcast_map(event_rx, pending, RpcEvent::from_event)
+            .await
     }
 }

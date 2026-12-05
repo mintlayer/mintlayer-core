@@ -41,6 +41,8 @@ impl MempoolBanScore for Error {
             Error::Validity(err) => err.mempool_ban_score(),
             // Mempool policy violation, needs further inspection
             Error::Policy(err) => err.mempool_ban_score(),
+            // Requested unsupported submission options; not a peer's fault
+            Error::TrustPolicy(_) => 0,
             // Orphan errors may be race / out of sync errors, allowed
             Error::Orphan(_) => 0,
             // Tip moved during validation
@@ -164,11 +166,13 @@ impl MempoolBanScore for ReorgError {
             ReorgError::ChainstateError(err) => err.mempool_ban_score(),
 
             // Internal errors
+            ReorgError::TxVerifierError(_) => 0,
             ReorgError::SubsystemCallError(_) => 0,
             ReorgError::BestBlockForUtxos => 0,
             ReorgError::OldTipIndex => 0,
             ReorgError::NewTipIndex => 0,
             ReorgError::BlockNotFound(_) => 0,
+            ReorgError::GenesisReached(_, _) => 0,
         }
     }
 }
@@ -266,6 +270,7 @@ impl MempoolBanScore for tx_verifier::error::InputCheckErrorPayload {
             Self::PoolNotFound(_) => 100,
             Self::OrderNotFound(_) => 100,
             Self::NonUtxoKernelInput(_) => 100,
+            Self::InputsAndSignaturesCountMismatch { .. } => 100,
             Self::UtxoView(e) => e.ban_score(),
             Self::UtxoInfoProvider(e) => e.ban_score(),
             Self::PoolInfoProvider(e) => e.ban_score(),
@@ -285,7 +290,8 @@ impl MempoolBanScore for mintscript::translate::TranslationError {
             | Self::PoolNotFound(_)
             | Self::DelegationNotFound(_)
             | Self::TokenNotFound(_)
-            | Self::OrderNotFound(_) => 100,
+            | Self::OrderNotFound(_)
+            | Self::Unsupported => 100,
 
             Self::SignatureError(_) => 100,
             Self::PoSAccounting(e) => e.ban_score(),

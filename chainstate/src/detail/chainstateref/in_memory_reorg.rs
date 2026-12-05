@@ -77,7 +77,7 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
                 .into();
 
             // The comparison for timelock is done with median_time_past based on BIP-113, i.e., the median time instead of the block timestamp
-            let median_time_past = calculate_median_time_past(self, &new_tip.prev_block_id());
+            let median_time_past = calculate_median_time_past(self, &new_tip.prev_block_id())?;
 
             // The DEX trades of the blocks connected in memory are only a side effect of the
             // validation and are not emitted.
@@ -138,7 +138,7 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
         );
 
         let cur_tip = self.get_best_block_id()?;
-        let mut tx_verifier = TransactionVerifier::new(self, self.chain_config);
+        let mut tx_verifier = TransactionVerifier::new(self, self.chain_config)?;
         let mut epoch_data_cache = EpochDataCache::new(&self.db_tx);
 
         // Disconnect the current chain if it is not a genesis
@@ -152,7 +152,9 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
                     GenBlockIndex::Block(block_index) => block_index,
                 };
 
-                let block = self.get_block_from_index(&cur_index)?.expect("Inconsistent DB");
+                let block = self.get_block_from_index(&cur_index)?.ok_or(
+                    InMemoryReorgError::BlockNotFound((*cur_index.block_id()).into()),
+                )?;
 
                 // Disconnect transactions
                 let cached_inputs = self
@@ -167,9 +169,7 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
 
                 flush_to_storage(&mut tx_verifier, cached_inputs)?;
 
-                next_gen_index_to_disconnect = self
-                    .get_previous_block_index(&cur_index)
-                    .expect("Previous block index retrieval failed");
+                next_gen_index_to_disconnect = self.get_previous_block_index(&cur_index)?;
 
                 let pos_db = PoSAccountingDB::new(&tx_verifier);
                 epoch_seal::update_epoch_data(

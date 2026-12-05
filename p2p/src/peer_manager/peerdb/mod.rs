@@ -60,6 +60,106 @@ use super::{
 
 pub use storage_load::{CURRENT_STORAGE_VERSION, open_storage};
 
+/// The duration for which the recent offenses of an address are remembered across
+/// reconnects. The window only needs to cover the rapid reconnects of a misbehaving peer,
+/// so it's much shorter than the default discouragement duration.
+const RECENT_OFFENSE_MEMORY_DURATION: Duration = Duration::from_secs(10 * 60);
+
+/// A newly established connection inherits this fraction (as `score / divisor`) of the
+/// accumulated recent offense score of its address, so that a single short-lived offense
+/// isn't carried over in full, while repeated offenses still ramp up quickly.
+const RECENT_OFFENSE_INHERITANCE_DIVISOR: u32 = 2;
+
+/// Maximum discouraged addresses retained in memory and storage.
+const MAX_DISCOURAGED_ADDRESSES: usize = 65_536;
+
+/// Maximum recent-offense records retained over `RECENT_OFFENSE_MEMORY_DURATION`.
+const MAX_RECENT_OFFENSES: usize = 65_536;
+
+/// Maximum entries retained per global IPv6 `/64` prefix in discouragement and offense tables.
+const MAX_ENTRIES_PER_IPV6_PREFIX: usize = 8;
+
+fn ipv6_prefix_64(address: &BannableAddress) -> Option<[u8; 8]> {
+    match address.ip_addr() {
+        std::net::IpAddr::V6(v6) if !v6.is_loopback() && !v6.is_unspecified() => {
+            let mut prefix = [0u8; 8];
+            prefix.copy_from_slice(&v6.octets()[..8]);
+            Some(prefix)
+        }
+        _ => None,
+    }
+}
+
+fn upsert_recent_offense<K: Ord + Copy>(
+    map: &mut BTreeMap<K, RecentOffense>,
+    key: K,
+    score: u32,
+    now: Time,
+    max_entries: usize,
+    prefix_match: impl Fn(&K) -> bool,
+    max_per_prefix: usize,
+) -> u32 {
+    if !map.contains_key(&key) {
+        if max_per_prefix > 0 {
+            let prefix_count = map.keys().filter(|existing| prefix_match(existing)).count();
+            if prefix_count >= max_per_prefix
+                && let Some(oldest_in_prefix) = map
+                    .iter()
+                    .filter(|(existing, _)| prefix_match(existing))
+                    .min_by_key(|(_, offense)| offense.last_offense_time)
+                    .map(|(k, _)| *k)
+            {
+                map.remove(&oldest_in_prefix);
+            }
+        }
+
+        if map.len() >= max_entries {
+            map.retain(|_, offense| {
+                now.saturating_sub(offense.last_offense_time) <= RECENT_OFFENSE_MEMORY_DURATION
+            });
+            while map.len() >= max_entries {
+                let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, offense)| offense.last_offense_time)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                map.remove(&oldest);
+            }
+        }
+    }
+
+    match map.entry(key) {
+        Entry::Occupied(mut occupied) => {
+            let offense = occupied.get_mut();
+            let within_window =
+                now.saturating_sub(offense.last_offense_time) <= RECENT_OFFENSE_MEMORY_DURATION;
+            offense.accumulated_score = if within_window {
+                offense.accumulated_score.saturating_add(score)
+            } else {
+                score
+            };
+            offense.last_offense_time = now;
+            offense.accumulated_score
+        }
+        Entry::Vacant(vacant) => {
+            vacant.insert(RecentOffense {
+                accumulated_score: score,
+                last_offense_time: now,
+            });
+            score
+        }
+    }
+}
+
+/// A recent offense record of a single address; see `PeerDb::recent_offenses`.
+#[derive(Debug, Clone, Copy)]
+struct RecentOffense {
+    accumulated_score: u32,
+    last_offense_time: Time,
+}
+
 pub struct PeerDb<S> {
     /// P2P configuration
     p2p_config: Arc<P2pConfig>,
@@ -84,6 +184,22 @@ pub struct PeerDb<S> {
 
     /// Discouraged addresses along with the discouragement expiration time.
     discouraged_addresses: BTreeMap<BannableAddress, Time>,
+
+    /// Recent offenses (accumulated ban scores) of disconnected peers, keyed by address.
+    ///
+    /// Ban scores are otherwise stored per connected peer only, so without this memory a
+    /// misbehaving peer could reset its ban score at will by reconnecting. Within the
+    /// `RECENT_OFFENSE_MEMORY_DURATION` window, a newly established connection from the
+    /// same address inherits (a part of) the accumulated score and further offenses keep
+    /// accumulating, eventually leading to the address being discouraged.
+    ///
+    /// Like bans and discouragements this follows the address-keyed storage pattern, but
+    /// unlike them it's intentionally not persisted: it only needs to cover the rapid
+    /// reconnects of a running node, which don't survive a restart anyway.
+    recent_offenses: BTreeMap<BannableAddress, RecentOffense>,
+
+    /// Recent offenses aggregated per global IPv6 `/64` prefix.
+    recent_ipv6_prefix_offenses: BTreeMap<[u8; 8], RecentOffense>,
 
     /// Anchor addresses
     anchor_addresses: BTreeSet<SocketAddress>,
@@ -189,6 +305,8 @@ impl<S: PeerDbStorage> PeerDb<S> {
             address_tables,
             banned_addresses,
             discouraged_addresses,
+            recent_offenses: BTreeMap::new(),
+            recent_ipv6_prefix_offenses: BTreeMap::new(),
             anchor_addresses,
             p2p_config,
             time_getter,
@@ -333,38 +451,59 @@ impl<S: PeerDbStorage> PeerDb<S> {
     pub fn heartbeat(&mut self) {
         let now = self.time_getter.get_time();
 
+        let mut expired_known = Vec::new();
         self.addresses.retain(|addr, address_data| {
             let retain = address_data.retain(now);
-
             if !retain {
                 self.address_tables.remove(addr);
-                update_db(&self.storage, |tx| tx.del_known_address(addr))
-                    .expect("DB failure when deleting known address {addr}");
+                expired_known.push(*addr);
             }
-
             retain
         });
 
+        let mut expired_banned = Vec::new();
         self.banned_addresses.retain(|addr, banned_till| {
             let banned = now < *banned_till;
-
             if !banned {
-                update_db(&self.storage, |tx| tx.del_banned_address(addr))
-                    .expect("removing banned address is expected to succeed");
+                expired_banned.push(*addr);
             }
-
             banned
         });
 
+        let mut expired_discouraged = Vec::new();
         self.discouraged_addresses.retain(|addr, discouraged_till| {
             let discouraged = now < *discouraged_till;
-
             if !discouraged {
-                update_db(&self.storage, |tx| tx.del_discouraged_address(addr))
-                    .expect("removing discouraged address is expected to succeed");
+                expired_discouraged.push(*addr);
             }
-
             discouraged
+        });
+
+        let has_expired = !expired_known.is_empty()
+            || !expired_banned.is_empty()
+            || !expired_discouraged.is_empty();
+        if has_expired
+            && let Err(err) = update_db(&self.storage, |tx| {
+                for addr in &expired_known {
+                    tx.del_known_address(addr)?;
+                }
+                for addr in &expired_banned {
+                    tx.del_banned_address(addr)?;
+                }
+                for addr in &expired_discouraged {
+                    tx.del_discouraged_address(addr)?;
+                }
+                crate::Result::Ok(())
+            })
+        {
+            log::error!("DB failure during PeerDb heartbeat cleanup: {err}");
+        }
+
+        self.recent_offenses.retain(|_addr, offense| {
+            now.saturating_sub(offense.last_offense_time) <= RECENT_OFFENSE_MEMORY_DURATION
+        });
+        self.recent_ipv6_prefix_offenses.retain(|_prefix, offense| {
+            now.saturating_sub(offense.last_offense_time) <= RECENT_OFFENSE_MEMORY_DURATION
         });
     }
 
@@ -437,8 +576,9 @@ impl<S: PeerDbStorage> PeerDb<S> {
         }
         self.address_tables.remove(address);
 
-        update_db(&self.storage, |tx| tx.del_known_address(address))
-            .expect("DB failure when removing known address {address}");
+        if let Err(err) = update_db(&self.storage, |tx| tx.del_known_address(address)) {
+            log::error!("DB failure when removing known address {address}: {err}");
+        }
     }
 
     fn move_addr_to_tried(&mut self, address: &SocketAddress) {
@@ -453,7 +593,7 @@ impl<S: PeerDbStorage> PeerDb<S> {
 
         debug_assert!(discarded_addr != Some(*address));
 
-        update_db(&self.storage, |tx| {
+        if let Err(err) = update_db(&self.storage, |tx| {
             tx.add_known_address(address, KnownAddressState::Tried)?;
 
             if let Some(addr_moved_to_new) = addr_moved_to_new {
@@ -461,8 +601,9 @@ impl<S: PeerDbStorage> PeerDb<S> {
             }
 
             crate::Result::Ok(())
-        })
-        .expect("DB failure when updating known addresses}");
+        }) {
+            log::error!("DB failure when updating known addresses for {address}: {err}");
+        }
 
         self.remove_from_addresses_if_some_non_reserved(discarded_addr);
     }
@@ -474,10 +615,11 @@ impl<S: PeerDbStorage> PeerDb<S> {
 
         match outcome {
             address_tables::MoveToNewOutcome::Succeeded { prev_addr } => {
-                update_db(&self.storage, |tx| {
+                if let Err(err) = update_db(&self.storage, |tx| {
                     tx.add_known_address(address, KnownAddressState::New)
-                })
-                .expect("DB failure when updating known address {address}");
+                }) {
+                    log::error!("DB failure when updating known address {address}: {err}");
+                }
 
                 self.remove_from_addresses_if_some_non_reserved(prev_addr);
                 true
@@ -516,8 +658,9 @@ impl<S: PeerDbStorage> PeerDb<S> {
         {
             self.addresses.remove(&address);
 
-            update_db(&self.storage, |tx| tx.del_known_address(&address))
-                .expect("DB failure when deleting known address {address}");
+            if let Err(err) = update_db(&self.storage, |tx| tx.del_known_address(&address)) {
+                log::error!("DB failure when deleting known address {address}: {err}");
+            }
         }
     }
 
@@ -580,19 +723,19 @@ impl<S: PeerDbStorage> PeerDb<S> {
     pub fn ban(&mut self, address: BannableAddress, duration: Duration) {
         let ban_till = self.time_getter.get_time().saturating_duration_add(duration);
 
-        update_db(&self.storage, |tx| {
+        if let Err(err) = update_db(&self.storage, |tx| {
             tx.add_banned_address(&address, ban_till)
-        })
-        .expect("adding banned address is expected to succeed");
+        }) {
+            log::error!("DB failure when adding banned address {address}: {err}");
+        }
 
         self.banned_addresses.insert(address, ban_till);
     }
 
-    pub fn unban(&mut self, address: &BannableAddress) {
-        update_db(&self.storage, |tx| tx.del_banned_address(address))
-            .expect("removing banned address is expected to succeed");
-
+    pub fn unban(&mut self, address: &BannableAddress) -> crate::Result<()> {
+        update_db(&self.storage, |tx| tx.del_banned_address(address))?;
         self.banned_addresses.remove(address);
+        Ok(())
     }
 
     /// Checks if the given address is discouraged
@@ -606,24 +749,172 @@ impl<S: PeerDbStorage> PeerDb<S> {
 
     /// Changes the address state to discouraged
     pub fn discourage(&mut self, address: BannableAddress) {
-        let discourage_till = self
-            .time_getter
-            .get_time()
-            .saturating_duration_add(*self.p2p_config.ban_config.discouragement_duration);
+        self.discourage_with_max(address, MAX_DISCOURAGED_ADDRESSES);
+    }
 
-        update_db(&self.storage, |tx| {
+    /// Changes the address state to discouraged only if it is not already actively
+    /// discouraged, avoiding redundant storage writes on repeat offenses.
+    pub fn discourage_if_needed(&mut self, address: BannableAddress) {
+        let now = self.time_getter.get_time();
+        if self.discouraged_addresses.get(&address).is_some_and(|till| now < *till) {
+            return;
+        }
+        self.discourage(address);
+    }
+
+    fn discourage_with_max(&mut self, address: BannableAddress, max_entries: usize) {
+        let now = self.time_getter.get_time();
+        let discourage_till =
+            now.saturating_duration_add(*self.p2p_config.ban_config.discouragement_duration);
+
+        let mut evicted = BTreeSet::new();
+        if !self.discouraged_addresses.contains_key(&address) {
+            // Cap per-`/64` slots for global IPv6 first so one `/64` allocation cannot crowd
+            // out unrelated IPv4/IPv6 discouragements.
+            if let Some(target_prefix) = ipv6_prefix_64(&address) {
+                let max_per_prefix = MAX_ENTRIES_PER_IPV6_PREFIX.min(max_entries.max(1));
+                for (addr, till) in &self.discouraged_addresses {
+                    if *till <= now && ipv6_prefix_64(addr) == Some(target_prefix) {
+                        evicted.insert(*addr);
+                    }
+                }
+                while self
+                    .discouraged_addresses
+                    .keys()
+                    .filter(|addr| {
+                        ipv6_prefix_64(addr) == Some(target_prefix) && !evicted.contains(addr)
+                    })
+                    .count()
+                    >= max_per_prefix
+                {
+                    let Some(oldest_in_prefix) = self
+                        .discouraged_addresses
+                        .iter()
+                        .filter(|(addr, _)| {
+                            ipv6_prefix_64(addr) == Some(target_prefix) && !evicted.contains(addr)
+                        })
+                        .min_by_key(|(_, till)| *till)
+                        .map(|(addr, _)| *addr)
+                    else {
+                        break;
+                    };
+                    evicted.insert(oldest_in_prefix);
+                }
+            }
+
+            if self.discouraged_addresses.len().saturating_sub(evicted.len()) >= max_entries {
+                for (addr, till) in &self.discouraged_addresses {
+                    if *till <= now {
+                        evicted.insert(*addr);
+                    }
+                }
+                while self.discouraged_addresses.len().saturating_sub(evicted.len()) >= max_entries
+                {
+                    let Some(oldest) = self
+                        .discouraged_addresses
+                        .iter()
+                        .filter(|(addr, _)| !evicted.contains(addr))
+                        .min_by_key(|(_, till)| *till)
+                        .map(|(addr, _)| *addr)
+                    else {
+                        break;
+                    };
+                    evicted.insert(oldest);
+                }
+            }
+        }
+
+        if let Err(err) = update_db(&self.storage, |tx| {
+            for old in &evicted {
+                tx.del_discouraged_address(old)?;
+            }
             tx.add_discouraged_address(&address, discourage_till)
-        })
-        .expect("adding discouraged address is expected to succeed");
+        }) {
+            log::error!("DB failure when updating discouraged addresses for {address}: {err}");
+        }
 
+        for old in evicted {
+            self.discouraged_addresses.remove(&old);
+        }
         self.discouraged_addresses.insert(address, discourage_till);
     }
 
-    pub fn undiscourage(&mut self, address: &BannableAddress) {
-        update_db(&self.storage, |tx| tx.del_discouraged_address(address))
-            .expect("removing discouraged address is expected to succeed");
-
+    pub fn undiscourage(&mut self, address: &BannableAddress) -> crate::Result<()> {
+        update_db(&self.storage, |tx| tx.del_discouraged_address(address))?;
         self.discouraged_addresses.remove(address);
+        Ok(())
+    }
+
+    /// Record an offense of a peer at `address` with the given ban score.
+    ///
+    /// The scores accumulate within the `RECENT_OFFENSE_MEMORY_DURATION` window since the
+    /// last recorded offense (a stale record is replaced); the total accumulated score is
+    /// returned, so the caller can discourage the address once it reaches the threshold.
+    /// Peers are discouraged while connected, so this is only meant for the scores of
+    /// disconnected peers and for the offenses observed outside of connections (like
+    /// failed handshakes); see also `inherited_recent_offense_score`.
+    pub fn record_recent_offense(&mut self, address: BannableAddress, score: u32) -> u32 {
+        self.record_recent_offense_with_max(address, score, MAX_RECENT_OFFENSES)
+    }
+
+    fn record_recent_offense_with_max(
+        &mut self,
+        address: BannableAddress,
+        score: u32,
+        max_entries: usize,
+    ) -> u32 {
+        if score == 0 {
+            return 0;
+        }
+
+        let now = self.time_getter.get_time();
+        let target_prefix = ipv6_prefix_64(&address);
+        let max_per_prefix = MAX_ENTRIES_PER_IPV6_PREFIX.min(max_entries.max(1));
+        let addr_score = upsert_recent_offense(
+            &mut self.recent_offenses,
+            address,
+            score,
+            now,
+            max_entries,
+            |existing| target_prefix.is_some() && ipv6_prefix_64(existing) == target_prefix,
+            if target_prefix.is_some() {
+                max_per_prefix
+            } else {
+                0
+            },
+        );
+        let prefix_score = target_prefix.map_or(0, |prefix| {
+            upsert_recent_offense(
+                &mut self.recent_ipv6_prefix_offenses,
+                prefix,
+                score,
+                now,
+                max_entries,
+                |_| false,
+                0,
+            )
+        });
+        addr_score.max(prefix_score)
+    }
+
+    /// Returns (a part of) the accumulated recent offense score of the address that a
+    /// newly established connection from this address should inherit, or 0 if there is no
+    /// fresh offense memory for it. See also `record_recent_offense`.
+    pub fn inherited_recent_offense_score(&self, address: &BannableAddress) -> u32 {
+        let now = self.time_getter.get_time();
+        let inherited = |offense: &RecentOffense| {
+            if now.saturating_sub(offense.last_offense_time) <= RECENT_OFFENSE_MEMORY_DURATION {
+                offense.accumulated_score / RECENT_OFFENSE_INHERITANCE_DIVISOR
+            } else {
+                0
+            }
+        };
+
+        let addr_score = self.recent_offenses.get(address).map_or(0, inherited);
+        let prefix_score = ipv6_prefix_64(address)
+            .and_then(|prefix| self.recent_ipv6_prefix_offenses.get(&prefix))
+            .map_or(0, inherited);
+        addr_score.max(prefix_score)
     }
 
     pub fn is_address_banned_or_discouraged(&self, address: &BannableAddress) -> bool {
@@ -638,7 +929,7 @@ impl<S: PeerDbStorage> PeerDb<S> {
         if self.anchor_addresses == anchor_addresses {
             return;
         }
-        update_db(&self.storage, |tx| {
+        if let Err(err) = update_db(&self.storage, |tx| {
             for address in self.anchor_addresses.difference(&anchor_addresses) {
                 log::debug!("Remove anchor peer {address}");
                 tx.del_anchor_address(address)?;
@@ -648,8 +939,9 @@ impl<S: PeerDbStorage> PeerDb<S> {
                 tx.add_anchor_address(address)?;
             }
             crate::Result::Ok(())
-        })
-        .expect("anchor addresses update is expected to succeed");
+        }) {
+            log::error!("DB failure when updating anchor addresses: {err}");
+        }
         self.anchor_addresses = anchor_addresses;
     }
 
@@ -672,6 +964,12 @@ pub trait PeerDbInterface {
     fn is_address_banned(&self, address: &BannableAddress) -> bool;
     fn is_address_discouraged(&self, address: &BannableAddress) -> bool;
 
+    /// See `PeerDb::record_recent_offense`
+    fn record_recent_offense(&mut self, address: BannableAddress, score: u32) -> u32;
+
+    /// See `PeerDb::inherited_recent_offense_score`
+    fn inherited_recent_offense_score(&self, address: &BannableAddress) -> u32;
+
     fn peer_discovered(&mut self, address: SocketAddress);
 
     fn address_data(&self, address: &SocketAddress) -> Option<&AddressData>;
@@ -685,6 +983,14 @@ impl<S: PeerDbStorage> PeerDbInterface for PeerDb<S> {
 
     fn is_address_discouraged(&self, address: &BannableAddress) -> bool {
         self.is_address_discouraged(address)
+    }
+
+    fn record_recent_offense(&mut self, address: BannableAddress, score: u32) -> u32 {
+        PeerDb::record_recent_offense(self, address, score)
+    }
+
+    fn inherited_recent_offense_score(&self, address: &BannableAddress) -> u32 {
+        PeerDb::inherited_recent_offense_score(self, address)
     }
 
     fn peer_discovered(&mut self, address: SocketAddress) {

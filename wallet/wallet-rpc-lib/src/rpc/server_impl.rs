@@ -285,11 +285,17 @@ where
         rpc::handle_result(
             self.sign_raw_transaction(account_arg.index::<N>()?, raw_tx, options.into())
                 .await
-                .map(|(tx, prev_signatures, cur_signatures)| {
+                .and_then(|(tx, prev_signatures, cur_signatures)| {
                     let is_complete = tx.all_signatures_available()
                         && cur_signatures.iter().all(|s| *s == SignatureStatus::FullySigned);
                     let hex = if is_complete {
-                        let tx = tx.into_signed_tx().expect("already checked");
+                        let tx = tx.into_signed_tx().map_err(|err| {
+                            crate::RpcError::Controller(
+                                wallet_controller::ControllerError::WalletError(
+                                    wallet::WalletError::PartiallySignedTransactionError(err),
+                                ),
+                            )
+                        })?;
                         tx.hex_encode()
                     } else {
                         tx.hex_encode()
@@ -298,12 +304,12 @@ where
                     let previous_signatures = prev_signatures.into_iter().map(Into::into).collect();
                     let current_signatures = cur_signatures.into_iter().map(Into::into).collect();
 
-                    MaybeSignedTransaction {
+                    Ok(MaybeSignedTransaction {
                         hex,
                         is_complete,
                         previous_signatures,
                         current_signatures,
-                    }
+                    })
                 }),
         )
     }

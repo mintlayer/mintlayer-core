@@ -15,6 +15,10 @@
 
 #[derive(thiserror::Error, Debug, PartialEq, Eq, Clone)]
 pub enum Error {
+    #[error("Cannot derive shared secret with own public key")]
+    SelfSharedSecret,
+    #[error("Peer public key is not contributory to the shared secret")]
+    NonContributoryPeerKey,
     #[error("Symmetric key creation from shared secret failed: {0}")]
     SymmetricKeyCreationFailed(String),
     #[error("Symmetric encryption failed: {0}")]

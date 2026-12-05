@@ -85,18 +85,23 @@ impl OrphanBlocksPool {
     }
 
     fn prune(&mut self) {
-        if self.len() < self.max_orphans {
+        if self.max_orphans == 0 || self.len() < self.max_orphans {
             return;
         }
-        let id = self.orphan_ids.choose(&mut randomness::make_pseudo_rng());
-        let id = *id.expect("As orphans can never be empty, this should always return");
+        let Some(&id) = self.orphan_ids.choose(&mut randomness::make_pseudo_rng()) else {
+            return;
+        };
 
         self.del_one_deepest_child(&id);
     }
 
     pub fn add_block(&mut self, block: WithId<Block>) -> Result<(), Box<OrphanAddError>> {
-        self.prune();
         let block_id = block.get_id();
+        if self.max_orphans == 0 {
+            logging::log::debug!("Discarding orphan block {block_id}: orphan pool capacity is 0");
+            return Ok(());
+        }
+        self.prune();
         if self.orphan_by_id.contains_key(&block_id) {
             return Err(Box::new(OrphanAddError::BlockAlreadyInOrphanList(
                 WithId::take(block),
@@ -353,6 +358,21 @@ mod tests {
         });
 
         check_pool_length(&orphans_pool, max_orphans);
+    }
+
+    #[rstest]
+    #[trace]
+    #[case(Seed::from_entropy())]
+    fn test_add_block_zero_max_orphans(#[case] seed: Seed) {
+        let mut orphans_pool = OrphanBlocksPool::new(0);
+        let mut rng = make_seedable_rng(seed);
+        let blocks = gen_random_blocks(&mut rng, 3);
+
+        for block in blocks {
+            assert!(orphans_pool.add_block(block.into()).is_ok());
+        }
+
+        check_empty_pool(&orphans_pool);
     }
 
     #[rstest]

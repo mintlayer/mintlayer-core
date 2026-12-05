@@ -26,6 +26,8 @@ pub enum PropertyQueryError {
     StorageError(#[from] crate::storage_result::Error),
     #[error("Best block index not found")]
     BestBlockIndexNotFound,
+    #[error("Best block ID not found")]
+    BestBlockIdNotFound,
     #[error("Block not found: {0}")]
     BlockNotFound(Id<Block>),
     #[error("Block index not found for block {0}")]
@@ -62,6 +64,10 @@ pub enum PropertyQueryError {
     TokenInfoMissing(TokenId),
     #[error("Locator distances have wrong order")]
     InvariantErrorLocatorDistancesWrongOrder,
+    #[error("Invariant error: genesis block received at non-zero height {0}")]
+    InvariantErrorGenesisAtNonZeroHeight(BlockHeight),
+    #[error("Cannot calculate median time past: the block timestamp window is empty")]
+    EmptyTimestampWindow,
 }
 
 #[derive(Error, Debug, PartialEq, Eq, Clone)]
