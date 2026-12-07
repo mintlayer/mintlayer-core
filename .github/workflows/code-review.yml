@@ -14,8 +14,9 @@ concurrency:
 
 jobs:
   review:
-    # Fork PRs cannot read secrets; skip them cleanly.
-    if: github.event.pull_request.head.repo.fork == false
+    # Fork PRs cannot read secrets. Set the repository Actions variable
+    # OCR_DISABLED to true to skip this job for all PRs.
+    if: github.event.pull_request.head.repo.fork == false && vars.OCR_DISABLED != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
