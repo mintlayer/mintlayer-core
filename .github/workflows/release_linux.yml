@@ -166,7 +166,9 @@ jobs:
     # Arch images are amd64-only: the x86_64 leg is arch-matched (native
     # strip, ldd-based dependencies, help2man man pages), the arm64 leg
     # repackages cross-target with stubs — same as the local rpm legs.
+    # Arch packages are stable-only; prereleases still ship tarballs, debs and RPMs.
     - name: Create Arch packages
+      if: ${{ !contains(steps.get_version.outputs.VERSION, '-') }}
       env:
         VERSION: ${{ steps.get_version.outputs.VERSION }}
       run: |
@@ -186,6 +188,7 @@ jobs:
     # package there through the qemu binfmt handlers registered above — the
     # same emulation the deb/rpm legs use for their arm64 smoke tests.
     - name: Smoke test Arch packages
+      if: ${{ !contains(steps.get_version.outputs.VERSION, '-') }}
       env:
         VERSION: ${{ steps.get_version.outputs.VERSION }}
       run: |
@@ -219,6 +222,7 @@ jobs:
         path: dist/Mintlayer_Node_linux_${{ steps.get_version.outputs.VERSION }}_${{ matrix.arch }}.rpm
 
     - name: Upload Node PKG Artifact
+      if: ${{ !contains(steps.get_version.outputs.VERSION, '-') }}
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: Mintlayer_Node_linux_${{ steps.get_version.outputs.VERSION }}_${{ matrix.arch }}_pkg
