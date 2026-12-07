@@ -66,6 +66,7 @@ impl SyncError {
 struct NextBlockInfo {
     common_block_id: Id<GenBlock>,
     common_block_height: BlockHeight,
+    ancestor_confirmed: bool,
 }
 
 struct FetchedBlocks {
@@ -98,8 +99,8 @@ where
 
         logging::log::info!(
             "Found a new best block in node: ({}, {})",
-            best_block_height,
-            best_block_id
+            chain_info.best_block_height,
+            chain_info.best_block_id
         );
 
         fetch_and_sync::<R, L>(
@@ -133,12 +134,6 @@ async fn fetch_and_sync<R: RemoteNode, L: LocalBlockchainState + Send>(
     rpc_client: &R,
     local_node: &mut L,
 ) -> Result<(), SyncError> {
-    // TODO: use chain trust instead of height
-    utils::ensure!(
-        chain_info.best_block_height >= best_block_height,
-        SyncError::NotEnoughBlockHeight
-    );
-
     let FetchedBlocks {
         blocks,
         common_block_height,
@@ -180,14 +175,30 @@ async fn fetch_new_blocks<R: RemoteNode>(
     let NextBlockInfo {
         common_block_id,
         common_block_height,
+        ancestor_confirmed,
     } = get_common_block_info(
         chain_config,
         rpc_client,
-        chain_info,
         best_block_id,
-        best_block_height,
+        chain_info.best_block_id,
     )
     .await?;
+
+    // A synchronized node can roll back to a known ancestor without replacing
+    // any blocks. Do not treat an empty fetch as evidence of such a rollback.
+    if chain_info.best_block_height < best_block_height {
+        utils::ensure!(
+            !chain_info.is_initial_block_download
+                && ancestor_confirmed
+                && common_block_id == chain_info.best_block_id
+                && common_block_height == chain_info.best_block_height,
+            SyncError::NotEnoughBlockHeight
+        );
+        return Ok(FetchedBlocks {
+            blocks: Vec::new(),
+            common_block_height,
+        });
+    }
 
     let next_height = common_block_height.checked_add(1).ok_or(SyncError::NotEnoughBlockHeight)?;
     let blocks = rpc_client
@@ -226,15 +237,11 @@ async fn fetch_new_blocks<R: RemoteNode>(
 async fn get_common_block_info<R: RemoteNode>(
     chain_config: &ChainConfig,
     rpc_client: &R,
-    chain_info: chainstate::ChainInfo,
     best_block_id: Id<GenBlock>,
-    best_block_height: BlockHeight,
+    remote_best_block_id: Id<GenBlock>,
 ) -> Result<NextBlockInfo, SyncError> {
-    assert!(chain_info.best_block_id != best_block_id);
-    assert!(chain_info.best_block_height >= best_block_height);
-
     let common_block_opt = rpc_client
-        .last_common_ancestor(best_block_id, chain_info.best_block_id)
+        .last_common_ancestor(best_block_id, remote_best_block_id)
         .await
         .map_err(|e| remote_node_error::<R>(e))?;
 
@@ -251,6 +258,7 @@ async fn get_common_block_info<R: RemoteNode>(
     Ok(NextBlockInfo {
         common_block_id,
         common_block_height,
+        ancestor_confirmed: common_block_opt.is_some(),
     })
 }
 

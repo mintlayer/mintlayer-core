@@ -76,8 +76,14 @@ where
         &self,
         pending: rpc::subscription::Pending,
     ) -> rpc::subscription::Reply {
-        let wallet_events = self.wallet.subscribe().await?;
-        rpc::subscription::connect_broadcast(wallet_events, pending).await
+        let wallet_events = match self.wallet.subscribe().await {
+            Ok(events) => events,
+            Err(error) => {
+                rpc::subscription::reject_internal(pending, error).await;
+                return Ok(());
+            }
+        };
+        rpc::subscription::connect_broadcast_ring(wallet_events, pending).await
     }
 }
 

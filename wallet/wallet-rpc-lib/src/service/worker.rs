@@ -21,7 +21,6 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use common::chain::ChainConfig;
 use logging::log;
 use utils::tokio_spawn;
-use utils_networking::broadcaster::Broadcaster;
 use wallet_controller::types::{
     CreatedWallet, OpenedWallet, WalletCreationOptions, WalletTypeArgs,
 };
@@ -36,7 +35,7 @@ pub type WalletController<N> = wallet_controller::RpcController<N, super::Wallet
 pub type WalletControllerError<N> = wallet_controller::ControllerError<N>;
 pub type CommandReceiver<N> = mpsc::UnboundedReceiver<WalletCommand<N>>;
 pub type CommandSender<N> = mpsc::UnboundedSender<WalletCommand<N>>;
-pub type EventStream = utils_networking::broadcaster::Receiver<Event>;
+pub type EventStream = tokio::sync::broadcast::Receiver<Event>;
 
 type CommandFn<N> = dyn Send + FnOnce(&mut Option<WalletController<N>>) -> BoxFuture<()>;
 type ManageFn<N> = dyn Send + FnOnce(&mut WalletWorker<N>) -> BoxFuture<()>;
@@ -59,8 +58,6 @@ pub struct WalletWorker<N> {
     command_rx: CommandReceiver<N>,
     chain_config: Arc<ChainConfig>,
     node_rpc: N,
-    events_bcast: Broadcaster<Event>,
-    events_rx: mpsc::UnboundedReceiver<Event>,
     wallet_events: WalletServiceEvents,
 }
 
@@ -73,17 +70,13 @@ where
         chain_config: Arc<ChainConfig>,
         node_rpc: N,
         command_rx: CommandReceiver<N>,
-        events_rx: mpsc::UnboundedReceiver<Event>,
         wallet_events: WalletServiceEvents,
     ) -> Self {
-        let events_bcast = Broadcaster::new();
         Self {
             controller,
             command_rx,
             chain_config,
             node_rpc,
-            events_bcast,
-            events_rx,
             wallet_events,
         }
     }
@@ -160,14 +153,6 @@ where
                         // and executed at the next work boundary.
                         Some(command) => deferred_commands.push_back(command),
                         None => command_channel_closed = true,
-                    }
-                }
-
-                // Forward events to subscribers
-                event = self.events_rx.recv() => {
-                    match event {
-                        Some(event) => self.events_bcast.broadcast(&event),
-                        None => log::warn!("Events channel closed unexpectedly"),
                     }
                 }
 
@@ -353,7 +338,7 @@ where
     }
 
     pub fn subscribe(&mut self) -> EventStream {
-        self.events_bcast.subscribe()
+        self.wallet_events.subscribe()
     }
 }
 
@@ -366,7 +351,6 @@ where
         chain_config: Arc<ChainConfig>,
         node_rpc: N,
         command_rx: CommandReceiver<N>,
-        events_rx: mpsc::UnboundedReceiver<Event>,
         wallet_events: WalletServiceEvents,
     ) -> JoinHandle<()> {
         let worker = WalletWorker::new(
@@ -374,7 +358,6 @@ where
             chain_config,
             node_rpc,
             command_rx,
-            events_rx,
             wallet_events,
         );
 

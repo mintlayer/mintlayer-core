@@ -38,6 +38,32 @@ use crate::{
 };
 
 #[test]
+fn order_account_input_rejects_utxo_metadata() {
+    let value = OutputValue::Coin(Amount::from_atoms(1));
+    let tx = Transaction::new(
+        0,
+        vec![TxInput::OrderAccountCommand(OrderAccountCommand::FreezeOrder(OrderId::new(
+            H256::repeat_byte(1),
+        )))],
+        vec![TxOutput::Burn(value.clone())],
+    )
+    .unwrap();
+    let checked = PartiallySignedTransactionV1::new(
+        tx,
+        vec![None],
+        vec![Some(TxOutput::Burn(value))],
+        vec![None],
+        None,
+        TxAdditionalInfo::new(),
+        PartiallySignedTransactionConsistencyCheck::WithAdditionalInfo,
+    );
+    assert!(matches!(
+        checked,
+        Err(super::PartiallySignedTransactionError::UtxoPresentForNonUtxoInput { input_index: 0 })
+    ));
+}
+
+#[test]
 fn encode_serialize_consistency_v1() {
     let tx_id1 = Id::<Transaction>::new(H256::repeat_byte(1));
     let tx_id2 = Id::<Transaction>::new(H256::repeat_byte(2));

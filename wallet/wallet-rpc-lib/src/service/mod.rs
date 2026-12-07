@@ -68,7 +68,7 @@ where
         start_staking_for_account: Vec<U31>,
         node_rpc: N,
     ) -> Result<Self, InitError<N>> {
-        let (wallet_events, events_rx) = WalletServiceEvents::new();
+        let wallet_events = WalletServiceEvents::new();
         let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let mempool_config =
@@ -119,7 +119,6 @@ where
             chain_config.clone(),
             node_rpc.clone(),
             command_rx,
-            events_rx,
             wallet_events,
         );
 

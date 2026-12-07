@@ -177,6 +177,14 @@ impl<T> EventQueue<T> for mpsc::Receiver<T> {
     }
 }
 
+impl<T: Clone> EventQueue<T> for tokio::sync::broadcast::Receiver<T> {
+    async fn next_event(&mut self) -> Option<T> {
+        // Lagged and closed both end the subscription. The caller must resync
+        // after lag rather than silently continuing across a gap.
+        self.recv().await.ok()
+    }
+}
+
 /// Why the forwarding of the events of a queue to a subscription stopped.
 #[derive(Debug, PartialEq, Eq)]
 enum ForwardingEnd {
@@ -285,6 +293,21 @@ pub async fn connect_mpsc<T: serde::Serialize>(
     pending: Pending,
 ) -> Reply {
     connect_mpsc_filter_map(event_receiver, pending, Some).await
+}
+
+/// Connect a bounded broadcast ring to an RPC subscriber. End the stream on lag.
+pub async fn connect_broadcast_ring<T: Clone + serde::Serialize>(
+    event_receiver: tokio::sync::broadcast::Receiver<T>,
+    pending: Pending,
+) -> Reply {
+    let Some(_subscription_slot) = try_acquire_event_subscription_slot() else {
+        reject_internal(pending, "too many event subscriptions; try again later").await;
+        return Ok(());
+    };
+    match forward_queue(event_receiver, pending, Some).await? {
+        ForwardingEnd::QueueEnded => Err(CLOSED_BY_NODE.into()),
+        ForwardingEnd::ClientGone => Ok(()),
+    }
 }
 
 /// Connect a broadcaster to event sink
@@ -403,6 +426,19 @@ pub type Reply = Result<(), jsonrpsee::core::SubscriptionError>;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn broadcast_ring_ends_lagged_subscriber_without_losing_active_one() {
+        use super::EventQueue as _;
+
+        let sender = tokio::sync::broadcast::Sender::new(2);
+        let mut slow = sender.subscribe();
+        let mut active = sender.subscribe();
+        for event in 0..3 {
+            sender.send(event).unwrap();
+            assert_eq!(active.next_event().await, Some(event));
+        }
+        assert_eq!(slow.next_event().await, None);
+    }
     use super::*;
 
     /// The subscription slot cap is enforced and the slots are released when dropped.
