@@ -174,7 +174,7 @@ pub struct Backend<T: TransportSocket> {
     time_getter: TimeGetter,
 
     /// Channel receiver for receiving commands from the frontend
-    cmd_receiver: mpsc::Receiver<Command>,
+    cmd_receiver: mpsc::Receiver<super::QueuedCommand>,
 
     /// Active peers
     peers: HashMap<PeerId, PeerContext>,
@@ -182,10 +182,10 @@ pub struct Backend<T: TransportSocket> {
     /// Pending connections
     pending_peers: HashMap<PeerId, PendingPeerContext>,
 
-    /// The number of inbound peers in `pending_peers`
+    /// The number of inbound peers still handshaking or awaiting acceptance.
     pending_inbound_peer_count: usize,
 
-    /// Per-canonical-IP (or IPv6 `/64` prefix) counts of non-exempt inbound peers in `pending_peers`
+    /// Per-canonical-IP (or IPv6 `/64` prefix) counts of non-exempt unaccepted inbound peers.
     pending_inbound_per_ip: BTreeMap<PendingLimitKey, usize>,
 
     /// Map of streams for receiving events from peers.
@@ -193,6 +193,7 @@ pub struct Backend<T: TransportSocket> {
 
     /// Channel sender for sending connectivity events to the frontend
     conn_event_sender: mpsc::UnboundedSender<ConnectivityEvent>,
+    peer_message_slots: Arc<tokio::sync::Semaphore>,
 
     /// Channel sender for sending syncing events
     syncing_event_sender: mpsc::UnboundedSender<SyncingEvent>,
@@ -221,14 +222,14 @@ where
     T: TransportSocket + 'static,
 {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(super) fn new(
         networking_enabled: bool,
         transport: T,
         socket: T::Listener,
         chain_config: Arc<ChainConfig>,
         p2p_config: Arc<P2pConfig>,
         time_getter: TimeGetter,
-        cmd_receiver: mpsc::Receiver<Command>,
+        cmd_receiver: mpsc::Receiver<super::QueuedCommand>,
         conn_event_sender: mpsc::UnboundedSender<ConnectivityEvent>,
         syncing_event_sender: mpsc::UnboundedSender<SyncingEvent>,
         shutdown: Arc<SeqCstAtomicBool>,
@@ -243,6 +244,7 @@ where
             socket,
             cmd_receiver,
             conn_event_sender,
+            peer_message_slots: Arc::new(tokio::sync::Semaphore::new(1024)),
             chain_config,
             egress_byte_budget: Arc::new(EgressByteBudget::new(
                 // A zero budget would make every non-empty message fail the accounting,
@@ -267,6 +269,10 @@ where
             node_protocol_version,
             observer,
         }
+    }
+
+    pub(super) fn peer_message_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.peer_message_slots)
     }
 
     /// Handle connection result to a remote peer
@@ -336,6 +342,8 @@ where
             .ok_or(P2pError::PeerError(PeerError::PeerDoesntExist))?;
         let old_value = peer.was_accepted.test_and_set();
         assert!(!old_value);
+        let inbound_address =
+            (peer.direction == ConnectionDirection::Inbound).then_some(peer.peer_address);
 
         Self::send_syncing_event(
             &self.syncing_event_sender,
@@ -359,6 +367,9 @@ where
             software_version: peer.software_version,
         });
 
+        if let Some(address) = inbound_address {
+            self.release_pending_inbound(address);
+        }
         Ok(())
     }
 
@@ -571,7 +582,8 @@ where
 
                 // Handle commands.
                 command = self.cmd_receiver.recv() => {
-                    self.handle_command(command.ok_or(P2pError::ChannelClosed)?);
+                    let super::QueuedCommand { command, _bytes } = command.ok_or(P2pError::ChannelClosed)?;
+                    self.handle_command(command);
                 },
                 // Process pending commands
                 Some(callback) = self.command_queue.next() => {
@@ -854,6 +866,10 @@ where
                 was_accepted: SetFlag::new(),
             },
         );
+        // Keep the inbound reservation until the peer manager accepts the peer.
+        if connection_info.is_inbound() {
+            self.reserve_pending_inbound(peer_address);
+        }
 
         Ok(())
     }
@@ -873,6 +889,9 @@ where
         // socket writer has already written out have happened before or happen after this,
         // and they are no-ops for the removed account).
         self.egress_byte_budget.release_all_for_peer(peer_id);
+        if !peer.was_accepted.test() && peer.direction == ConnectionDirection::Inbound {
+            self.release_pending_inbound(peer.peer_address);
+        }
 
         if peer.was_accepted.test() {
             Self::send_syncing_event(
@@ -1045,9 +1064,18 @@ where
             return Ok(());
         }
 
-        self.conn_event_sender.send(ConnectivityEvent::Message { peer_id, message })?;
-
-        Ok(())
+        match self.peer_message_slots().try_acquire_owned() {
+            Ok(slot) => {
+                self.conn_event_sender.send(ConnectivityEvent::Message { peer_id, message })?;
+                // The connectivity handle returns the slot when it dequeues the message.
+                slot.forget();
+                Ok(())
+            }
+            Err(_) => {
+                log::debug!("Peer manager message queue full; disconnecting peer {peer_id}");
+                self.destroy_peer(peer_id)
+            }
+        }
     }
 
     fn handle_command(&mut self, command: Command) {
@@ -1137,21 +1165,15 @@ where
     }
 
     fn insert_new_pending_peer(&mut self, peer_id: PeerId, peer_context: PendingPeerContext) {
-        let is_inbound = peer_context.connection_info.is_inbound();
-        let limit_key = Self::pending_limit_key(peer_context.peer_address.as_bannable());
+        let inbound_address =
+            peer_context.connection_info.is_inbound().then_some(peer_context.peer_address);
 
         if let Some(old_context) = self.pending_peers.insert(peer_id, peer_context) {
             debug_panic_or_log!(
                 "Pending peer context already exists for a new peer {peer_id}: {old_context:?}"
             );
-        } else if is_inbound {
-            self.pending_inbound_peer_count += 1;
-            if let Some(limit_key) = limit_key {
-                *self.pending_inbound_per_ip.entry(limit_key).or_insert(0) += 1;
-            }
-
-            #[cfg(test)]
-            self.assert_pending_inbound_peer_count_consistency();
+        } else if let Some(address) = inbound_address {
+            self.reserve_pending_inbound(address);
         }
 
         if let Some(observer) = &self.observer {
@@ -1164,20 +1186,7 @@ where
 
         if let Some(peer_context) = &peer_context {
             if peer_context.connection_info.is_inbound() {
-                self.pending_inbound_peer_count -= 1;
-                if let Some(limit_key) =
-                    Self::pending_limit_key(peer_context.peer_address.as_bannable())
-                    && let Some(count) = self.pending_inbound_per_ip.get_mut(&limit_key)
-                {
-                    if *count <= 1 {
-                        self.pending_inbound_per_ip.remove(&limit_key);
-                    } else {
-                        *count -= 1;
-                    }
-                }
-
-                #[cfg(test)]
-                self.assert_pending_inbound_peer_count_consistency();
+                self.release_pending_inbound(peer_context.peer_address);
             }
 
             if let Some(observer) = &self.observer {
@@ -1188,23 +1197,53 @@ where
         peer_context
     }
 
+    fn reserve_pending_inbound(&mut self, address: SocketAddress) {
+        self.pending_inbound_peer_count += 1;
+        if let Some(key) = Self::pending_limit_key(address.as_bannable()) {
+            *self.pending_inbound_per_ip.entry(key).or_default() += 1;
+        }
+        #[cfg(test)]
+        self.assert_pending_inbound_peer_count_consistency();
+    }
+
+    fn release_pending_inbound(&mut self, address: SocketAddress) {
+        self.pending_inbound_peer_count -= 1;
+        if let Some(key) = Self::pending_limit_key(address.as_bannable()) {
+            let count = self.pending_inbound_per_ip.get_mut(&key).expect("reserved address");
+            *count -= 1;
+            if *count == 0 {
+                self.pending_inbound_per_ip.remove(&key);
+            }
+        }
+        #[cfg(test)]
+        self.assert_pending_inbound_peer_count_consistency();
+    }
+
     #[cfg(test)]
     fn assert_pending_inbound_peer_count_consistency(&self) {
-        let actual_pending_inbound_peer_count = self
+        let pending_addresses = self
             .pending_peers
             .values()
             .filter(|context| context.connection_info.is_inbound())
-            .count();
+            .map(|context| context.peer_address)
+            .chain(
+                self.peers
+                    .values()
+                    .filter(|context| {
+                        context.direction == ConnectionDirection::Inbound
+                            && !context.was_accepted.test()
+                    })
+                    .map(|context| context.peer_address),
+            );
+        let actual_pending_inbound_peer_count = pending_addresses.clone().count();
         assert_eq!(
             self.pending_inbound_peer_count,
             actual_pending_inbound_peer_count
         );
 
         let mut actual_per_ip = BTreeMap::new();
-        for context in self.pending_peers.values() {
-            if context.connection_info.is_inbound()
-                && let Some(limit_key) = Self::pending_limit_key(context.peer_address.as_bannable())
-            {
+        for address in pending_addresses {
+            if let Some(limit_key) = Self::pending_limit_key(address.as_bannable()) {
                 *actual_per_ip.entry(limit_key).or_insert(0) += 1;
             }
         }
@@ -1353,7 +1392,7 @@ mod unit_tests {
 
     struct TestBackendHarness {
         backend: Backend<MockTransport>,
-        _cmd_sender: mpsc::Sender<Command>,
+        _cmd_sender: mpsc::Sender<super::super::QueuedCommand>,
         conn_event_receiver: mpsc::UnboundedReceiver<ConnectivityEvent>,
         _syncing_event_receiver: mpsc::UnboundedReceiver<SyncingEvent>,
         _shutdown_sender: oneshot::Sender<()>,
@@ -1400,13 +1439,14 @@ mod unit_tests {
         let (backend_event_sender, backend_event_receiver) = mpsc::channel(1);
         drop(backend_event_receiver);
         let handle = tokio::spawn(futures::future::pending());
+        let peer_address = "198.51.100.10:3031".parse::<SocketAddr>().unwrap().into();
         backend.peers.insert(
             peer_id,
             PeerContext {
                 handle,
                 backend_event_sender,
                 was_accepted: SetFlag::new(),
-                peer_address: "198.51.100.10:3031".parse::<SocketAddr>().unwrap().into(),
+                peer_address,
                 direction: ConnectionDirection::Inbound,
                 protocol_version: TEST_PROTOCOL_VERSION,
                 user_agent: "test".try_into().unwrap(),
@@ -1414,7 +1454,45 @@ mod unit_tests {
                 common_services: NodeType::Full.into(),
             },
         );
+        backend.reserve_pending_inbound(peer_address);
         peer_id
+    }
+
+    #[tokio::test]
+    async fn inbound_quota_is_held_until_acceptance() {
+        let mut harness = make_backend();
+        let backend = &mut harness.backend;
+        let peer_id = PeerId::new();
+        let peer_address = "198.51.100.21:50000".parse::<SocketAddr>().unwrap().into();
+        let (sender, mut receiver) = mpsc::channel(1);
+        backend.insert_new_pending_peer(
+            peer_id,
+            PendingPeerContext {
+                handle: tokio::spawn(futures::future::pending()),
+                peer_address,
+                bind_address: peer_address,
+                connection_info: ConnectionInfo::Inbound,
+                backend_event_sender: sender,
+            },
+        );
+        let peer_info = PeerInfo {
+            peer_id,
+            protocol_version: TEST_PROTOCOL_VERSION,
+            network: *create_unit_test_config().magic_bytes(),
+            common_services: NodeType::Full.into(),
+            user_agent: "test".try_into().unwrap(),
+            software_version: SemVer::new(1, 0, 0),
+        };
+        backend.create_peer(peer_id, 0, peer_info, None).unwrap();
+        assert!(backend.pending_peers.is_empty());
+        assert_eq!(backend.pending_inbound_peer_count, 1);
+        let key = Backend::<MockTransport>::pending_limit_key(peer_address.as_bannable()).unwrap();
+        assert_eq!(backend.pending_inbound_per_ip.get(&key), Some(&1));
+        backend.accept_peer(peer_id).unwrap();
+        assert_matches!(receiver.try_recv().unwrap(), BackendEvent::Accepted { .. });
+        assert_eq!(backend.pending_inbound_peer_count, 0);
+        assert!(backend.pending_inbound_per_ip.is_empty());
+        backend.destroy_peer(peer_id).unwrap();
     }
 
     #[tokio::test]

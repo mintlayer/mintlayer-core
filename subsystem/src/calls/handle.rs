@@ -142,11 +142,22 @@ impl<T: ?Sized + Send + Sync + 'static> Handle<T> {
         &self,
         func: impl FnOnce(&T) -> BoxFuture<R> + Send + 'static,
     ) -> CallResult<R> {
+        self.call_async_impl(func, false)
+    }
+
+    fn call_async_impl<R: Send + 'static>(
+        &self,
+        func: impl FnOnce(&T) -> BoxFuture<R> + Send + 'static,
+        skip_if_cancelled: bool,
+    ) -> CallResult<R> {
         // Same note about the tracing span as in `call_async_mut` above.
         let current_tracing_span = tracing::Span::current();
         let (rtx, rrx) = tokio::sync::oneshot::channel::<R>();
         let result = self.0.submit_async(move |subsys| {
             Box::pin(async move {
+                if skip_if_cancelled && rtx.is_closed() {
+                    return;
+                }
                 if rtx.send(func(subsys).instrument(current_tracing_span).await).is_err() {
                     log::trace!("Subsystem call result ignored");
                 }
@@ -164,6 +175,15 @@ impl<T: ?Sized + Send + Sync + 'static> Handle<T> {
         // an `async` block. But `instrument`-ing the `Ready` future (which happens inside
         // `call_async_mut`) doesn't work for some reason.
         self.call_async_mut(|this| Box::pin(async { func(this) }))
+    }
+
+    /// Call a read-only procedure unless its response was dropped before execution starts.
+    /// Once the procedure starts it runs to completion.
+    pub fn call_cancellable<R: Send + 'static>(
+        &self,
+        func: impl FnOnce(&T) -> R + Send + 'static,
+    ) -> CallResult<R> {
+        self.call_async_impl(|this| Box::pin(async { func(this) }), true)
     }
 
     /// Call a procedure to the subsystem (immutable).

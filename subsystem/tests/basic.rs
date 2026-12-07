@@ -38,6 +38,26 @@ fn basic_passive_shutdown() {
 }
 
 #[test]
+fn dropped_cancellable_call_is_not_executed() {
+    let runtime = helpers::init_test_runtime();
+    utils::concurrency::model(move || {
+        runtime.block_on(async {
+            let mut app = subsystem::Manager::new("app");
+            let shutdown = app.make_shutdown_trigger();
+            let substr = app.add_direct_subsystem("substr", Substringer::new("abc".into()));
+            // Queue both calls before starting the manager, with no timing assumptions.
+            drop(substr.call_cancellable::<()>(|_| panic!("cancelled call executed")));
+            let live = substr.call_cancellable(|this| this.substr(0, 1));
+            let caller = async move {
+                assert_eq!(live.await.unwrap(), "a");
+                shutdown.initiate();
+            };
+            let _ = tokio::join!(app.main(), caller);
+        })
+    })
+}
+
+#[test]
 fn separate_call_and_result() {
     let runtime = helpers::init_test_runtime();
     utils::concurrency::model(move || {

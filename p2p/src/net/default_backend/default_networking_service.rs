@@ -109,6 +109,15 @@ impl<T: TransportSocket> DefaultNetworkingService<T> {
             protocol_version,
             observer,
         );
+        let peer_message_slots = backend.peer_message_slots();
+        // Leave room to deliver a full protocol message to the backend even
+        // when its separate socket-queue budget is configured below that size.
+        // The backend still decides how to handle overload in its own queues.
+        let byte_capacity = usize::try_from(*p2p_config.protocol_config.node_egress_byte_budget)
+            .unwrap_or(usize::MAX)
+            .max(*p2p_config.protocol_config.max_message_size)
+            .clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        let byte_slots = Arc::new(tokio::sync::Semaphore::new(byte_capacity));
         let backend_task = tokio_spawn_in_tracing_span(
             async move {
                 match backend.run().await {
@@ -127,8 +136,14 @@ impl<T: TransportSocket> DefaultNetworkingService<T> {
         );
 
         Ok((
-            ConnectivityHandle::new(local_addresses, cmd_sender.clone(), conn_event_receiver),
-            MessagingHandle::new(cmd_sender),
+            ConnectivityHandle::new_with_limits(
+                local_addresses,
+                cmd_sender.clone(),
+                conn_event_receiver,
+                peer_message_slots,
+                Arc::clone(&byte_slots),
+            ),
+            MessagingHandle::new(cmd_sender, byte_slots),
             SyncingEventReceiver {
                 syncing_event_receiver,
             },
