@@ -44,19 +44,6 @@ impl<'a, S: BlockchainStorage, V: TransactionVerificationStrategy> BlockChecker<
             log_rejected_preliminary_check(block.get_id(), block_pool_id(&block), &err);
             return Err(err);
         }
-        // (experimental) step 11: remember that this block was fully checked,
-        // along with the tip it was validated against, so integrate_block can
-        // skip the duplicate check after re-verifying the tip and the parent
-        // status.
-        {
-            let tip = chainstate_ref.get_best_block_id().map_err(BlockError::PropertyQueryError)?;
-            let mut memo =
-                self.chainstate.pre_checked_blocks.lock().unwrap_or_else(|e| e.into_inner());
-            if memo.len() > 10_000 {
-                memo.clear();
-            }
-            memo.insert(*WithId::id(&block), tip);
-        }
         Ok(block)
     }
 

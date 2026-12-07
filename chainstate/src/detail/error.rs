@@ -258,6 +258,11 @@ pub enum InitializationError {
          or re-enable the seal duplication tracking (pos_seal_duplication_tracking = true)"
     )]
     SealActivationGateWithoutTracking,
+    #[error(
+        "The PoS seal activation gate requires complete seal tracking, but the index does not \
+         cover stored block {0}; resynchronize with tracking enabled or disable the gate"
+    )]
+    IncompleteSealIndex(Id<Block>),
 }
 
 #[derive(Error, Debug, PartialEq, Eq, Clone)]

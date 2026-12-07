@@ -28,8 +28,6 @@ pub mod block_checking;
 pub mod block_invalidation;
 pub(crate) mod perf_timing;
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
 pub mod bootstrap;
 pub mod query;
 pub mod tx_verification_strategy;
@@ -152,13 +150,6 @@ pub struct Chainstate<S, V> {
     is_initial_block_download_finished: SetFlag,
     shutdown_initiated_rx: Option<watch::Receiver<SetFlag>>,
     reckless_mode_counter: DbRecklessModeCounter,
-    /// (experimental) step 11: blocks whose `check_block` already passed in
-    /// this process (via `preliminary_block_check`), mapped to the tip they
-    /// were checked against. Consumed by `integrate_block` to skip the
-    /// duplicate check; entries are stale-safe because `integrate_block`
-    /// re-verifies both that the recorded tip is still current and that the
-    /// parent block still has an ok status before trusting the verdict.
-    pre_checked_blocks: Mutex<BTreeMap<Id<Block>, Id<GenBlock>>>,
 }
 
 #[derive(Copy, Clone, Eq, Debug, PartialEq)]
@@ -246,9 +237,8 @@ impl<S: BlockchainStorage, V: TransactionVerificationStrategy> Chainstate<S, V> 
             db_tx.get_best_block_id()?
         };
 
-        if chainstate_config.pos_seal_activation_gate_enabled(&chain_config)
-            && !chainstate_config.pos_seal_duplication_tracking_enabled()
-        {
+        let gate_enabled = chainstate_config.pos_seal_activation_gate_enabled(&chain_config);
+        if gate_enabled && !chainstate_config.pos_seal_duplication_tracking_enabled() {
             // The gate classifies activation segments against the index that the
             // seal duplication tracking maintains; without the tracking, the gate
             // has nothing to look up and would silently never fire. Refuse the
@@ -276,6 +266,10 @@ impl<S: BlockchainStorage, V: TransactionVerificationStrategy> Chainstate<S, V> 
             chainstate.process_genesis().map_err(ChainstateError::ProcessBlockError)?;
         } else {
             chainstate.check_genesis().map_err(ChainstateError::from)?;
+            if gate_enabled {
+                let db_tx = chainstate.chainstate_storage.transaction_ro()?;
+                chainstateref::seal_index::check_seal_index_coverage(&db_tx)?;
+            }
         }
 
         chainstate
@@ -314,7 +308,6 @@ impl<S: BlockchainStorage, V: TransactionVerificationStrategy> Chainstate<S, V> 
             is_initial_block_download_finished: SetFlag::new(),
             shutdown_initiated_rx,
             reckless_mode_counter: DbRecklessModeCounter::new(),
-            pre_checked_blocks: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -519,33 +512,12 @@ impl<S: BlockchainStorage, V: TransactionVerificationStrategy> Chainstate<S, V> 
         chainstate_ref: &mut ChainstateRef<TxRw<'_, S>, V>,
         block: &WithId<Block>,
         block_index: BlockIndex,
-        checked_against_tip: Option<Id<GenBlock>>,
     ) -> Result<(bool, Vec<DexTradeInfo>), BlockIntegrationError> {
         let mut block_status = BlockStatus::new();
 
-        // Re-verify the memoized check verdict against the
-        // tip as observed INSIDE this rw transaction: the verdict is only
-        // trusted if the recorded tip is still the current one and the
-        // block's parent still has an ok status. This keeps the skip
-        // stale-safe across retries and batch commits.
-        let already_checked = match checked_against_tip {
-            Some(checked_tip) => {
-                let current_tip = chainstate_ref
-                    .get_best_block_id()
-                    .map_err(BlockError::PropertyQueryError)
-                    .map_err(BlockIntegrationError::OtherNonValidationError)?;
-                checked_tip == current_tip
-                    // Invalidating a non-mainchain block marks it failed without
-                    // moving the best tip, which the tip comparison above cannot
-                    // observe. Re-verify the parent so that a block checked before
-                    // such an invalidation falls back to the full check instead of
-                    // being persisted with an ok status above an invalid parent.
-                    && chainstate_ref.check_block_parent(block.header()).is_ok()
-            }
-            None => false,
-        };
-
-        if !already_checked {
+        // Preliminary validation is only an early rejection check. Validate the
+        // exact block being integrated against the state in this transaction.
+        {
             let _t = perf_timing::TimingGuard::stage(perf_timing::Stage::CheckBlock);
             chainstate_ref
                 .check_block(block)
@@ -568,20 +540,16 @@ impl<S: BlockchainStorage, V: TransactionVerificationStrategy> Chainstate<S, V> 
                 .map_err(|err| BlockIntegrationError::BlockCheckError(err, block_status))?;
         }
 
-        // Seal duplication tracking is best-effort: a failed index write (e.g. a
-        // storage issue in the seal tables) must not reject an otherwise valid
-        // block and harm the liveness of the node. The indexing must still run
-        // before `activate_best_chain`, because the PoS seal activation gate
-        // classifies the candidate segment against this index; a failed seal
-        // read inside the rw transaction aborts the transaction like any other
-        // failed read. The gate classifies a block by the other sightings of
-        // its seal, so the lost sighting of this block cannot turn a reused
-        // seal into a fresh one; the loss is made visible by the logging.
+        // Index before activation. Tracking is best-effort only when the gate
+        // is off: with the gate on, never commit a block without its seal entry.
         {
             let _t = perf_timing::TimingGuard::stage(perf_timing::Stage::SealIndex);
             if let Err(err) =
                 chainstate_ref.index_block_seal_if_enabled(block, block_index.block_height())
             {
+                if chainstate_ref.is_seal_activation_gate_enabled() {
+                    return Err(BlockIntegrationError::OtherNonValidationError(err));
+                }
                 log::error!(
                     "Failed to index the seal of the block {}: {err}",
                     block.get_id()
@@ -680,30 +648,10 @@ impl<S: BlockchainStorage, V: TransactionVerificationStrategy> Chainstate<S, V> 
             chainstate_ref.create_block_index_for_new_block(&block, BlockStatus::new())?
         };
 
-        // (experimental) step 11: the block may have been fully checked
-        // (preliminary_block_check); take the recorded tip out of the memo.
-        // `integrate_block` re-verifies the tip INSIDE the rw transaction and
-        // additionally re-checks the parent status, so the verdict can never
-        // be applied against a state that no longer matches the one it was
-        // validated against - including across with_rw_tx retries and, later,
-        // batch commits.
-        let checked_against_tip = self
-            .pre_checked_blocks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&block_id);
-
         // Perform block checks; `integrate_block_result` is `Result<bool>`, where the bool
         // indicates whether a reorg has occurred.
         let integrate_block_result = self.with_rw_tx(
-            |chainstate_ref| {
-                Self::integrate_block(
-                    chainstate_ref,
-                    &block,
-                    block_index.clone(),
-                    checked_against_tip,
-                )
-            },
+            |chainstate_ref| Self::integrate_block(chainstate_ref, &block, block_index.clone()),
             |attempt_number| {
                 log::info!("Processing block {block_id}, attempt #{attempt_number}");
             },

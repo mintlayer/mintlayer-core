@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use rstest::rstest;
 
-use chainstate::{BlockSource, ChainstateConfig};
+use chainstate::{BlockSource, ChainstateConfig, ChainstateError, InitializationError};
 use chainstate_storage::{BlockchainStorageRead, Transactional as _};
 use chainstate_test_framework::{
     TestFramework, TestFrameworkBuilder, pos_mine,
@@ -506,6 +506,40 @@ fn gate_enabled_without_tracking_is_rejected() {
 
     let _tf =
         setup_chain_with_stake_pool_with_chainstate_config(&mut rng, vrf_pk, chainstate_config);
+}
+
+#[test]
+fn enabling_gate_rejects_storage_with_untracked_seal_history() {
+    let mut rng = make_seedable_rng(Seed::from_entropy());
+    let (vrf_sk, vrf_pk) = VRFPrivateKey::new_from_rng(&mut rng, VRFKeyKind::Schnorrkel);
+    let untracked_config = ChainstateConfig {
+        pos_seal_duplication_tracking: false.into(),
+        pos_seal_activation_gate: Some(false),
+        ..Default::default()
+    };
+    let (mut tf, stake_pool_outpoint, pool_id, staking_sk) =
+        setup_chain_with_stake_pool_with_chainstate_config(&mut rng, vrf_pk, untracked_config);
+    let parent_id = tf.best_block_id().classify(tf.chain_config()).chain_block_id().unwrap();
+    let block_id = mine_and_process_fresh_proof_block(
+        &mut rng,
+        &mut tf,
+        &vrf_sk,
+        &stake_pool_outpoint,
+        pool_id,
+        &staking_sk,
+        parent_id,
+        30,
+    );
+
+    let result = TestFrameworkBuilder::from_existing_framework(tf)
+        .with_chainstate_config(gate_enabled_config())
+        .try_build();
+    assert!(matches!(
+        result,
+        Err(ChainstateError::FailedToInitializeChainstate(
+            InitializationError::IncompleteSealIndex(id)
+        )) if id == block_id
+    ));
 }
 
 fn gate_enabled_config() -> ChainstateConfig {
