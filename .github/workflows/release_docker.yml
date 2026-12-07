@@ -138,11 +138,13 @@ jobs:
         if [[ $GITHUB_REF == refs/tags/* ]]; then
           VERSION=${GITHUB_REF#refs/tags/}
           validate "$VERSION"
-          STAMP_LATEST=true
+          STAMP_LATEST=false
+          if [[ "${VERSION#v}" != *-* ]]; then STAMP_LATEST=true; fi
         elif [[ -n "$INPUT_VERSION" ]]; then
           VERSION="$INPUT_VERSION"
           validate "$VERSION"
-          STAMP_LATEST=true
+          STAMP_LATEST=false
+          if [[ "${VERSION#v}" != *-* ]]; then STAMP_LATEST=true; fi
         else
           # Ad-hoc dispatch default: the short commit SHA. These builds keep
           # their own tags and must not repoint the production 'latest' tag.
