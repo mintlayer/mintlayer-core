@@ -15,6 +15,7 @@
 
 mod key_bindings;
 pub mod log;
+mod wallet_completion_menu;
 mod wallet_completions;
 mod wallet_prompt;
 
@@ -25,8 +26,8 @@ use itertools::Itertools;
 use std::sync::Arc;
 
 use reedline::{
-    ColumnarMenu, DefaultPrompt, DefaultValidator, EditMode, Emacs, FileBackedHistory, History,
-    ListMenu, MenuBuilder, Reedline, ReedlineMenu, Signal, Vi, default_emacs_keybindings,
+    DefaultPrompt, DefaultValidator, EditMode, Emacs, FileBackedHistory, History, ListMenu,
+    MenuBuilder, Reedline, ReedlineMenu, Signal, Vi, default_emacs_keybindings,
     default_vi_insert_keybindings, default_vi_normal_keybindings,
 };
 
@@ -86,7 +87,7 @@ fn create_line_editor(
     // Adding default menus for the compiled reedline
     line_editor = line_editor
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-            ColumnarMenu::default().with_name(COMPLETION_MENU_NAME),
+            wallet_completion_menu::WalletCompletionMenu::new(COMPLETION_MENU_NAME),
         )))
         .with_menu(ReedlineMenu::HistoryMenu(Box::new(
             ListMenu::default().with_name(HISTORY_MENU_NAME),
