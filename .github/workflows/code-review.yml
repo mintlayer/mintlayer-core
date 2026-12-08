@@ -14,21 +14,20 @@ concurrency:
 
 jobs:
   review:
-    # Fork PRs cannot read secrets; skip them cleanly.
-    if: github.event.pull_request.head.repo.fork == false
+    # Fork PRs cannot read secrets. Set the repository Actions variable
+    # OCR_DISABLED to true to skip this job for all PRs.
+    if: github.event.pull_request.head.repo.fork == false && vars.OCR_DISABLED != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: alibaba/open-code-review@90457245bcd4a0af3ad32856c8a4f03051c43e5f # v1.14.9
         with:
-          llm_url: https://api.z.ai/api/coding/paas/v4
-          llm_auth_token: ${{ secrets.OCR_LLM_TOKEN }}
-          llm_model: glm-5.3-flash
-          llm_use_anthropic: false
-          # GLM-5.3 family rejects thinking.type=disabled, which is the
-          # action's default extra_body — this override is required.
-          llm_extra_body: '{"thinking": {"type": "enabled"}}'
-          llm_reasoning_effort: low
+          llm_url: https://api.openai.com/v1/responses
+          llm_auth_token: ${{ secrets.OCR_OPENAI_API_KEY }}
+          llm_model: gpt-6.2-sol
+          llm_use_anthropic: 'false'
+          llm_protocol: openai-responses
+          llm_extra_body: '{"reasoning":{"effort":"high"}}'
           incremental: 'true'
           route_severity_below: 'low'
           max_tokens_budget: '0' # unlimited; the review_task_timeout bounds cost
