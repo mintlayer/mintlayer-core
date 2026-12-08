@@ -1509,6 +1509,10 @@ impl<S: BlockchainStorageWrite, V: TransactionVerificationStrategy> ChainstateRe
         Ok((false, Vec::new()))
     }
 
+    pub(super) fn is_seal_activation_gate_enabled(&self) -> bool {
+        self.chainstate_config.pos_seal_activation_gate_enabled(self.chain_config)
+    }
+
     /// Classifies whether the activation of the candidate chain must be refused
     /// because its new segment consists entirely of duplicate-seal blocks (PoS
     /// consensus proofs that were already seen on other known blocks).
@@ -1532,7 +1536,7 @@ impl<S: BlockchainStorageWrite, V: TransactionVerificationStrategy> ChainstateRe
         best_block_id: &Id<GenBlock>,
         activation_context: ChainActivationContext,
     ) -> Result<bool, ReorgError> {
-        if !self.chainstate_config.pos_seal_activation_gate_enabled(self.chain_config) {
+        if !self.is_seal_activation_gate_enabled() {
             return Ok(false);
         }
         if activation_context.seal_activation_gate_bypassed() {
@@ -1773,13 +1777,17 @@ pub enum ChainActivationContext {
     BlockProcessing,
     /// The best chain is being re-activated after user-initiated block invalidation.
     InvalidationRecovery,
+    /// A stored branch is being reconsidered after clearing block failure flags.
+    FailureFlagsReset,
 }
 
 impl ChainActivationContext {
     /// Whether the PoS seal activation gate must be bypassed for this activation.
     fn seal_activation_gate_bypassed(&self) -> bool {
         match self {
-            ChainActivationContext::BlockProcessing => false,
+            ChainActivationContext::BlockProcessing | ChainActivationContext::FailureFlagsReset => {
+                false
+            }
             ChainActivationContext::InvalidationRecovery => true,
         }
     }

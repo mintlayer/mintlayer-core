@@ -49,10 +49,12 @@ use std::{
 };
 
 use http::{Request, Response};
-use jsonrpsee::core::server::MethodResponse;
+use jsonrpsee::core::server::{BatchResponseBuilder, MethodResponse};
 use jsonrpsee::server::HttpBody;
-use jsonrpsee::server::middleware::rpc::{Batch, Notification, Request as RpcRequest, RpcServiceT};
-use jsonrpsee::types::{ErrorObject, ErrorObjectOwned, Id, error::ErrorCode};
+use jsonrpsee::server::middleware::rpc::{
+    Batch, BatchEntry, Notification, Request as RpcRequest, RpcServiceT,
+};
+use jsonrpsee::types::{ErrorObject, ErrorObjectOwned, error::ErrorCode};
 use tower::Service;
 
 /// The number of requests the bucket can absorb at once, whatever their arrival rate (its
@@ -131,7 +133,11 @@ impl TokenBucket {
         let refill_milli = elapsed_milli.saturating_mul(self.refill_per_sec_milli) / 1000;
         state.tokens_milli =
             state.tokens_milli.saturating_add(refill_milli).min(self.capacity_milli);
-        state.last_refill = now;
+        // Retain the unapplied sub-millisecond interval between requests.
+        state.last_refill = now
+            - std::time::Duration::from_nanos(u64::from(
+                now.duration_since(state.last_refill).subsec_nanos() % 1_000_000,
+            ));
         if state.tokens_milli >= cost_milli {
             state.tokens_milli -= cost_milli;
             true
@@ -309,7 +315,25 @@ where
             // batch must be covered by the bucket at once; a batch the bucket cannot
             // cover is rejected as a whole.
             if !bucket.try_take_n(batch.len()) {
-                return MethodResponse::error(Id::Null, rate_limit_rpc_error());
+                let mut response = BatchResponseBuilder::new_with_limit(usize::MAX);
+                for entry in batch {
+                    let (id, error) = match entry {
+                        Ok(BatchEntry::Call(request)) => (request.id, rate_limit_rpc_error()),
+                        Ok(BatchEntry::Notification(_)) => continue,
+                        Err(error) => {
+                            let (error, id) = error.into_parts();
+                            (id, error)
+                        }
+                    };
+                    if let Err(error) = response.append(MethodResponse::error(id, error)) {
+                        return error;
+                    }
+                }
+                return if response.is_empty() {
+                    MethodResponse::notification()
+                } else {
+                    MethodResponse::from_batch(response.finish())
+                };
             }
             inner.batch(batch).await
         }
@@ -333,6 +357,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jsonrpsee::types::Id;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tower::Layer as _;
@@ -539,10 +564,13 @@ mod tests {
         // without any of its elements running.
         let response = service.batch(test_batch(2)).await;
         assert_eq!(batches.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            response.as_error_code(),
-            Some(ErrorCode::ServerIsBusy.code())
-        );
+        let errors: Vec<serde_json::Value> =
+            serde_json::from_str(response.as_json().get()).unwrap();
+        assert_eq!(errors.len(), 2);
+        for (id, error) in errors.iter().enumerate() {
+            assert_eq!(error["id"], id);
+            assert_eq!(error["error"]["code"], ErrorCode::ServerIsBusy.code());
+        }
 
         // The remaining token still serves a one-element batch.
         let response = service.batch(test_batch(1)).await;

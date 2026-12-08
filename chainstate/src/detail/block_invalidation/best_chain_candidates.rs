@@ -162,6 +162,10 @@ impl BestChainCandidates {
         self.0.last()
     }
 
+    pub fn discard(&mut self, item: &BestChainCandidatesItem) {
+        self.0.remove(item);
+    }
+
     #[allow(unused)]
     pub fn elements(&self) -> impl Iterator<Item = &BestChainCandidatesItem> {
         self.0.iter()

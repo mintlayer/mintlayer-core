@@ -656,7 +656,7 @@ where
         let old_peers_best_block_that_we_have = self.incoming.peers_best_block_that_we_have;
         let (headers, peers_best_block_that_we_have) = self
             .chainstate_handle
-            .call(move |c| {
+            .call_cancellable(move |c| {
                 let headers = c.get_mainchain_headers_by_locator(&locator, header_count_limit)?;
                 let peers_best_block_that_we_have = if let Some(header) = headers.first() {
                     // If headers obtained from the locator are non-empty, the parent of
@@ -1022,7 +1022,7 @@ where
         if !new_block_headers.is_empty() {
             let new_block_headers = new_block_headers.clone();
             self.chainstate_handle
-                .call(move |c| Ok(c.preliminary_headers_check(&new_block_headers)?))
+                .call_cancellable(move |c| Ok(c.preliminary_headers_check(&new_block_headers)?))
                 .await?;
         }
 
@@ -1187,7 +1187,7 @@ where
                 block_index_for_old_peers_best_block_that_we_have,
             ) = self
                 .chainstate_handle
-                .call(move |c: &dyn ChainstateInterface| -> crate::Result<_> {
+                .call_cancellable(move |c: &dyn ChainstateInterface| -> crate::Result<_> {
                     let block = c.preliminary_block_check(block)?;
                     let new_block_existing_index =
                         c.get_block_index_for_persisted_block(&block_id)?;

@@ -2,6 +2,11 @@ name: Build Docker
 
 on:
   workflow_call:
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: true
+      DOCKERHUB_TOKEN:
+        required: true
     # Inputs for callers such as release.yml. They must be declared here:
     # a workflow_call trigger without an inputs block drops every value a
     # caller passes, which would silently turn an arm64 build into an amd64
@@ -63,8 +68,7 @@ permissions:
 jobs:
   build-docker-images:
     # Builds are skipped for assembly-only calls; all remaining builds push
-    # shared mutable tags ('<version>', 'v<version>', 'latest') with the
-    # repo's Docker Hub credentials, so they are restricted to protected
+    # versioned tags with the repo's Docker Hub credentials, so they are restricted to protected
     # refs. A called workflow inherits the caller's github.ref, so the tag
     # pipeline's calls pass the same ref checks as a manual dispatch from a
     # tag: any tag ref qualifies (the trigger glob of release.yml allows
@@ -138,21 +142,19 @@ jobs:
         if [[ $GITHUB_REF == refs/tags/* ]]; then
           VERSION=${GITHUB_REF#refs/tags/}
           validate "$VERSION"
-          STAMP_LATEST=false
-          if [[ "${VERSION#v}" != *-* ]]; then STAMP_LATEST=true; fi
+          if [[ -n "$INPUT_VERSION" && "${INPUT_VERSION#v}" != "${VERSION#v}" ]]; then
+            echo 'Explicit version does not match release tag' >&2
+            exit 1
+          fi
         elif [[ -n "$INPUT_VERSION" ]]; then
-          VERSION="$INPUT_VERSION"
-          validate "$VERSION"
-          STAMP_LATEST=false
-          if [[ "${VERSION#v}" != *-* ]]; then STAMP_LATEST=true; fi
+          echo 'Dispatch versioned builds from the matching tag ref' >&2
+          exit 1
         else
           # Ad-hoc dispatch default: the short commit SHA. These builds keep
           # their own tags and must not repoint the production 'latest' tag.
           VERSION=$(git rev-parse --short HEAD)
-          STAMP_LATEST=false
         fi
-        echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
-        echo "stamp_latest=$STAMP_LATEST" >> $GITHUB_OUTPUT
+        echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
 
     # Note: the version (and the Docker Hub username) are passed through environment
     # variables instead of direct ${{ }} interpolation into the run block, so that a
@@ -160,7 +162,6 @@ jobs:
     - name: Build and Push Docker images
       env:
         VERSION: ${{ steps.version.outputs.VERSION }}
-        STAMP_LATEST: ${{ steps.version.outputs.stamp_latest }}
         DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         PLATFORM: ${{ inputs.platform || 'amd64' }}
         TAG_SUFFIX: ${{ inputs.tag_suffix }}
@@ -177,12 +178,6 @@ jobs:
         fi
         args=(--push --docker-hub-user "$DOCKERHUB_USERNAME" \
               --version "$VERSION" --platform "$PLATFORM")
-        # 'latest' is stamped only for release versions; the classification
-        # (semver vs commit SHA) happened in 'Determine version', so this
-        # step re-derives no grammar.
-        if [[ "$STAMP_LATEST" == 'true' ]]; then
-          args+=(--latest)
-        fi
         if [[ -n "$TAG_SUFFIX" ]]; then
           args+=(--tag_suffix "$TAG_SUFFIX")
         fi
@@ -193,9 +188,8 @@ jobs:
 
   # Registry-side assembly of multi-arch manifest lists from images that
   # were pushed earlier by the separate per-arch builds of the build job
-  # above ("--platform arm64 --tag_suffix arm64"). Called automatically
-  # after both builds by release.yml (workflow_call), or manually via
-  # "gh workflow run ... --ref <protected ref>". Nothing is rebuilt: "docker
+  # above ("--tag_suffix amd64" and "--platform arm64 --tag_suffix arm64").
+  # Called after both builds by release.yml, or manually from the matching tag. Nothing is rebuilt: "docker
   # buildx imagetools create" only references already-pushed manifests.
   assemble-manifests:
     if: inputs.assemble_manifests == 'true' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/release-') || startsWith(github.ref, 'refs/tags/'))
@@ -218,14 +212,19 @@ jobs:
         username: ${{ secrets.DOCKERHUB_USERNAME }}
         password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-    - name: Assemble and push multi-arch manifests
+    - name: Assemble and verify multi-arch manifests
       env:
         INPUT_VERSION: ${{ inputs.version }}
         DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        PROMOTE_STABLE: ${{ github.event_name == 'push' }}
       run: |
         set -euo pipefail
 
         VERSION="${INPUT_VERSION#v}"
+        if [[ "$GITHUB_REF" != "refs/tags/$VERSION" && "$GITHUB_REF" != "refs/tags/v$VERSION" ]]; then
+          echo 'Dispatch assembly from the matching tag ref' >&2
+          exit 1
+        fi
         # Whole-value match: grep would compare line by line and pass a
         # multi-line value, which would later expand into several tag
         # arguments.
@@ -234,76 +233,45 @@ jobs:
           exit 1
         fi
 
-        assemble() {
-          local repo="$1" tag="$2"
-          local amd64_ready=0
-          # Pre-flight: confirm every source manifest before mutating
-          # anything, so a missing image fails the job here instead of
-          # leaving this tag half-assembled (part of the per-arch tags
-          # created, the base tag already repointed).
-          docker buildx imagetools inspect "$repo:$tag-amd64" >/dev/null 2>&1 && amd64_ready=1
-          if [ "$amd64_ready" -eq 0 ] && ! docker buildx imagetools inspect "$repo:$tag" >/dev/null 2>&1; then
-            echo "neither $repo:$tag-amd64 nor $repo:$tag found; push the amd64 images first" >&2
-            exit 1
+        digest() {
+          local ref="$1" value
+          value=$(docker buildx imagetools inspect "$ref" | awk '$1 == "Digest:" && !seen++ { print $2 }') || return 1
+          if ! [[ "$value" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Cannot resolve manifest digest for $ref" >&2
+            return 1
           fi
-          if ! docker buildx imagetools inspect "$repo:$tag-arm64" >/dev/null 2>&1; then
-            echo "$repo:$tag-arm64 not found; push the arm64 images first" >&2
-            exit 1
-          fi
-          # Snapshot the existing (historically amd64-only) manifest under an
-          # explicit arch tag, unless it's already there (idempotent re-runs).
-          if [ "$amd64_ready" -eq 0 ]; then
-            docker buildx imagetools create -t "$repo:$tag-amd64" "$repo:$tag"
-          fi
-          # Provenance: the two sources were pushed by independent dispatches
-          # and can originate from different commits. Full cross-arch
-          # integrity needs image-level attestation; until then, log both
-          # digests so the pairing is auditable after the fact.
-          echo "amd64 digest of $repo:$tag-amd64:"
-          docker buildx imagetools inspect "$repo:$tag-amd64" | grep '^Digest:'
-          echo "arm64 digest of $repo:$tag-arm64:"
-          docker buildx imagetools inspect "$repo:$tag-arm64" | grep '^Digest:'
-          docker buildx imagetools create -t "$repo:$tag" "$repo:$tag-amd64" "$repo:$tag-arm64"
+          printf '%s\n' "$value"
         }
 
         # Only the app images are maintained on Docker Hub (build.py's
         # push_instances pushes these six); the builder/runner-base images
         # stay local to the CI runner, so there is nothing to assemble for
         # them.
+        declare -a promotions=()
         for repo in "$DOCKERHUB_USERNAME/node-daemon" \
                     "$DOCKERHUB_USERNAME/api-blockchain-scanner-daemon" \
                     "$DOCKERHUB_USERNAME/api-web-server" \
                     "$DOCKERHUB_USERNAME/wallet-cli" \
                     "$DOCKERHUB_USERNAME/wallet-rpc-daemon" \
                     "$DOCKERHUB_USERNAME/dns-server"; do
-          for tag in "$VERSION" "v$VERSION" latest; do
-            assemble "$repo" "$tag"
-          done
-        done
-
-    - name: Verify manifests
-      env:
-        INPUT_VERSION: ${{ inputs.version }}
-        DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-      run: |
-        VERSION="${INPUT_VERSION#v}"
-        for repo in node-daemon api-blockchain-scanner-daemon api-web-server wallet-cli wallet-rpc-daemon dns-server; do
-          echo "=== $DOCKERHUB_USERNAME/$repo:v$VERSION ==="
-          # A missing manifest must fail the job: reporting success here would
-          # defeat the purpose of the check.
-          if ! output="$(docker buildx imagetools inspect "$DOCKERHUB_USERNAME/$repo:v$VERSION")"; then
-            echo "manifest for $DOCKERHUB_USERNAME/$repo:v$VERSION is missing" >&2
-            exit 1
-          fi
-          echo "$output" | grep -E '^Name:|Platform:'
-          # Both architectures must be present in the manifest list; a stale
-          # single-arch tag must fail the job instead of shipping silently.
+          amd64="$repo@$(digest "$repo:$VERSION-amd64")"
+          arm64="$repo@$(digest "$repo:$VERSION-arm64")"
+          docker buildx imagetools create -t "$repo:$VERSION" -t "$repo:v$VERSION" "$amd64" "$arm64"
+          manifest="$repo@$(digest "$repo:$VERSION")"
+          output=$(docker buildx imagetools inspect "$manifest")
           for platform in linux/amd64 linux/arm64; do
-            # imagetools output is tabwriter-aligned ("Platform:    linux/amd64"),
-            # so tolerate any run of whitespace after the colon.
-            if ! grep -Eq "Platform:[[:space:]]+$platform" <<<"$output"; then
-              echo "manifest for $DOCKERHUB_USERNAME/$repo:v$VERSION lacks $platform" >&2
+            if ! grep -Eq "Platform:[[:space:]]+$platform(/[^[:space:]]+)?[[:space:]]*$" <<<"$output"; then
+              echo "manifest for $repo:$VERSION lacks $platform" >&2
               exit 1
             fi
           done
+          promotions+=("$repo:latest-amd64" "$amd64" "$repo:latest-arm64" "$arm64" "$repo:latest" "$manifest")
         done
+
+        # A repair dispatch can restore versioned images without promoting an
+        # older release. Promote only after every image passes verification.
+        if [[ "$PROMOTE_STABLE" == true && "$VERSION" != *-* ]]; then
+          for ((i = 0; i < ${#promotions[@]}; i += 2)); do
+            docker buildx imagetools create -t "${promotions[i]}" "${promotions[i + 1]}"
+          done
+        fi

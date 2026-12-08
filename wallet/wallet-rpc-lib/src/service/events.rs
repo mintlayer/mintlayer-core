@@ -19,7 +19,7 @@ use common::{
 };
 use crypto::key::hdkd::u31::U31;
 use logging::log;
-use tokio::sync::mpsc;
+use tokio::sync::broadcast;
 use wallet_types::wallet_tx::{self, BlockData};
 
 /// Events that can be emitted.
@@ -98,20 +98,24 @@ impl From<wallet_tx::TxState> for TxState {
 
 #[derive(Clone)]
 pub struct WalletServiceEvents {
-    sender: mpsc::UnboundedSender<Event>,
+    sender: broadcast::Sender<Event>,
 }
 
 impl WalletServiceEvents {
-    pub fn new() -> (Self, mpsc::UnboundedReceiver<Event>) {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        (Self { sender }, receiver)
+    pub fn new() -> Self {
+        Self {
+            sender: broadcast::Sender::new(1024),
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.sender.subscribe()
     }
 
     fn emit(&self, event: Event) {
         log::trace!("Emitting event {event:?}");
-        if let Err(err) = self.sender.send(event) {
-            log::warn!("Events channel closed unexpectedly: {err}");
-        }
+        // No receivers is normal when no client requested wallet events.
+        let _ = self.sender.send(event);
     }
 }
 

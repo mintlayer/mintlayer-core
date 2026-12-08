@@ -6,63 +6,82 @@ on:
     # SemVer-shaped tags (including optional v-prefix and prerelease suffix);
     # the workflow validates the full version before publishing.
     tags:
-      - '*[0-9].[0-9].[0-9]*'
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+      - '[0-9]+.[0-9]+.[0-9]+*'
 
 permissions:
   contents: write
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.get_version.outputs.VERSION }}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      with:
+        persist-credentials: false
+
+    - name: Validate release tag and Cargo versions
+      id: get_version
+      run: |
+        python3 - <<'PY'
+        import os
+        import re
+        import tomllib
+        from pathlib import Path
+
+        ref = os.environ['GITHUB_REF']
+        pattern = r'refs/tags/v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:[0-9A-Za-z-]+\.)*[0-9A-Za-z-]+))?'
+        match = re.fullmatch(pattern, ref)
+        if not match:
+            raise SystemExit(f'Invalid release tag: {ref!r}')
+        major, minor, patch, prerelease = match.groups()
+        if any(int(n) > limit for n, limit in zip((major, minor, patch), (255, 255, 65535))):
+            raise SystemExit('Release version does not fit the P2P wire version')
+        if prerelease and any(p.isdigit() and len(p) > 1 and p.startswith('0') for p in prerelease.split('.')):
+            raise SystemExit('Numeric prerelease identifiers cannot have leading zeros')
+        version = ref.removeprefix('refs/tags/').removeprefix('v')
+        manifest = tomllib.loads(Path('Cargo.toml').read_text())
+        if any(v != version for v in (manifest['package']['version'], manifest['workspace']['package']['version'])):
+            raise SystemExit(f'Tag version {version} does not match both Cargo manifest versions')
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+            print(f'VERSION={version}', file=output)
+        PY
+
   build-macos:
+    needs: preflight
     uses: ./.github/workflows/release_macos.yml
     with:
       binary_list: api-blockchain-scanner-daemon,api-web-server,dns-server,node-daemon,wallet-address-generator,wallet-cli,wallet-rpc-daemon
-    secrets:
-      MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-      MACOS_CERTIFICATE_NAME: ${{ secrets.MACOS_CERTIFICATE_NAME }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
 
   build-linux:
+    needs: preflight
     uses: ./.github/workflows/release_linux.yml
     with:
       binary_list: api-blockchain-scanner-daemon,api-web-server,dns-server,node-daemon,wallet-address-generator,wallet-cli,wallet-rpc-daemon
 
   build-windows:
+    needs: preflight
     uses: ./.github/workflows/release_windows.yml
     with:
       binary_list: api-blockchain-scanner-daemon,api-web-server,dns-server,node-daemon,wallet-address-generator,wallet-cli,wallet-rpc-daemon
 
-  # Docker images still build only after the OS binaries built (a red OS
-  # build aborts before any image is pushed). The two per-arch builds run on
-  # native runners and serialize behind the release_docker.yml
-  # 'docker-release' concurrency group. Within one release run at most one
-  # job is ever pending in that group, so the legs of a single run cannot
-  # drop each other; across runs the one-pending-slot rule still applies
-  # (a newer pending run cancels an older pending one — see the build job
-  # in release_docker.yml), so an overlapping release or dispatch can
-  # cancel this run's queued arm64 leg, which then skips the assembly and
-  # leaves the release amd64-only (create-release does not wait for it);
-  # the docker-release-status job below then fails the run so the gap is
-  # visible instead of silent.
-  # The assembly then merges the two per-arch image
-  # sets into multi-arch manifest lists under the unsuffixed tags.
-  # create-release deliberately does NOT depend on the arm64 build or the
-  # assembly: if either fails, the OS binaries and the amd64 images are
-  # still released, and the arm64 half can be repaired afterwards by
-  # re-running the failed jobs of this run or by dispatching
-  # release_docker.yml (build with tag_suffix arm64, then assembly) from
-  # the tag ref.
+  # Keep architecture tags separate until both builds finish. Publish the
+  # GitHub release only after the versioned manifests have been assembled.
   build-docker-amd64:
     needs: [build-macos, build-linux, build-windows]
     uses: ./.github/workflows/release_docker.yml
+    with:
+      tag_suffix: amd64
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   build-docker-arm64:
-    needs: [build-macos, build-linux, build-windows]
+    needs: build-docker-amd64
     uses: ./.github/workflows/release_docker.yml
     with:
       platform: arm64
@@ -86,47 +105,11 @@ jobs:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   create-release:
-    needs: [build-macos, build-linux, build-windows, build-docker-amd64]
+    needs: [preflight, assemble-docker]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: startsWith(github.ref, 'refs/tags/')
     steps:
-    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-
-    - name: Extract version from tag
-      id: get_version
-      run: |
-        VERSION=${GITHUB_REF#refs/tags/}
-        VERSION=${VERSION#v}
-        # Validate the grammar up front, so a non-semver tag fails here with a clear
-        # message (the same grammar the Linux, Windows and macOS builders enforce).
-        if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "derived version '$VERSION' is not X.Y.Z[-suffix]; tag a semver release" >&2
-          exit 1
-        fi
-        echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
-
-    - name: Verify Cargo manifest version
-      env:
-        VERSION: ${{ steps.get_version.outputs.VERSION }}
-      run: |
-        python3 - <<'PY'
-        import os
-        import tomllib
-        from pathlib import Path
-
-        manifest = tomllib.loads(Path('Cargo.toml').read_text())
-        versions = {
-            'package.version': manifest['package']['version'],
-            'workspace.package.version': manifest['workspace']['package']['version'],
-        }
-        mismatches = {key: value for key, value in versions.items() if value != os.environ['VERSION']}
-        if mismatches:
-            print(f"Tag version {os.environ['VERSION']} does not match Cargo manifest: {mismatches}")
-            raise SystemExit(1)
-        print(f"Cargo package and workspace versions match release {os.environ['VERSION']}")
-        PY
-
     - name: Download Artifacts
       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
 
@@ -147,7 +130,7 @@ jobs:
     - name: Generate Release Body
       id: generate_body
       env:
-        VERSION: ${{ steps.get_version.outputs.VERSION }}
+        VERSION: ${{ needs.preflight.outputs.version }}
         HASHES: ${{ steps.generate_hashes.outputs.HASHES }}
       run: |
         echo "BODY<<EOF" >> $GITHUB_OUTPUT
@@ -171,39 +154,7 @@ jobs:
         allowUpdates: true
         artifacts: "Mintlayer*/*"
         artifactErrorsFailBuild: true
-        name: "Release ${{ steps.get_version.outputs.VERSION }}"
-        prerelease: ${{ contains(steps.get_version.outputs.VERSION, '-') }}
+        name: "Release ${{ needs.preflight.outputs.version }}"
+        prerelease: ${{ contains(needs.preflight.outputs.version, '-') }}
         body: ${{ steps.generate_body.outputs.BODY }}
         token: ${{ secrets.GITHUB_TOKEN }}
-
-  # Runs after everything else and fails the run when a published release
-  # lacks its multi-arch assembly (arm64 build failed/canceled — including a
-  # concurrency-dropped pending leg, where no job fails and the run would
-  # otherwise conclude 'cancelled' — or the assembly itself failed). The
-  # status job therefore runs always(); the script only alerts when the
-  # release actually shipped, so a deliberately canceled run still
-  # terminates quietly and a red run here means "repair the arm64 half",
-  # not "the release is missing".
-  docker-release-status:
-    needs: [create-release, build-docker-amd64, build-docker-arm64, assemble-docker]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    permissions: {}
-    timeout-minutes: 10
-    steps:
-      - name: Check multi-arch completeness
-        env:
-          RELEASE: ${{ needs.create-release.result }}
-          AMD64: ${{ needs.build-docker-amd64.result }}
-          ARM64: ${{ needs.build-docker-arm64.result }}
-          ASSEMBLY: ${{ needs.assemble-docker.result }}
-        run: |
-          if [[ "$ASSEMBLY" != 'success' ]]; then
-            echo "multi-arch manifest assembly incomplete (release=$RELEASE, amd64=$AMD64, arm64=$ARM64, assembly=$ASSEMBLY)" >&2
-            if [[ "$RELEASE" == 'success' ]]; then
-              echo "the release shipped amd64-only" >&2
-              echo "repair by re-running the failed jobs of this run, or by dispatching release_docker.yml (platform=arm64, tag_suffix=arm64, runner=ubuntu-24.04-arm, then assemble_manifests=true) from the tag ref" >&2
-              exit 1
-            fi
-            echo "the release itself did not ship; fix the earlier failed or skipped job first" >&2
-          fi

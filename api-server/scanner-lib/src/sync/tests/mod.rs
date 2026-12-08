@@ -124,7 +124,6 @@ impl LocalBlockchainState for MockLocalState {
         common_block_height: BlockHeight,
         blocks: Vec<Block>,
     ) -> Result<(), Self::Error> {
-        assert!(!blocks.is_empty());
         assert!(
             common_block_height <= self.get_block_height(),
             "Invalid common block height: {common_block_height}, max: {}",
@@ -235,6 +234,41 @@ fn run_sync(chain_config: Arc<ChainConfig>, node: MockRemoteNode, mut local_stat
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
+}
+
+#[rstest]
+#[trace]
+#[case(test_utils::random::Seed::from_entropy())]
+#[tokio::test]
+async fn sync_rolls_back_to_a_known_ancestor(#[case] seed: Seed) {
+    let mut rng = make_seedable_rng(seed);
+    let node = MockRemoteNode::new(&mut rng);
+    let chain_config = Arc::clone(node.tf.lock().unwrap().chainstate.get_chain_config());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut local = MockLocalState::new(&chain_config, tx);
+    create_chain(&node, &mut rng, 0, 2);
+    sync_once(&chain_config, &node, &mut local).await.unwrap();
+    let (height, tip) = local.best_block().await.unwrap();
+    {
+        let mut tf = node.tf.lock().unwrap();
+        let tip = tf.to_chain_block_id(&tip);
+        tf.chainstate.invalidate_block(&tip).unwrap();
+    }
+
+    let mut info = node.chainstate().await.unwrap();
+    info.is_initial_block_download = true;
+    assert!(matches!(
+        super::fetch_and_sync(info.clone(), tip, height, &chain_config, &node, &mut local).await,
+        Err(super::SyncError::NotEnoughBlockHeight)
+    ));
+    info.is_initial_block_download = false;
+    super::fetch_and_sync(info.clone(), tip, height, &chain_config, &node, &mut local)
+        .await
+        .unwrap();
+    assert_eq!(
+        local.best_block().await.unwrap(),
+        (info.best_block_height, info.best_block_id)
+    );
 }
 
 #[rstest]

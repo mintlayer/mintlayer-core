@@ -342,9 +342,16 @@ impl Builder {
             dns_seeds: chain_type.dns_seeds(),
             predefined_peer_addresses: chain_type.predefined_peer_addresses(),
             default_rpc_port: chain_type.default_rpc_port(),
-            software_version: env!("CARGO_PKG_VERSION")
-                .parse()
-                .expect("invalid CARGO_PKG_VERSION value"),
+            // The P2P version uses the numeric core; Cargo keeps the full release string.
+            software_version: concat!(
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                ".",
+                env!("CARGO_PKG_VERSION_MINOR"),
+                ".",
+                env!("CARGO_PKG_VERSION_PATCH"),
+            )
+            .parse()
+            .expect("invalid CARGO_PKG_VERSION value"),
             max_block_header_size: super::MAX_BLOCK_HEADER_SIZE,
             max_block_size_with_standard_txs: super::MAX_BLOCK_TXS_SIZE,
             max_block_size_with_smart_contracts: super::MAX_BLOCK_CONTRACTS_SIZE,

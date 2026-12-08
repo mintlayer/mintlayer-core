@@ -187,9 +187,13 @@ impl<'a, S: BlockchainStorage, V: TransactionVerificationStrategy> BlockInvalida
             "Disconnected {disconnected_count} main chain block(s) to invalidate block {block_id}"
         );
 
+        let activation_context = match is_explicit_invalidation {
+            IsExplicit::Yes => ChainActivationContext::InvalidationRecovery,
+            IsExplicit::No => ChainActivationContext::BlockProcessing,
+        };
         self.invalidate_stale_block(block_id, is_explicit_invalidation)?;
 
-        let dex_trades = self.find_and_activate_best_chain()?;
+        let dex_trades = self.find_and_activate_best_chain(activation_context)?;
 
         if dex_trades.is_none() {
             log::warn!("No better chain was found after invalidating block {block_id}");
@@ -205,6 +209,7 @@ impl<'a, S: BlockchainStorage, V: TransactionVerificationStrategy> BlockInvalida
     #[log_error]
     fn find_and_activate_best_chain(
         &mut self,
+        activation_context: ChainActivationContext,
     ) -> Result<Option<Vec<DexTradeInfo>>, BlockInvalidatorError> {
         let (min_chain_trust, best_chain_candidates) = {
             let chainstate_ref = self.chainstate.make_db_tx_ro()?;
@@ -230,14 +235,17 @@ impl<'a, S: BlockchainStorage, V: TransactionVerificationStrategy> BlockInvalida
                     let block_index =
                         get_existing_block_index(chainstate_ref, candidate.block_id())?;
                     let (reorg_occured, dex_trades) = chainstate_ref
-                        .activate_best_chain(
-                            &block_index,
-                            None,
-                            ChainActivationContext::InvalidationRecovery,
-                        )
+                        .activate_best_chain(&block_index, None, activation_context)
                         .map_err(ReorgDuringInvalidationError::ReorgError)?;
-                    assert!(reorg_occured);
-                    Ok(dex_trades)
+                    if !reorg_occured {
+                        return Ok(None);
+                    }
+                    chainstate_ref.update_min_height_with_allowed_reorg().map_err(|err| {
+                        ReorgDuringInvalidationError::OtherError(
+                            BlockInvalidatorError::GenericReorgError(Box::new(err)),
+                        )
+                    })?;
+                    Ok(Some(dex_trades))
                 },
                 |attempt_number| {
                     log::info!(
@@ -256,7 +264,8 @@ impl<'a, S: BlockchainStorage, V: TransactionVerificationStrategy> BlockInvalida
             );
 
             match result {
-                Ok(dex_trades) => return Ok(Some(dex_trades)),
+                Ok(Some(dex_trades)) => return Ok(Some(dex_trades)),
+                Ok(None) => best_chain_candidates.discard(&candidate),
                 Err(ReorgDuringInvalidationError::OtherDbError(err)) => {
                     return Err(BlockInvalidatorError::StorageError(err));
                 }
@@ -356,7 +365,7 @@ impl<'a, S: BlockchainStorage, V: TransactionVerificationStrategy> BlockInvalida
             },
         )?;
 
-        self.find_and_activate_best_chain()
+        self.find_and_activate_best_chain(ChainActivationContext::FailureFlagsReset)
     }
 }
 

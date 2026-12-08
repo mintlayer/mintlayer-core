@@ -31,7 +31,7 @@
 
 use std::num::NonZeroUsize;
 
-use chainstate_storage::BlockchainStorageWrite;
+use chainstate_storage::{BlockchainStorageRead, BlockchainStorageWrite};
 use chainstate_types::{BlockSeal, DuplicateSealEvidence, SealIndexEntry};
 use common::{
     chain::Block,
@@ -39,13 +39,36 @@ use common::{
 };
 use logging::log;
 
-use crate::{BlockError, config::ChainstateConfig};
+use crate::{BlockError, InitializationError, config::ChainstateConfig};
 
 /// The maximum number of blocks a single seal is indexed for.
 // The cap exists to bound the storage and processing costs of seal reuse. It is
 // deliberately conservative: honest blocks never share a seal, so the cap only
 // matters for deliberately reused seals.
 pub const MAX_BLOCKS_PER_SEAL: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+
+/// Verify all stored branches before enabling a gate that relies on complete history.
+/// A full index entry need not name every block with the same seal.
+pub fn check_seal_index_coverage(
+    db_tx: &impl BlockchainStorageRead,
+) -> Result<(), InitializationError> {
+    for block_id in db_tx.get_block_map_keys()? {
+        let header = db_tx
+            .get_block_header(&block_id)?
+            .ok_or(InitializationError::IncompleteSealIndex(block_id))?;
+        let Some(seal) = BlockSeal::from_consensus_data(header.consensus_data()) else {
+            continue;
+        };
+        let complete = db_tx.get_seal_index_entry(&seal)?.is_some_and(|entry| {
+            entry.blocks().len() >= MAX_BLOCKS_PER_SEAL.get()
+                || entry.blocks().iter().any(|(id, _)| *id == block_id)
+        });
+        if !complete {
+            return Err(InitializationError::IncompleteSealIndex(block_id));
+        }
+    }
+    Ok(())
+}
 
 /// Index the seal of the given block if seal duplication tracking is enabled in
 /// the given config.

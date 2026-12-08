@@ -112,15 +112,9 @@ if ! validate_version "$VERSION"; then
     exit 2
 fi
 
-# The deb version always carries an explicit Debian revision (e.g. 1.4.0-1,
-# 1.4.0-rc1-1): without it the package looks "native", which changes lintian's
-# changelog-name expectations and dpkg's upgrade ordering. A revision must
-# start with a digit, so a tag suffix like "1.4.0-rc1" gets "-1" appended too.
-DEB_VERSION="$VERSION"
-case "$DEB_VERSION" in
-    *-[0-9]*) ;;             # final dash-separated component is a real revision
-    *)  DEB_VERSION="${DEB_VERSION}-1" ;;
-esac
+# Keep an explicit Debian revision, and use Debian's prerelease separator
+# so the final release upgrades the prerelease (1.5.0~rc1-1 < 1.5.0-1).
+DEB_VERSION="${VERSION/-/\~}-1"
 
 DOC_DIR="$PKGDIR/usr/share/doc/$PKG_NAME"
 mkdir -p "$DOC_DIR"

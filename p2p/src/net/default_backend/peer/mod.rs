@@ -275,6 +275,9 @@ where
             .await?;
 
         let connected_at = Instant::now();
+        let acceptance_timeout =
+            tokio::time::sleep(*p2p_config.backend_config.peer_handshake_timeout);
+        tokio::pin!(acceptance_timeout);
 
         // The channel to the sync manager peer task (set when the peer is accepted)
         let mut sync_msg_senders_opt = None;
@@ -346,6 +349,10 @@ where
                 event = writer_event_receiver.recv() => {
                     connection_end = Some(handle_writer_event(event, &peer_event_sender).await);
                     break None;
+                }
+                () = &mut acceptance_timeout, if sync_msg_senders_opt.is_none() => {
+                    connection_end = Some(ConnectionEnd::local("timed out waiting for peer admission"));
+                    break Some(None);
                 }
                 event = socket_reader.recv(), if sync_msg_senders_opt.is_some() => match event {
                     Ok(message) => {

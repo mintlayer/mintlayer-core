@@ -190,6 +190,8 @@ impl PartiallySignedTransactionV1 {
                     }
                 }
                 TxInput::OrderAccountCommand(command) => {
+                    ensure_no_utxo(input_index, input_utxo)?;
+
                     match command {
                         OrderAccountCommand::FillOrder(id, _)
                         | OrderAccountCommand::ConcludeOrder(id) => ensure_order_info_present(id)?,

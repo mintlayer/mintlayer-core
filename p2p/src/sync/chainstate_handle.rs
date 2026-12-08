@@ -49,6 +49,13 @@ impl ChainstateHandle {
         self.handle.call(move |cs| func(cs)).await?
     }
 
+    pub async fn call_cancellable<R: Send + 'static>(
+        &self,
+        func: impl FnOnce(&dyn ChainstateInterface) -> crate::Result<R> + Send + 'static,
+    ) -> crate::Result<R> {
+        self.handle.call_cancellable(move |cs| func(cs)).await?
+    }
+
     pub async fn is_initial_block_download(&self) -> crate::Result<bool> {
         // Note: is_initial_block_download can only go from true to false.
         if !self.is_initial_block_download.load() {

@@ -107,6 +107,8 @@ pub enum PeerError {
     /// about an impending disconnection.
     #[error("The peer is going to disconnect us")]
     PeerWillDisconnect,
+    #[error("Local outgoing message queue is at its byte budget")]
+    LocalEgressQueueFull,
 }
 
 // TODO: this error type doesn't make much sense since most of its contents have been moved
