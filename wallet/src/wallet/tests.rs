@@ -488,6 +488,70 @@ async fn wallet_creation_in_memory() {
 }
 
 #[rstest]
+#[case(CURRENT_WALLET_VERSION, WalletControllerMode::Cold)]
+#[case(WALLET_VERSION_V6, WalletControllerMode::Hot)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn wrong_genesis_wallet_is_not_modified(
+    #[case] storage_version: u32,
+    #[case] controller_mode: WalletControllerMode,
+) {
+    let mut rng = make_seedable_rng(Seed::from_entropy());
+    let chain_config = Arc::new(create_regtest());
+    let wrong_chain_config = Arc::new(
+        Builder::new(ChainType::Regtest)
+            .genesis_custom(Genesis::new(
+                "another regtest genesis".to_owned(),
+                chain_config.genesis_block().timestamp(),
+                vec![],
+            ))
+            .build(),
+    );
+    assert_ne!(
+        chain_config.genesis_block_id(),
+        wrong_chain_config.genesis_block_id()
+    );
+
+    let db_name = random_ascii_alphanumeric_string(&mut rng, 10..20);
+    let mut wallet =
+        create_wallet_with_mnemonic_and_named_db(chain_config.clone(), MNEMONIC, &db_name).await;
+    let _ = create_block(
+        &chain_config,
+        &mut wallet,
+        vec![],
+        Amount::from_atoms(100),
+        0,
+    )
+    .await;
+
+    let mut db = wallet.db;
+    let mut db_tx = db.transaction_rw(None).unwrap();
+    db_tx.set_storage_version(storage_version).unwrap();
+    db_tx.commit().unwrap();
+    // Keep the named in-memory database alive after load_wallet drops its connection.
+    let observer = create_named_in_memory_store(&db_name);
+    let before = observer.dump_raw().unwrap();
+
+    let result = Wallet::load_wallet(
+        Arc::clone(&wrong_chain_config),
+        Default::default(),
+        db,
+        None,
+        |_| Ok(()),
+        controller_mode,
+        true,
+        async |db_tx| SoftwareSignerProvider::load_from_database(wrong_chain_config, &db_tx),
+    )
+    .await;
+
+    assert!(matches!(result, Err(WalletError::DifferentChainType)));
+    let after = observer.dump_raw().unwrap();
+    assert!(
+        before == after,
+        "wrong-chain open modified the wallet database"
+    );
+}
+
+#[rstest]
 #[trace]
 #[case(Seed::from_entropy())]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

@@ -683,12 +683,18 @@ where
         controller_mode: WalletControllerMode,
         signer_provider: F2,
     ) -> WalletResult<P> {
-        let version = db.transaction_ro()?.get_storage_version()?;
+        let db_tx = db.transaction_ro()?;
+        let version = db_tx.get_storage_version()?;
         ensure!(
             version != WALLET_VERSION_UNINITIALIZED,
             WalletError::WalletNotInitialized
         );
-        let mut signer_provider = signer_provider(db.transaction_ro()?).await?;
+        // Version 1 did not store a chain identity. Check all later supported versions
+        // before any migration or wallet-type conversion can modify the database.
+        if (WALLET_VERSION_V2..=CURRENT_WALLET_VERSION).contains(&version) {
+            Self::validate_chain_info(&chain_config, &db_tx)?;
+        }
+        let mut signer_provider = signer_provider(db_tx).await?;
 
         loop {
             let version = db.transaction_ro()?.get_storage_version()?;
@@ -733,14 +739,19 @@ where
     fn validate_chain_info(
         chain_config: &ChainConfig,
         db_tx: &impl WalletStorageReadLocked,
-        controller_mode: WalletControllerMode,
     ) -> WalletResult<()> {
         let chain_info = db_tx.get_chain_info()?;
         ensure!(
             chain_info.is_same(chain_config),
             WalletError::DifferentChainType
         );
+        Ok(())
+    }
 
+    fn validate_wallet_type(
+        db_tx: &impl WalletStorageReadLocked,
+        controller_mode: WalletControllerMode,
+    ) -> WalletResult<()> {
         let this_wallet_type = db_tx.get_wallet_type()?;
         ensure!(
             this_wallet_type.is_compatible(controller_mode),
@@ -987,7 +998,7 @@ where
         // Some unit tests expect that loading the wallet does not change the DB.
         let db_tx = db.transaction_ro()?;
 
-        Self::validate_chain_info(chain_config.as_ref(), &db_tx, controller_mode)?;
+        Self::validate_wallet_type(&db_tx, controller_mode)?;
 
         let accounts_info = db_tx.get_accounts_info()?;
 
