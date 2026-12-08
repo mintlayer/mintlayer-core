@@ -85,37 +85,35 @@ fn rate_limit_response() -> Response<HttpBody> {
 
 /// The token bucket shared by all the requests of one RPC server.
 ///
-/// Tokens are tracked in fixed-point milli-tokens (1 token = 1000 units) so the refill
-/// arithmetic stays in integers: the production lint set rejects floating-point
-/// arithmetic, and the refill over sub-second intervals is exact enough at this
-/// resolution.
+/// Tokens are tracked in billionths, so each elapsed nanosecond adds exactly
+/// `refill_per_sec` units. Frequent requests do not discard fractional refills.
 #[derive(Debug)]
 struct TokenBucket {
     state: Mutex<BucketState>,
-    capacity_milli: u64,
-    refill_per_sec_milli: u64,
+    capacity_units: u64,
+    refill_per_sec: u64,
 }
 
 #[derive(Debug)]
 struct BucketState {
-    /// The milli-tokens the bucket can still serve immediately (1000 = one request).
-    tokens_milli: u64,
+    /// The remaining budget in billionths of a token.
+    available_units: u64,
     /// The time of the last refill; refilling happens lazily on every take.
     last_refill: Instant,
 }
 
 /// One request costs one token.
-const TOKEN_MILLI: u64 = 1000;
+const UNITS_PER_TOKEN: u64 = 1_000_000_000;
 
 impl TokenBucket {
     fn new(capacity: u32, refill_per_sec: u32) -> Self {
         Self {
             state: Mutex::new(BucketState {
-                tokens_milli: u64::from(capacity) * TOKEN_MILLI,
+                available_units: u64::from(capacity) * UNITS_PER_TOKEN,
                 last_refill: Instant::now(),
             }),
-            capacity_milli: u64::from(capacity) * TOKEN_MILLI,
-            refill_per_sec_milli: u64::from(refill_per_sec) * TOKEN_MILLI,
+            capacity_units: u64::from(capacity) * UNITS_PER_TOKEN,
+            refill_per_sec: u64::from(refill_per_sec),
         }
     }
 
@@ -123,23 +121,22 @@ impl TokenBucket {
     /// take. Returns `false` while the bucket cannot cover the whole count, i.e. while the
     /// request rate has exhausted the burst and outpaces the refill.
     fn try_take_n(&self, count: usize) -> bool {
-        let cost_milli = u64::try_from(count).unwrap_or(u64::MAX).saturating_mul(TOKEN_MILLI);
+        self.try_take_n_with_clock(count, Instant::now)
+    }
+
+    fn try_take_n_with_clock(&self, count: usize, now: impl FnOnce() -> Instant) -> bool {
+        let cost = u64::try_from(count).unwrap_or(u64::MAX).saturating_mul(UNITS_PER_TOKEN);
         let mut state = self.lock();
-        // Note: `Instant::now()` is monotonic, so the elapsed time is never negative and
-        // the token count can only grow up to the capacity.
-        let now = Instant::now();
-        let elapsed_milli =
-            u64::try_from(now.duration_since(state.last_refill).as_millis()).unwrap_or(u64::MAX);
-        let refill_milli = elapsed_milli.saturating_mul(self.refill_per_sec_milli) / 1000;
-        state.tokens_milli =
-            state.tokens_milli.saturating_add(refill_milli).min(self.capacity_milli);
-        // Retain the unapplied sub-millisecond interval between requests.
-        state.last_refill = now
-            - std::time::Duration::from_nanos(u64::from(
-                now.duration_since(state.last_refill).subsec_nanos() % 1_000_000,
-            ));
-        if state.tokens_milli >= cost_milli {
-            state.tokens_milli -= cost_milli;
+        // Sample the monotonic clock under the lock so concurrent requests cannot reorder it.
+        let now = now();
+        let elapsed_nanos =
+            u64::try_from(now.duration_since(state.last_refill).as_nanos()).unwrap_or(u64::MAX);
+        let refill = elapsed_nanos.saturating_mul(self.refill_per_sec);
+        state.available_units =
+            state.available_units.saturating_add(refill).min(self.capacity_units);
+        state.last_refill = now;
+        if state.available_units >= cost {
+            state.available_units -= cost;
             true
         } else {
             false
@@ -398,6 +395,19 @@ mod tests {
             assert!(bucket.try_take());
         }
         assert!(!bucket.try_take());
+    }
+
+    #[test]
+    fn frequent_requests_do_not_discard_fractional_refill() {
+        let bucket = TokenBucket::new(1, 1000);
+        let start = Instant::now();
+        assert!(bucket.try_take_n_with_clock(1, || start));
+
+        assert!(!bucket.try_take_n_with_clock(1, || start + Duration::from_micros(300)));
+        assert!(!bucket.try_take_n_with_clock(1, || start + Duration::from_micros(600)));
+        assert!(!bucket.try_take_n_with_clock(1, || start + Duration::from_micros(900)));
+        assert!(bucket.try_take_n_with_clock(1, || start + Duration::from_millis(1)));
+        assert!(!bucket.try_take_n_with_clock(1, || start + Duration::from_millis(1)));
     }
 
     #[tokio::test]
