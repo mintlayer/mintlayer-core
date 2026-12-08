@@ -9,7 +9,7 @@ Exceptions are the API server and WASM bindings, which have their own changelogs
 
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [1.5.0] - 2026-11-28
+## [1.5.0]
 
 ### Added
   - Node:
@@ -94,16 +94,21 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
     - the mainnet activation height of the consensus tightening rules (kernel
       utxo and PoS data pool id mismatch, zero-amount token transfers, and
       invalid characters in `ChangeTokenMetadataUri` URIs) is scheduled at
-      block height 806,500 (activating in early March 2027, with lead time for operators;
-      testnet activated the same rules at height 787,640).
-    - the testnet is reset as the Babbage epoch: a fresh genesis (named after
-      Charles Babbage, continuing from the Lovelace testnet), new network
-      magic bytes, and every consensus and chainstate upgrade -- including the
-      tightening rules -- active from the first block. The initial supply is
-      40 trillion TML, sized so that faucet airdrops of one minimum stake
-      pledge (40,000 TML) per tester cannot crowd out the supply. Testnet
-      operators must resynchronize from scratch; old testnet data,
-      checkpoints and bootstrap files do not apply.
+      block height 806,500. Early March 2027 is an estimate; activation is
+      determined by block height, not the calendar.
+    - mainnet checkpoints are extended through height 744,000.
+    - Babbage replaces the Lovelace testnet with a new genesis and network magic.
+      All consensus and chainstate upgrades, including the tightening rules, are
+      active from the first block. Lovelace activated the tightening rules at
+      height 787,640; that height does not apply to Babbage. The initial supply is
+      40 trillion TML and the minimum staking pledge is 40,000 TML. Start Babbage
+      with a fresh testnet data directory. If you point the new node at a Lovelace
+      data directory, it replaces the incompatible chainstate database. Keep a
+      separate backup if you need the old chain data. Lovelace checkpoints and
+      bootstrap files are not compatible. Keep your Lovelace wallet file and use
+      a separate wallet file for Babbage. Lovelace balances and transaction
+      history do not carry over, and forcing a wallet-type conversion does not
+      migrate a wallet between chains. The reset does not affect mainnet.
 
   - Storage:
     - the internal storage iteration APIs (`prefix_iter`, `greater_equal_iter`) now
@@ -148,11 +153,11 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 
   - Node:
-    - `node-daemon` and `node-gui`: the "reckless" mode of the chainstate database is now
-      enabled by default during the initial block download or bootstrapping, which
-      significantly increases its speed at the cost of a potential db corruption if the
-      system crashes in the meantime; the node automatically switches back to the normal
-      mode of operation when the download/bootstrapping finishes.
+    - `node-daemon` enables "reckless" chainstate database mode by default during
+      initial block download or bootstrapping. The node skips database syncs to
+      speed up import and restores normal operation when import finishes. It
+      warns at startup because a crash during import can corrupt the database.
+      Pass `--enable-db-reckless-mode-in-ibd false` to opt out.
     - the timestamp search request parameters are now capped: besides the height range
       length and `seconds_to_check_for_height` caps, the distance from the chain tip to
       the requested range is capped as well, because collecting the search data rewinds
@@ -162,13 +167,9 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
       the node.
     - the `TimestampSearchData` structure returned by
       `blockprod_collect_timestamp_search_data_e2e` now carries the block height of
-      every entry and has a new encoding: a node and a wallet built from different sides
-      of this change fail to decode each other's search data with an opaque decode
-      error.
-      mode of operation when the download/bootstrapping finishes. The node now logs a
-      startup warning when the mode is enabled (by default or explicitly), documenting
-      the risk: the db stays unsynced for the whole duration of the download, so a slow
-      or attacker-delayed sync extends the window in which a crash can corrupt the db.
+      every entry and uses a new encoding. Upgrade the node and wallet together
+      if you use timestamp search; versions on different sides of the encoding
+      change cannot exchange search data.
     - p2p: the data served in response to block and header requests is metered per peer:
       requests beyond the serving budget are served once the budget refills (throttled,
       not punished), and only a request that exceeds the whole budget bucket is refused

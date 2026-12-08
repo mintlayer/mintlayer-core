@@ -6,6 +6,12 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+## [1.5.0]
+
+### Changed
+- Testnet now targets Babbage. The exported API is unchanged, but Lovelace
+  chain data is not compatible with Babbage.
+
 ## [1.4.1]
 
 ### Added

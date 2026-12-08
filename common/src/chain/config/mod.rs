@@ -854,8 +854,8 @@ fn create_testnet_genesis() -> Genesis {
     // public key is also the staking and decommission key of the initial pool.
 
     let genesis_mint_destination = Destination::PublicKeyHash(PublicKeyHash::from([
-        0x0d, 0x01, 0x3d, 0xf6, 0x2d, 0x6f, 0xda, 0x17, 0x38, 0x4c, 0x27, 0x14, 0xac, 0x65, 0x87,
-        0xcd, 0x33, 0x25, 0x75, 0x9c,
+        0xe7, 0xb4, 0x4e, 0x13, 0x56, 0x39, 0x1a, 0x2a, 0x8f, 0x1e, 0x05, 0x1c, 0x2f, 0x54, 0xd8,
+        0x6a, 0x9d, 0xbc, 0xeb, 0x86,
     ]));
 
     let mint_output = TxOutput::Transfer(
@@ -864,12 +864,12 @@ fn create_testnet_genesis() -> Genesis {
     );
 
     let staker_pub_key = decode_hex::<PublicKey>(
-        "0003727094d1a790ac49b0753fe6f7e2caccf9c0040ba9ef30309b25f8be59b61dec",
+        "0002e7a623c888f0a21b34d634bb30175beae823d90446112c04bcd5d63000e50d97",
     );
 
     let decommission_pub_key = staker_pub_key.clone();
     let vrf_pub_key = decode_hex::<VRFPublicKey>(
-        "009871371534ff208d3bde9f30c2ca641b6e1b45a995a0d35775dec99ca3fb0c65",
+        "0088056c554326a225809d6529911b9cc50baa69923bb938d04fa67f141b7e9b41",
     );
 
     let initial_pool = TxOutput::CreateStakePool(
@@ -1026,6 +1026,43 @@ mod tests {
 
         assert_eq!(2, config.consensus_upgrades.len());
         assert_eq!(config.chain_type(), &ChainType::Testnet);
+    }
+
+    #[test]
+    fn testnet_genesis_keys_and_outputs() {
+        let config = create_testnet();
+        let [
+            TxOutput::Transfer(OutputValue::Coin(mint_amount), mint_destination),
+            TxOutput::CreateStakePool(pool_id, pool),
+        ] = config.genesis_block().utxos()
+        else {
+            panic!("expected the Babbage mint and initial stake pool outputs");
+        };
+        let expected_mint: Destination =
+            crate::address::decode_address(&config, "tmt1q8nmgnsn2cu35250rcz3ct65mp4fm08tsc5k42y3")
+                .unwrap();
+        assert_eq!(mint_destination, &expected_mint);
+        assert_eq!(
+            *mint_amount,
+            Amount::from_atoms(39_999_999_960_000 * CoinUnit::ATOMS_PER_COIN)
+        );
+        assert_eq!(*pool_id, crate::chain::PoolId::new(H256::zero()));
+        assert_eq!(pool.pledge(), MIN_STAKE_POOL_PLEDGE);
+        let Destination::PublicKey(staker_pub_key) = pool.staker() else {
+            panic!("the genesis pool must have a public staking key");
+        };
+        assert_eq!(pool.decommission_key(), pool.staker());
+        assert_eq!(
+            *mint_destination,
+            Destination::PublicKeyHash(PublicKeyHash::from(staker_pub_key))
+        );
+        let expected_vrf: VRFPublicKey = crate::address::decode_address(
+            &config,
+            "tvrfpk1qzyq2mz4gvn2yfvqn4jjnygmnnzsh2nfjgamjwxsf7n879qm06d5zkewhht",
+        )
+        .unwrap();
+        assert_eq!(pool.vrf_public_key(), &expected_vrf);
+        assert_eq!(config.height_checkpoints().checkpoints_map().len(), 1);
     }
 
     #[test]
