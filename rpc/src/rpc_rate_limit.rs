@@ -399,15 +399,16 @@ mod tests {
 
     #[test]
     fn frequent_requests_do_not_discard_fractional_refill() {
-        let bucket = TokenBucket::new(1, 1000);
+        let bucket = TokenBucket::new(1, 1200);
         let start = Instant::now();
         assert!(bucket.try_take_n_with_clock(1, || start));
 
         assert!(!bucket.try_take_n_with_clock(1, || start + Duration::from_micros(300)));
         assert!(!bucket.try_take_n_with_clock(1, || start + Duration::from_micros(600)));
-        assert!(!bucket.try_take_n_with_clock(1, || start + Duration::from_micros(900)));
-        assert!(bucket.try_take_n_with_clock(1, || start + Duration::from_millis(1)));
-        assert!(!bucket.try_take_n_with_clock(1, || start + Duration::from_millis(1)));
+        assert!(!bucket.try_take_n_with_clock(1, || start + Duration::from_nanos(833_333)));
+        let first_refill = start + Duration::from_nanos(833_334);
+        assert!(bucket.try_take_n_with_clock(1, || first_refill));
+        assert!(!bucket.try_take_n_with_clock(1, || first_refill));
     }
 
     #[tokio::test]
