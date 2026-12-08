@@ -560,7 +560,7 @@ pub enum WalletGroupSubCommand {
         #[command(subcommand)]
         wallet: CreateWalletSubCommand,
     },
-    /// Recover a wallet. This will create a new wallet file and scan the blockchain for
+    /// Recover a wallet into a new file. In hot mode, scan the blockchain for
     /// associated transactions.
     Recover {
         #[command(subcommand)]
@@ -1739,21 +1739,21 @@ pub enum WalletCommand {
         command: WizardGroupSubCommand,
     },
 
-    /// Wallet management commands (create, recover, open, close).
+    /// Wallet management commands.
     #[clap(name = "wallet")]
     Wallet {
         #[command(subcommand)]
         command: WalletGroupSubCommand,
     },
 
-    /// Account commands (create, rename, select, utxos, balance, show-xpub).
+    /// Account commands.
     #[clap(name = "account")]
     Account {
         #[command(subcommand)]
         command: AccountGroupSubCommand,
     },
 
-    /// Address commands (new, list, qr, reveal-public-key, sweep, standalone).
+    /// Address commands.
     #[clap(name = "address")]
     Address {
         #[command(subcommand)]
@@ -1780,7 +1780,7 @@ pub enum WalletCommand {
         #[command(subcommand)]
         command: DataGroupSubCommand,
     },
-    /// Staking pool operations
+    /// Staking and VRF key commands.
     #[clap(name = "staking")]
     Staking {
         #[command(subcommand)]
@@ -2833,8 +2833,8 @@ pub fn nested_equivalent_available(repl: &Command, nested: &str) -> bool {
 
 /// The legacy flat spellings hidden from the listings in this grammar: a
 /// legacy-named root command is hidden only when its nested equivalent also
-/// parses there. In grammars where a flat spelling is the only form of a
-/// command (cold wallets have no nested groups), it stays visible.
+/// parses there. If a flat spelling is the only form of a command in the
+/// selected grammar, it stays visible.
 pub fn hidden_legacy_commands(repl: &Command) -> Vec<&str> {
     repl.get_subcommands()
         .filter_map(|sub| {
@@ -2877,8 +2877,8 @@ pub fn legacy_help_footer(repl: &Command) -> String {
 /// Render the legacy flat spellings with their nested equivalents as an
 /// aligned two-column listing. This is the body printed by the `legacy`
 /// command, the explicit way to see the old command formats. Only the pairs
-/// that parse against the given grammar are listed; in a cold-wallet grammar
-/// most flat spellings are primary commands, not legacy duplicates.
+/// that parse against the given grammar are listed, so the cold-wallet view
+/// does not advertise online operations.
 pub fn legacy_command_table(root: &Command) -> String {
     let pairs: Vec<(&str, &str)> = LEGACY_ALIASES
         .iter()
@@ -3078,6 +3078,60 @@ pub fn run_with_large_stack<T: Send + 'static>(task: impl FnOnce() -> T + Send +
         .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 
+/// Copy only the selected paths from the canonical command tree. Rebuild
+/// intermediate groups so unselected siblings can't be parsed or completed.
+fn select_nested_commands(source: &Command, paths: &[&str]) -> Vec<Command> {
+    source
+        .get_subcommands()
+        .filter_map(|child| {
+            let matching: Vec<_> = paths
+                .iter()
+                .filter_map(|path| {
+                    let (name, rest) = path.split_once(' ').unwrap_or((path, ""));
+                    (name == child.get_name()).then_some(rest)
+                })
+                .collect();
+            if matching.is_empty() {
+                return None;
+            }
+            if matching.contains(&"") {
+                // A selected operation may have subcommands for its wallet
+                // type, e.g. `wallet create software`, just like the flat form.
+                return Some(child.clone());
+            }
+            let selected = select_nested_commands(child, &matching);
+            if selected.is_empty() {
+                return None;
+            }
+            let mut group = Command::new(child.get_name().to_owned())
+                .subcommand_required(child.is_subcommand_required_set())
+                .arg_required_else_help(child.is_arg_required_else_help_set())
+                .subcommands(selected);
+            if let Some(about) = child.get_about() {
+                group = group.about(about.clone());
+            }
+            Some(group)
+        })
+        .collect()
+}
+
+fn augment_cold_nested_commands(cold: Command) -> Command {
+    // The cold flat commands define availability, including whether this CLI
+    // can manage wallet files. Use their known equivalents, not the full hot
+    // groups, so only operations already supported offline get nested paths.
+    let paths: Vec<_> = LEGACY_ALIASES
+        .iter()
+        .filter_map(|(legacy, nested)| {
+            cold.find_subcommand(legacy)?;
+            let (path, _) = nested.split_once(" --").unwrap_or((nested, ""));
+            let (root, _) = path.split_once(' ')?;
+            cold.find_subcommand(root).is_none().then_some(path)
+        })
+        .collect();
+    let canonical = WalletCommand::augment_subcommands(Command::new("repl"));
+    cold.subcommands(select_nested_commands(&canonical, &paths))
+}
+
 /// Build the REPL command tree on the calling thread.
 ///
 /// Prefer [`get_repl_command`], which runs this on a large-stack thread; call
@@ -3126,6 +3180,9 @@ pub fn build_repl_command(cold_wallet: bool, mutable_wallet: bool) -> Command {
     } else {
         repl_command
     };
+    if cold_wallet {
+        repl_command = augment_cold_nested_commands(repl_command);
+    }
 
     lazy_static::lazy_static! {
         static ref CUSTOM_RPC_TO_CLI_NAME_MAPPINGS: BTreeMap<&'static str, &'static str> =
@@ -3156,9 +3213,8 @@ pub fn build_repl_command(cold_wallet: bool, mutable_wallet: bool) -> Command {
     // method.
     // 4) Hide the legacy flat spellings from the listings while keeping them
     // runnable; the root help footer and the `legacy` command point at them.
-    // A flat spelling whose nested equivalent does not parse in this grammar
-    // is the only form of that command here (cold wallets have no nested
-    // groups), so it stays visible.
+    // A flat spelling whose nested equivalent does not parse here remains
+    // visible.
     let footer = legacy_help_footer(&repl_command);
     let hidden_legacy: Vec<String> =
         hidden_legacy_commands(&repl_command).into_iter().map(str::to_owned).collect();
@@ -4505,7 +4561,7 @@ mod tests {
             "Wallet management commands",
             "Account commands",
             "Address commands",
-            "Staking pool operations",
+            "Staking and VRF key commands",
             "Delegation operations",
             "Token operations",
             "Order operations",
@@ -4596,6 +4652,56 @@ mod tests {
         }
     }
 
+    #[rstest]
+    fn cold_nested_commands_preserve_offline_boundaries(#[values(false, true)] mutable: bool) {
+        let cold = grammar_with_large_stack(true, mutable);
+        let parse = |line| parse_input::<node_comm::node_traits::MockNodeInterface>(line, &cold);
+        for line in [
+            "wallet info",
+            "wallet encrypt --password-file password.txt",
+            "wallet unlock --password-file -",
+            "address new",
+            "address standalone list",
+            "account show-xpub",
+            "staking new-vrf-public-key",
+            "transaction sign 00",
+            "address-new",
+            "account-sign-raw-transaction 00",
+        ] {
+            assert!(
+                matches!(parse(line), Ok(Some(_))),
+                "cold CLI rejected `{line}`"
+            );
+        }
+        for line in [
+            "node version",
+            "account balance",
+            "address sweep destination",
+            "address standalone add destination",
+            "staking start",
+            "transaction inspect 00",
+        ] {
+            let Err(WalletCliCommandError::InvalidCommandInput(error)) = parse(line) else {
+                panic!("cold CLI must reject `{line}`");
+            };
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::InvalidSubcommand,
+                "`{line}`"
+            );
+        }
+        for line in [
+            "wallet create software /tmp/unused-wallet --store-seed-phrase=false",
+            "wallet open software /tmp/unused-wallet",
+            "wallet close",
+            "wallet-create software /tmp/unused-wallet --store-seed-phrase=false",
+            "wallet-open software /tmp/unused-wallet",
+            "wallet-close",
+        ] {
+            assert_eq!(matches!(parse(line), Ok(Some(_))), mutable, "`{line}`");
+        }
+    }
+
     #[test]
     fn legacy_table_lists_the_pairs_that_parse_in_the_grammar() {
         // The mutable grammar hides and lists every legacy pair.
@@ -4613,10 +4719,8 @@ mod tests {
             );
         }
 
-        // The cold grammars keep the flat spellings that are their only form
-        // of a command, so their tables list only the pairs that parse there.
-        // (true, true) is the cold grammar the shipped CLI builds; the
-        // management flats parse there but their nested forms do not.
+        // The cold grammars list only pairs supported offline. The shipped CLI
+        // uses (true, true), which also allows wallet-file management.
         for mutable in [false, true] {
             let cold = grammar_with_large_stack(true, mutable);
             let cold_table = legacy_command_table(&cold);
@@ -4628,11 +4732,8 @@ mod tests {
                     "the cold legacy table must not list `{absent}`: it does not parse there"
                 );
             }
-            assert!(
-                !cold_table.contains("wallet-create"),
-                "the cold legacy table must not list `wallet-create`: \
-                 its nested form does not parse there"
-            );
+            assert_eq!(cold_table.contains("wallet-create"), mutable);
+            assert!(cold_table.contains("address new"));
         }
     }
 
@@ -4648,27 +4749,29 @@ mod tests {
         let listing = commands_section(&output);
 
         // The nested spellings stay listed...
-        for category in ["challenge", "history"] {
+        for category in
+            ["account", "address", "challenge", "history", "staking", "transaction", "wallet"]
+        {
             assert!(
                 listing.contains(category),
                 "cold help is missing `{category}`\n{listing}"
             );
         }
         // Flat spellings with a nested equivalent in this grammar stay hidden.
-        for legacy in ["challenge-sign-plain", "history-print", "screen-clear"] {
+        for legacy in [
+            "address-new",
+            "challenge-sign-plain",
+            "history-print",
+            "screen-clear",
+            "staking-new-vrf-public-key",
+            "wallet-info",
+        ] {
             assert!(
                 !listing.contains(legacy),
                 "cold help must not list the legacy spelling `{legacy}`\n{listing}"
             );
         }
-        // Flat spellings without a nested equivalent here are the only form
-        // of those commands, so they stay listed.
-        for primary in ["wallet-info", "address-new", "staking-new-vrf-public-key"] {
-            assert!(
-                listing.contains(primary),
-                "cold help must keep the primary spelling `{primary}`\n{listing}"
-            );
-        }
+        assert!(listing.contains("version"));
     }
 
     #[test]

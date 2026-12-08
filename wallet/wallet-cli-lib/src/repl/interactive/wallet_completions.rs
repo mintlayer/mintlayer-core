@@ -324,13 +324,34 @@ fn resolve_level<'a>(root: &'a Command, tokens: &[&str]) -> Level<'a> {
     }
 }
 
+fn is_shell_separator(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n')
+}
+
 impl Completer for WalletCompletions {
     fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
-        let Some(prefix) = line.get(..pos) else {
+        let Some((prefix, suffix)) = line.split_at_checked(pos) else {
             return Vec::new();
         };
-        let ends_with_space = prefix.ends_with(char::is_whitespace);
-        let tokens: Vec<&str> = prefix.split_whitespace().collect();
+        // Whitespace is not a reliable replacement boundary when quoting or
+        // escaping is present. Don't replace text to the right of the cursor
+        // on such a line, or suggest options inside an unfinished argument.
+        if line.contains(['\'', '"', '\\'])
+            && (!suffix.is_empty() || shlex::split(prefix).is_none())
+        {
+            return Vec::new();
+        }
+        // Do not replace a comment marker or its text with a command. Match
+        // shlex's separators rather than treating Unicode whitespace as a
+        // token boundary.
+        if line.trim_start().starts_with('#')
+            || line.split(is_shell_separator).any(|token| token.starts_with('#'))
+        {
+            return Vec::new();
+        }
+        let ends_with_space = prefix.ends_with(is_shell_separator);
+        let tokens: Vec<&str> =
+            prefix.split(is_shell_separator).filter(|token| !token.is_empty()).collect();
         let (tokens, current): (Vec<&str>, &str) = if ends_with_space || tokens.is_empty() {
             (tokens, "")
         } else {
@@ -341,6 +362,11 @@ impl Completer for WalletCompletions {
         };
 
         let level = resolve_level(&self.root, &tokens);
+        let completing_flag_name = match current {
+            "" => suffix.starts_with("--"),
+            "-" => suffix.starts_with('-'),
+            _ => current.starts_with("--") && !current.contains('='),
+        };
         // A flag whose value is being typed after `=` completes that flag's
         // values instead of flag names.
         let inline_value_flag =
@@ -354,7 +380,7 @@ impl Completer for WalletCompletions {
             // (and reject it), so complete the flag's values instead of
             // offering flag names.
             value_candidates(Some(arg))
-        } else if current.starts_with("--") {
+        } else if completing_flag_name || current.starts_with("--") {
             flag_candidates(level.cmd, &level.taken_flags)
         } else {
             let mut candidates = subcommand_candidates(level.cmd);
@@ -425,7 +451,7 @@ impl Completer for WalletCompletions {
         candidates.sort_by(|lhs, rhs| lhs.value.cmp(&rhs.value));
 
         // For the inline `--flag=<typed>` form, match and replace only the
-        // typed part after `=`; otherwise match and replace the whole token.
+        // value after `=`. Otherwise match the current token or flag name.
         let (match_prefix, typed_len): (&str, usize) = if inline_value_flag.is_some() {
             let value_part = current.split_once('=').map_or("", |(_, value)| value);
             (value_part, value_part.len())
@@ -433,6 +459,11 @@ impl Completer for WalletCompletions {
             (current, current.len())
         };
         let start = pos.saturating_sub(typed_len);
+        // Replace through the end of the token, but leave following arguments
+        // (and the inline value when completing a flag name) intact.
+        let end = suffix
+            .find(|ch| is_shell_separator(ch) || (completing_flag_name && ch == '='))
+            .map_or(line.len(), |offset| pos + offset);
         candidates
             .into_iter()
             .filter(|candidate| candidate.value.starts_with(match_prefix))
@@ -440,7 +471,7 @@ impl Completer for WalletCompletions {
                 value: candidate.value,
                 description: candidate.description,
                 extra: None,
-                span: Span::new(start, pos),
+                span: Span::new(start, end),
                 append_whitespace: false,
                 style: None,
             })
@@ -480,6 +511,14 @@ impl Hinter for WalletHinter {
         use_ansi_coloring: bool,
         _cwd: &str,
     ) -> String {
+        // Reedline draws a hint after all the text, even when the cursor is
+        // before the end. A hint there duplicates or follows unrelated input.
+        if pos != line.len() {
+            self.current_hint.clear();
+            self.last_input = None;
+            return String::new();
+        }
+
         // The completion walk is pure, so repeat calls with the same input can
         // reuse the previous result instead of re-walking the grammar.
         if self
@@ -596,6 +635,98 @@ mod tests {
 
     fn values(suggestions: &[Suggestion]) -> Vec<&str> {
         suggestions.iter().map(|suggestion| suggestion.value.as_str()).collect()
+    }
+
+    #[test]
+    fn completion_replaces_the_whole_token_at_an_interior_cursor() {
+        let mut completer = completer();
+        let line = "group sttus full";
+        let suggestions = completer.complete(line, "group st".len());
+        assert_eq!(values(&suggestions), ["status"]);
+        let span = suggestions[0].span;
+        assert_eq!(&line[span.start..span.end], "sttus");
+        assert_eq!(&line[span.end..], " full");
+    }
+
+    #[test]
+    fn completion_preserves_shell_comments() {
+        let mut completer = completer();
+        assert!(completer.complete("#note info", 0).is_empty());
+        assert!(completer.complete("group #note full", "group ".len()).is_empty());
+    }
+
+    #[test]
+    fn completion_uses_shell_whitespace_boundaries() {
+        let mut completer = completer();
+        let line = "group st\u{a0}us full";
+        let suggestions = completer.complete(line, "group st".len());
+        assert_eq!(values(&suggestions), ["status"]);
+        let span = suggestions[0].span;
+        assert_eq!(&line[span.start..span.end], "st\u{a0}us");
+        assert_eq!(&line[span.end..], " full");
+    }
+
+    #[test]
+    fn long_option_starts_offer_flags_instead_of_subcommands() {
+        let mut completer = completer();
+        let line = "group --hel";
+        for prefix in ["group ", "group -"] {
+            assert_eq!(values(&completer.complete(line, prefix.len())), ["--help"]);
+        }
+    }
+
+    #[test]
+    fn completion_keeps_inline_flag_names_and_values_separate() {
+        let mut completer = completer();
+        let line = "broadcast --broadcast=yes";
+        for (prefix, replacement) in [
+            ("broadcast ", "--broadcast"),
+            ("broadcast -", "--broadcast"),
+            ("broadcast --bro", "--broadcast"),
+            ("broadcast --broadcast=y", "yes"),
+        ] {
+            let suggestions = completer.complete(line, prefix.len());
+            let suggestion = suggestions.iter().find(|s| s.value == replacement).unwrap();
+            assert_eq!(
+                &line[suggestion.span.start..suggestion.span.end],
+                replacement
+            );
+        }
+    }
+
+    #[test]
+    fn completion_does_not_touch_quoted_or_escaped_arguments() {
+        let grammar =
+            wallet_cli_commands::run_with_large_stack(move || build_repl_command(false, true));
+        let mut completer = WalletCompletions::new(grammar);
+        for (line, prefix) in [
+            (
+                r#"challenge sign "first x rest" addr"#,
+                r#"challenge sign "first "#,
+            ),
+            (
+                r#"wallet create software "demo --st-old""#,
+                r#"wallet create software "demo --st"#,
+            ),
+            (r"challenge sign first\ x addr", r"challenge sign first\ "),
+            (r#"challenge sign "first" addr"#, "challenge sign "),
+        ] {
+            assert!(line.starts_with(prefix));
+            assert!(
+                completer.complete(line, prefix.len()).is_empty(),
+                "`{line}`"
+            );
+        }
+    }
+
+    #[test]
+    fn hinter_clears_the_preview_while_editing_inside_the_line() {
+        let mut hinter = WalletHinter::new(completer());
+        let history = reedline::FileBackedHistory::default();
+        assert_eq!(hinter.handle("se", 2, &history, false, ""), "nd");
+        assert!(hinter.handle("send", 2, &history, false, "").is_empty());
+        assert!(hinter.complete_hint().is_empty());
+        assert_eq!(hinter.handle("se", 2, &history, false, ""), "nd");
     }
 
     #[test]
