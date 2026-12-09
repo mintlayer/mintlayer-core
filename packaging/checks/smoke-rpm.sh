@@ -41,9 +41,19 @@ grep -q "enable mintlayer-node@mainnet.service" \
     /usr/lib/systemd/system-preset/90-mintlayer.preset
 test -f /usr/lib/sysusers.d/mintlayer.conf
 test -f /usr/lib/udev/rules.d/51-mintlayer.rules
-test -f /etc/mintlayer/mainnet/node.env
-test -f /etc/mintlayer/testnet/node.env
-echo "  ok: preset/sysusers/udev/conffiles present"
+echo "  ok: preset/sysusers/udev present"
+
+echo "== private service environment files =="
+for chain in mainnet testnet; do
+    for env in node.env wallet-rpc.env api-web-server.env api-blockchain-scanner.env dns-server.env; do
+        path="/etc/mintlayer/$chain/$env"
+        test -f "$path" && test "$(stat -c '%a:%U:%G' "$path")" = '600:root:root' || {
+            echo "ERROR: $path must be installed root:root with mode 0600" >&2
+            exit 1
+        }
+    done
+done
+echo "  ok: all service environment files are private"
 
 echo "== man pages =="
 # NOTE: the fedora container image installs with tsflags=nodocs, so check

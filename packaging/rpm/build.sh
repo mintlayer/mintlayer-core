@@ -177,12 +177,11 @@ rm -rf "$TOPDIR"
 echo "built $OUT_DIR/$ARTIFACT"
 
 # ---------------------------------------------------------------------------
-# Lint. rpmlint exits non-zero when it reports errors (warnings still exit 0),
-# so gate on the exit code instead of parsing output lines: rpmlint keys lines
-# on the package NEVRA, which differs from the artifact filename.
+# Lint, with a narrow exception for the private service environment files.
+# Other lint errors still fail the package build.
 # ---------------------------------------------------------------------------
 dnf install -y -q rpmlint >/dev/null
-if ! rpmlint "$OUT_DIR/$ARTIFACT"; then
+if ! rpmlint --rpmlintrc "$SCRIPT_DIR/mintlayer-node.rpmlintrc" "$OUT_DIR/$ARTIFACT"; then
     echo "rpmlint found errors in $ARTIFACT" >&2
     exit 1
 fi

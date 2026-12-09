@@ -1,0 +1,3 @@
+# Operators can put RPC and database credentials in these service files.
+# Keep the exception limited to the shipped environment files and mode 0600.
+addFilter(r'^mintlayer-node\.(aarch64|x86_64): E: non-readable /etc/mintlayer/(mainnet|testnet)/(node|wallet-rpc|api-web-server|api-blockchain-scanner|dns-server)\.env 600$')
