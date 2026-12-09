@@ -15,9 +15,9 @@ install='mintlayer-node.install'
 options=('!strip' '!debug')
 
 # Repackaging of prebuilt binaries only (see packaging/README.md). The
-# payload directory is staged by packaging/arch/build.sh and rendered in
-# place of @PAYLOAD_DIR@; it stays root-owned so the package records correct
-# file ownership.
+# mode-0600 environment files are staged as the build user so makepkg can
+# read them. Record root ownership in the archive under fakeroot.
 package() {
     cp -a '@PAYLOAD_DIR@/.' "$pkgdir/"
+    chown 0:0 "$pkgdir"/etc/mintlayer/{mainnet,testnet}/*.env
 }

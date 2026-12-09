@@ -111,9 +111,20 @@ main() {
         /usr/lib/systemd/system-preset/90-mintlayer.preset
     test -f /usr/lib/sysusers.d/mintlayer.conf
     test -f /usr/lib/udev/rules.d/51-mintlayer.rules
-    test -f /etc/mintlayer/mainnet/node.env
-    test -f /etc/mintlayer/testnet/node.env
-    echo "  ok: preset/sysusers/udev/conffiles present"
+    echo "  ok: preset/sysusers/udev present"
+
+    echo "== private service environment files =="
+    local chain env path
+    for chain in mainnet testnet; do
+        for env in node.env wallet-rpc.env api-web-server.env api-blockchain-scanner.env dns-server.env; do
+            path="/etc/mintlayer/$chain/$env"
+            if [[ ! -f $path || $(stat -c '%a:%u:%g' "$path") != 600:0:0 ]]; then
+                echo "ERROR: $path must be installed root:root with mode 0600" >&2
+                exit 1
+            fi
+        done
+    done
+    echo "  ok: all service environment files are private"
 
     echo "== man pages =="
     # Capturing first avoids the pipefail SIGPIPE race: grep -q exits at the

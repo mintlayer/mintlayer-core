@@ -114,12 +114,12 @@ if [ "$PACKAGE" = node ]; then
     install -D -m 0644 "$PKG_ROOT/common/udev/51-mintlayer.rules" \
         "$BR/usr/lib/udev/rules.d/51-mintlayer.rules"
 
-    # Owner-only mode: the templates are meant to be edited with RPC passwords
-    # and database credentials, which must not be world-readable.
+    # Stage the owner-only templates for the unprivileged makepkg user.
+    # package() records root ownership for these files in the archive.
     for chain in mainnet testnet; do
         for env in node.env wallet-rpc.env api-web-server.env \
                    api-blockchain-scanner.env dns-server.env; do
-            install -D -m 0600 "$PKG_ROOT/common/env/$env" \
+            install -D -o "$BUILD_USER" -m 0600 "$PKG_ROOT/common/env/$env" \
                 "$BR/etc/mintlayer/$chain/$env"
         done
     done
@@ -209,8 +209,8 @@ pacman -S --noconfirm --needed --asdeps $DEPENDS >/dev/null
 
 # ---------------------------------------------------------------------------
 # Render the PKGBUILD (payload tree is staged next to it; makepkg only
-# repackages it). The payload stays root-owned so the packaged files record
-# correct root ownership through fakeroot.
+# repackages it). Only the private environment files need build-user ownership
+# in the staged tree; the PKGBUILD restores root ownership through fakeroot.
 # ---------------------------------------------------------------------------
 BACKUP=""
 if [ "$PACKAGE" = node ]; then
@@ -231,9 +231,8 @@ if [ "$PACKAGE" = node ]; then
 fi
 
 # The work directory itself becomes builduser-writable (makepkg creates src/
-# and pkg/ in it), but the staged payload stays root-owned: package() copies
-# it with cp -a, so the packaged files record correct root ownership through
-# fakeroot. The payload only needs to be world-readable, which it is.
+# and pkg/ in it). Other than the private environment files, the staged payload
+# stays root-owned and is readable by the build user.
 chown "$BUILD_USER:$BUILD_USER" "$WORK_DIR"
 
 # ---------------------------------------------------------------------------
