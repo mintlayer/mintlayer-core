@@ -173,6 +173,7 @@ fn read_config_override_values() {
         max_tip_age: Some(max_tip_age),
         rpc_bind_address: Some(rpc_bind_address),
         rpc_enabled: Some(true),
+        rpc_local_scanner_catch_up: Some(true),
         rpc_username: Some(rpc_username.to_owned().into()),
         rpc_password: Some(rpc_password.to_owned().into()),
         rpc_cookie_file: Some(rpc_cookie_file.to_owned()),
@@ -323,6 +324,10 @@ fn read_config_override_values() {
         Some(rpc_bind_address)
     );
     assert!(config.rpc.clone().unwrap().rpc_enabled.unwrap());
+    assert_eq!(
+        config.rpc.as_ref().unwrap().local_scanner_catch_up,
+        Some(true)
+    );
 
     assert_eq!(
         config.rpc.as_ref().unwrap().username.as_ref().map(|v| v.as_ref().as_str()),

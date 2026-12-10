@@ -229,30 +229,18 @@ async fn initialize(
     // RPC subsystem
     let rpc_config = node_config.rpc.unwrap_or_default();
     if rpc_config.rpc_enabled.unwrap_or(DEFAULT_RPC_ENABLED) {
-        let rpc_creds = RpcCreds::new(
-            data_dir,
-            rpc_config.username.as_ref().map(|value| value.as_ref().as_str()),
-            rpc_config.password.as_ref().map(|value| value.as_ref().as_str()),
-            rpc_config.cookie_file.as_deref(),
-        )?;
-
-        let rpc = rpc::Builder::new(
-            rpc_config
-                .bind_address
-                .unwrap_or_else(|| RpcConfigFile::default_bind_address(&chain_config)),
-            Some(rpc_creds),
-        )
-        .with_method_list("node_list_methods")
-        .register(crate::rpc::init(
-            manager.make_shutdown_trigger(),
-            chain_config,
-        ))
-        .register(block_prod.clone().into_rpc())
-        .register(chainstate.clone().into_rpc())
-        .register(mempool.clone().into_rpc())
-        .register(p2p.clone().into_rpc())
-        .register(rpc_test_functions.into_rpc())
-        .build();
+        let rpc = create_rpc_builder(&rpc_config, &chain_config, data_dir)?
+            .with_method_list("node_list_methods")
+            .register(crate::rpc::init(
+                manager.make_shutdown_trigger(),
+                chain_config,
+            ))
+            .register(block_prod.clone().into_rpc())
+            .register(chainstate.clone().into_rpc())
+            .register(mempool.clone().into_rpc())
+            .register(p2p.clone().into_rpc())
+            .register(rpc_test_functions.into_rpc())
+            .build();
 
         let rpc = rpc.await?;
         let _rpc = manager.add_subsystem("rpc", rpc);
@@ -267,6 +255,30 @@ async fn initialize(
     };
 
     Ok((manager, controller))
+}
+
+fn create_rpc_builder(
+    config: &RpcConfigFile,
+    chain_config: &ChainConfig,
+    data_dir: &Path,
+) -> Result<rpc::Builder> {
+    let bind_address = config
+        .bind_address
+        .unwrap_or_else(|| RpcConfigFile::default_bind_address(chain_config));
+    let local_scanner_catch_up = config.local_scanner_catch_up.unwrap_or(false);
+    // Reject an invalid bind before creating or replacing the RPC cookie file.
+    anyhow::ensure!(
+        !local_scanner_catch_up || bind_address.ip().is_loopback(),
+        "Local scanner catch-up requires an authenticated loopback RPC listener"
+    );
+    let creds = RpcCreds::new(
+        data_dir,
+        config.username.as_ref().map(|value| value.as_ref().as_str()),
+        config.password.as_ref().map(|value| value.as_ref().as_str()),
+        config.cookie_file.as_deref(),
+    )?;
+    Ok(rpc::Builder::new(bind_address, Some(creds))
+        .with_local_scanner_catch_up(local_scanner_catch_up))
 }
 
 /// Restricts the permissions of log files left by earlier versions (which may hold
@@ -822,6 +834,24 @@ async fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_scanner_catch_up_preserves_existing_cookie() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cookie_path = dir.path().join("existing.cookie");
+        let original = b"existing-cookie-fixture";
+        std::fs::write(&cookie_path, original).unwrap();
+        let rpc_config = RpcConfigFile {
+            bind_address: Some("0.0.0.0:0".parse().unwrap()),
+            local_scanner_catch_up: Some(true),
+            cookie_file: Some(cookie_path.to_str().unwrap().to_owned()),
+            ..Default::default()
+        };
+        let chain = common::chain::config::create_mainnet();
+        let err = create_rpc_builder(&rpc_config, &chain, dir.path()).err().unwrap();
+        assert!(err.to_string().contains("loopback RPC listener"));
+        assert_eq!(std::fs::read(cookie_path).unwrap(), original);
+    }
 
     // The guard of [`file_writer_settings`]: a log file claimed by one instance must not
     // be claimable by a second one, and the claim must be released with the handle.

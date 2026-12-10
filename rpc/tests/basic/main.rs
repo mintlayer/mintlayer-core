@@ -231,6 +231,48 @@ fn assert_unauthorized(result: anyhow::Result<()>) {
 }
 
 #[rstest]
+#[case("127.0.0.1:0", false)]
+#[case("0.0.0.0:0", true)]
+#[case("[::]:0", true)]
+#[tokio::test]
+async fn local_scanner_catch_up_requires_authenticated_loopback(
+    #[case] bind_address: &str,
+    #[case] auth: bool,
+) {
+    let creds = auth.then(|| RpcCreds::basic("rpc-test-user", "rpc-test-password").unwrap());
+    let result = Builder::new(bind_address.parse().unwrap(), creds)
+        .with_local_scanner_catch_up(true)
+        .build()
+        .await;
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "Local scanner catch-up requires an authenticated loopback RPC listener"
+    );
+}
+
+#[tokio::test]
+async fn local_scanner_catch_up_still_requires_credentials() -> anyhow::Result<()> {
+    let (username, password) = ("rpc-test-user", "rpc-test-password");
+    let creds = RpcCreds::basic(username, password)?;
+    let rpc = Builder::new("127.0.0.1:0".parse().unwrap(), Some(creds))
+        .with_local_scanner_catch_up(true)
+        .register(RpcInfo.into_rpc())
+        .build()
+        .await?;
+    assert_unauthorized(http_request(&rpc, RpcAuthData::None).await);
+    http_request(
+        &rpc,
+        RpcAuthData::Basic {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        },
+    )
+    .await?;
+    subsystem::Subsystem::shutdown(rpc).await;
+    Ok(())
+}
+
+#[rstest]
 #[trace]
 #[case(Seed::from_entropy())]
 #[tokio::test]

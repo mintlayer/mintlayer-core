@@ -34,6 +34,8 @@
 //! notification or a batch element - so the cost of a request grows with the work it
 //! actually commands. In addition, a batch is capped at [`MAX_BATCH_REQUESTS`] elements,
 //! so a single rate-limited HTTP request cannot carry an unbounded number of calls.
+//! Operators can opt a dedicated, authenticated loopback listener into a larger
+//! method-call budget during an index rebuild. The HTTP bucket and batch bound remain unchanged.
 //!
 //! Note the buckets are global rather than per client: the HTTP middleware layer of jsonrpsee
 //! has no access to the peer address, so there is nothing to key a per-client bucket on.
@@ -242,6 +244,10 @@ impl Default for RpcRateLimitLayer {
 }
 
 impl RpcRateLimitLayer {
+    pub(crate) fn local_scanner_catch_up() -> Self {
+        Self::new(1024, 512)
+    }
+
     fn new(capacity: u32, refill_per_sec: u32) -> Self {
         Self {
             bucket: Arc::new(TokenBucket::new(capacity, refill_per_sec)),
@@ -409,6 +415,26 @@ mod tests {
         let first_refill = start + Duration::from_nanos(833_334);
         assert!(bucket.try_take_n_with_clock(1, || first_refill));
         assert!(!bucket.try_take_n_with_clock(1, || first_refill));
+    }
+
+    #[test]
+    fn scanner_catch_up_raises_only_the_method_budget() {
+        for (bucket, burst, refill) in [
+            (RateLimitLayer::default().bucket, 512, 128),
+            (RpcRateLimitLayer::default().bucket, 512, 128),
+            (
+                RpcRateLimitLayer::local_scanner_catch_up().bucket,
+                1024,
+                512,
+            ),
+        ] {
+            let start = Instant::now();
+            assert!(bucket.try_take_n_with_clock(burst, || start));
+            assert!(!bucket.try_take_n_with_clock(1, || start));
+            let next = start + Duration::from_secs(1);
+            assert!(bucket.try_take_n_with_clock(refill, || next));
+            assert!(!bucket.try_take_n_with_clock(1, || next));
+        }
     }
 
     #[tokio::test]

@@ -29,6 +29,9 @@ pub struct RpcConfigFile {
     /// Whether http RPC is enabled
     pub rpc_enabled: Option<bool>,
 
+    /// Higher JSON-RPC method budget for a dedicated authenticated loopback listener.
+    pub local_scanner_catch_up: Option<bool>,
+
     /// Address to bind http RPC to
     pub bind_address: Option<SocketAddr>,
 
@@ -58,6 +61,7 @@ impl RpcConfigFile {
         let RpcConfigFile {
             bind_address,
             rpc_enabled,
+            local_scanner_catch_up,
             username,
             password,
             cookie_file,
@@ -77,6 +81,7 @@ impl RpcConfigFile {
         RpcConfigFile {
             bind_address: Some(bind_address),
             rpc_enabled: Some(rpc_enabled),
+            local_scanner_catch_up: options.rpc_local_scanner_catch_up.or(local_scanner_catch_up),
             username,
             password,
             cookie_file,

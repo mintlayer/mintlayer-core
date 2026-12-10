@@ -841,11 +841,8 @@ fn create_testnet_genesis() -> Genesis {
     let initial_pool_amount = MIN_STAKE_POOL_PLEDGE;
     let mint_output_amount = (total_amount - initial_pool_amount).expect("must be valid");
 
-    // The Babbage testnet epoch: this message is part of the genesis hash, so
-    // changing it resets the testnet (new genesis id, fresh chain). Named
-    // after Charles Babbage, designer of the Analytical Engine -- the machine
-    // the first program, by Ada Lovelace (the previous testnet's namesake),
-    // was written for.
+    // Babbage is named after Charles Babbage, designer of the Analytical
+    // Engine. The genesis message and timestamp both affect the genesis ID.
     let genesis_message = String::from("babbage");
 
     // To get these values, use the operator wallet: `address-reveal-public-key-as-hex`
@@ -886,7 +883,8 @@ fn create_testnet_genesis() -> Genesis {
 
     Genesis::new(
         genesis_message,
-        BlockTimestamp::from_int_seconds(1690620112),
+        // 2026-12-10 21:50:00 UTC, fixed for all Babbage peers.
+        BlockTimestamp::from_int_seconds(1796939400),
         vec![mint_output, initial_pool],
     )
 }
@@ -1031,6 +1029,10 @@ mod tests {
     #[test]
     fn testnet_genesis_keys_and_outputs() {
         let config = create_testnet();
+        assert_eq!(
+            config.genesis_block().timestamp(),
+            BlockTimestamp::from_int_seconds(1796939400)
+        );
         let [
             TxOutput::Transfer(OutputValue::Coin(mint_amount), mint_destination),
             TxOutput::CreateStakePool(pool_id, pool),

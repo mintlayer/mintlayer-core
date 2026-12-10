@@ -67,6 +67,7 @@ pub struct Builder {
     methods: Methods,
     creds: Option<RpcCreds>,
     method_list_name: Option<&'static str>,
+    local_scanner_catch_up: bool,
 }
 
 impl Builder {
@@ -79,6 +80,7 @@ impl Builder {
             methods: Methods::new(),
             creds,
             method_list_name: None,
+            local_scanner_catch_up: false,
         }
     }
 
@@ -94,6 +96,13 @@ impl Builder {
         self
     }
 
+    /// Allow a higher method-call rate on a dedicated, authenticated loopback listener.
+    /// Authentication, the HTTP request limit, and the batch size limit are unchanged.
+    pub fn with_local_scanner_catch_up(mut self, enabled: bool) -> Self {
+        self.local_scanner_catch_up = enabled;
+        self
+    }
+
     /// Build the RPC server and get the RPC object
     pub async fn build(mut self) -> anyhow::Result<Rpc> {
         if let Some(method_list_name) = self.method_list_name {
@@ -101,7 +110,13 @@ impl Builder {
             self.methods.merge(module)?;
         }
 
-        Rpc::new(&self.http_bind_address, self.methods, self.creds).await
+        Rpc::new(
+            &self.http_bind_address,
+            self.methods,
+            self.creds,
+            self.local_scanner_catch_up,
+        )
+        .await
     }
 
     /// Create an RPC module that contains a method to query the names of RPC methods
@@ -139,7 +154,18 @@ impl Rpc {
         http_bind_addr: &SocketAddr,
         methods: Methods,
         creds: Option<RpcCreds>,
+        local_scanner_catch_up: bool,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !local_scanner_catch_up || (http_bind_addr.ip().is_loopback() && creds.is_some()),
+            "Local scanner catch-up requires an authenticated loopback RPC listener"
+        );
+        let method_rate_limit = if local_scanner_catch_up {
+            log::info!("Local scanner catch-up RPC rate enabled on authenticated loopback");
+            rpc_rate_limit::RpcRateLimitLayer::local_scanner_catch_up()
+        } else {
+            rpc_rate_limit::RpcRateLimitLayer::default()
+        };
         let auth_layer = creds.as_ref().map(|creds| {
             ValidateRequestHeaderLayer::custom(RpcAuth::new(creds.username(), creds.password()))
         });
@@ -166,9 +192,7 @@ impl Rpc {
                         .build(),
                 )
                 .set_http_middleware(middleware.clone())
-                .set_rpc_middleware(
-                    RpcServiceBuilder::new().layer(rpc_rate_limit::RpcRateLimitLayer::default()),
-                )
+                .set_rpc_middleware(RpcServiceBuilder::new().layer(method_rate_limit))
                 .build(http_bind_addr)
                 .await
                 .inspect_err(|_| {

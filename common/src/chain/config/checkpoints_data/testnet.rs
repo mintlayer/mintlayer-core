@@ -18,5 +18,5 @@
 // The Babbage testnet starts from a fresh genesis; the entry at height 0 is
 // the genesis id itself, as for every network.
 pub const CHECKPOINTS_DATA: &[(u64, &str)] = &[
-    (0, "13E6162E5196B9C35AABA673B2FB30F6E9FE8A283CDB6E78D986F0F9CC94D009"),
+    (0, "ACF37A3F1745238C45DB2E4A6E0F087989E4BFCC1C431DBE31028299F485CD97"),
 ];

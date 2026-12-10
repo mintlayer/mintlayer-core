@@ -582,6 +582,12 @@ pub struct RunOptions {
     #[clap(long, value_name = "true|false", action = clap::ArgAction::Set)]
     pub rpc_enabled: Option<bool>,
 
+    /// Raise the method-call budget for a local scanner rebuilding its index.
+    /// Requires an authenticated loopback RPC listener dedicated to trusted local clients.
+    /// Off by default; disable after catch-up. Does not change the HTTP rate limit.
+    #[clap(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub rpc_local_scanner_catch_up: Option<bool>,
+
     /// Username for RPC server basic authorization.
     /// If not set, the cookie file is created.
     #[clap(long, value_name = "USERNAME")]
@@ -693,6 +699,7 @@ mod tests {
             max_tip_age: Default::default(),
             rpc_bind_address: Default::default(),
             rpc_enabled: Default::default(),
+            rpc_local_scanner_catch_up: Default::default(),
             rpc_username: Default::default(),
             rpc_password: Default::default(),
             rpc_cookie_file: Default::default(),
@@ -800,6 +807,29 @@ mod reckless_mode_option_tests {
             Command::Mainnet(run_options) => run_options,
             _ => panic!("expected the mainnet subcommand"),
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn local_scanner_catch_up_is_opt_in_and_explicit_cli_overrides_config() {
+        let _env_guard = EnvVarGuard::cleared("ML_MAINNET_NODE_RPC_LOCAL_SCANNER_CATCH_UP");
+        let chain = common::chain::config::create_mainnet();
+        let default_args = parse_mainnet_run_options(&["mainnet"]);
+        let default_config = crate::RpcConfigFile::with_run_options(
+            &chain,
+            crate::RpcConfigFile::default(),
+            &default_args,
+        );
+        assert_eq!(default_config.local_scanner_catch_up, None);
+
+        let configured = toml::from_str("local_scanner_catch_up = true").unwrap();
+        let config = crate::RpcConfigFile::with_run_options(&chain, configured, &default_args);
+        assert_eq!(config.local_scanner_catch_up, Some(true));
+
+        let cli_off =
+            parse_mainnet_run_options(&["mainnet", "--rpc-local-scanner-catch-up", "false"]);
+        let config = crate::RpcConfigFile::with_run_options(&chain, config, &cli_off);
+        assert_eq!(config.local_scanner_catch_up, Some(false));
     }
 
     // Regression: `--enable-db-reckless-mode-in-ibd` used to be a value-less flag

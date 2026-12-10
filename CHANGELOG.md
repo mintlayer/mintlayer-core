@@ -9,6 +9,41 @@ Exceptions are the API server and WASM bindings, which have their own changelogs
 
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.5.1]
+
+### Fixed
+- Babbage testnet now starts from a genesis timestamp of 2026-12-10 21:50:00 UTC
+  instead of the inherited Lovelace timestamp. This changes the Babbage genesis
+  ID, not the network magic, premine, or initial pool keys. Use fresh testnet
+  data and wallet files, and don't reuse bootstrap files from the old chain.
+  Preserve the old files separately. The first producer needs its configured
+  minimum of connected peers (three by default). Make sure it produces and
+  accepts block 1 before 2026-12-11 21:50 UTC, when a genesis-only tip reaches
+  the default 24-hour age limit. Before changing public seed records, verify
+  that a fresh v1.5.1 node with default tip-age and IBD settings syncs from
+  the intended new peers, reaches the expected genesis and a current
+  post-genesis tip, and reports `is_initial_block_download=false`. A
+  successful handshake alone does not confirm the genesis because the
+  network magic has not changed.
+- For the Babbage explorer, preserve the old PostgreSQL database and configure
+  the scanner and API server to use a fresh database. Before switching API
+  traffic, verify the new genesis and compare the block ID returned by
+  `/api/v2/chain/1` with block 1 on a verified new Babbage node. Mainnet data and
+  the API storage schema version are unchanged; mainnet does not need a reindex.
+- A scanner rebuilding its index can opt into a larger JSON-RPC method budget
+  on a dedicated, authenticated loopback node with `--rpc-local-scanner-catch-up true`
+  or the following TOML:
+
+  ```toml
+  [rpc]
+  local_scanner_catch_up = true
+  ```
+
+  The method bucket allows 512 calls per second with a burst of 1,024. The HTTP
+  pre-authentication limit, batch size cap and default method limits are
+  unchanged. Do not proxy this listener to other hosts. Disable the profile
+  after catch-up, and remove the configuration key before downgrading.
+
 ## [1.5.0]
 
 ### Added
