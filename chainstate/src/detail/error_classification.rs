@@ -57,14 +57,20 @@ pub enum BlockProcessingErrorClass {
     BadBlock,
     /// This error type signifies that the block is bad at this moment, but might become ok later.
     TemporarilyBadBlock,
+    /// This error type signifies that the block's data doesn't match what its id commits to,
+    /// e.g. the body doesn't match the merkle roots in the header or the header signature is
+    /// missing or invalid. The block id is the hash of the unsigned header only, so the
+    /// genuine block with the same id may still be valid; such a block must be rejected, but
+    /// its id must not be marked as invalid.
+    MutatedBlock,
 }
 
 impl BlockProcessingErrorClass {
     pub fn block_should_be_invalidated(&self) -> bool {
         match self {
-            BlockProcessingErrorClass::General | BlockProcessingErrorClass::TemporarilyBadBlock => {
-                false
-            }
+            BlockProcessingErrorClass::General
+            | BlockProcessingErrorClass::TemporarilyBadBlock
+            | BlockProcessingErrorClass::MutatedBlock => false,
             BlockProcessingErrorClass::BadBlock => true,
         }
     }
@@ -165,8 +171,7 @@ impl BlockProcessingErrorClassification for OrphanCheckError {
 impl BlockProcessingErrorClassification for CheckBlockError {
     fn classify(&self) -> BlockProcessingErrorClass {
         match self {
-            CheckBlockError::MerkleRootMismatch { .. }
-            | CheckBlockError::ParentBlockMissing { .. }
+            CheckBlockError::ParentBlockMissing { .. }
             | CheckBlockError::BlockTimeOrderInvalid { .. }
             | CheckBlockError::InvalidBlockRewardOutputType(_)
             | CheckBlockError::CheckpointMismatch { .. }
@@ -180,9 +185,15 @@ impl BlockProcessingErrorClassification for CheckBlockError {
                 BlockProcessingErrorClass::TemporarilyBadBlock
             }
 
+            // The body is not committed to by the block id directly, only via the merkle roots
+            // in the header; a body that doesn't match them says nothing about the genuine block.
+            CheckBlockError::MerkleRootMismatch { .. }
+            | CheckBlockError::MerkleRootCalculationFailed(_, _) => {
+                BlockProcessingErrorClass::MutatedBlock
+            }
+
             CheckBlockError::StorageError(err) => err.classify(),
             CheckBlockError::PropertyQueryError(err) => err.classify(),
-            CheckBlockError::MerkleRootCalculationFailed(_, err) => err.classify(),
             CheckBlockError::BlockSizeError(err) => err.classify(),
             CheckBlockError::BlockRewardMaturityError { source: err, .. } => err.classify(),
             CheckBlockError::TransactionVerifierError(err) => err.classify(),
@@ -725,9 +736,14 @@ impl BlockProcessingErrorClassification for PoSRandomnessError {
 
 impl BlockProcessingErrorClassification for BlockSignatureError {
     fn classify(&self) -> BlockProcessingErrorClass {
-        // Nothing other than BadBlock here.
-        // TODO: should we descend into inner errors just in case?
-        BlockProcessingErrorClass::BadBlock
+        match self {
+            // The signature is not part of the block id, so a missing or invalid signature
+            // doesn't mean that the genuine block with this id is invalid.
+            BlockSignatureError::BlockSignatureNotFound(_)
+            | BlockSignatureError::BadSignature(_) => BlockProcessingErrorClass::MutatedBlock,
+            // The staker destination is determined by data committed to by the block id.
+            BlockSignatureError::WrongDestination(_) => BlockProcessingErrorClass::BadBlock,
+        }
     }
 }
 

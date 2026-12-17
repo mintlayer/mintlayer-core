@@ -926,10 +926,10 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
 
         self.check_block_header_impl(&header_with_id)?;
 
-        self.check_block_size(block).map_err(CheckBlockError::BlockSizeError)?;
-
-        self.check_block_reward_maturity_settings(block)?;
-
+        // Check that the body matches the header before any other check that depends on the
+        // body, so that a block with a valid header and a tampered body is always reported as
+        // a merkle root mismatch (which doesn't invalidate the block id) rather than as some
+        // other body-dependent error (which would).
         let merkle_proxy = block
             .body()
             .merkle_tree_proxy()
@@ -956,6 +956,10 @@ impl<'a, S: BlockchainStorageRead, V: TransactionVerificationStrategy> Chainstat
                 }
             );
         }
+
+        self.check_block_size(block).map_err(CheckBlockError::BlockSizeError)?;
+
+        self.check_block_reward_maturity_settings(block)?;
 
         let prev_block_height = self
             .get_gen_block_index(&block.prev_block_id())?
