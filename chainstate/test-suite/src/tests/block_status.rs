@@ -432,3 +432,41 @@ fn test_bad_block_processed_again(#[case] seed: Seed) {
         );
     });
 }
+
+// A block whose header is valid but whose body doesn't match the header (merkle root mismatch)
+// must be rejected without marking its id as invalid, because the id only commits to the header.
+// The genuine block with the same id must still be accepted afterwards.
+#[rstest]
+#[trace]
+#[case(Seed::from_entropy())]
+fn test_block_with_mismatched_body_does_not_invalidate_id(#[case] seed: Seed) {
+    utils::concurrency::model(move || {
+        let mut rng = make_seedable_rng(seed);
+        let mut tf = TestFramework::builder(&mut rng).build();
+
+        let block = tf
+            .make_block_builder()
+            .add_test_transaction_from_best_block(&mut rng)
+            .build(&mut rng);
+        let block_id = block.get_id();
+
+        // Same header, different body (no transactions).
+        let mut mutated_block = tf.make_block_builder().build(&mut rng);
+        *mutated_block.header_mut() = block.header().clone();
+        assert_eq!(mutated_block.get_id(), block_id);
+        assert_ne!(mutated_block.body(), block.body());
+
+        let err = tf.process_block(mutated_block, BlockSource::Peer).unwrap_err();
+        assert_eq!(
+            err,
+            ChainstateError::ProcessBlockError(BlockError::CheckBlockFailed(
+                CheckBlockError::MerkleRootMismatch { block_id }
+            ))
+        );
+        assert!(tf.block_index_opt(&block_id).is_none());
+
+        let block_index = tf.process_block(block, BlockSource::Peer).unwrap().unwrap();
+        assert_eq!(*block_index.block_id(), block_id);
+        assert_fully_valid_block(get_block_status(&tf, &block_id));
+    });
+}
