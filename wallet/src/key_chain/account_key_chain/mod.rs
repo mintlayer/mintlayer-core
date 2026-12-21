@@ -26,7 +26,7 @@ use crypto::key::hdkd::derivable::Derivable;
 use crypto::key::hdkd::u31::U31;
 use crypto::key::{PrivateKey, PublicKey};
 use crypto::vrf::{ExtendedVRFPrivateKey, ExtendedVRFPublicKey, VRFPublicKey};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use utils::const_value::ConstValue;
 use wallet_storage::{
@@ -661,6 +661,17 @@ impl<V: VrfKeyChain> AccountKeyChains for AccountKeyChainImpl<V> {
         if self.standalone_multisig_keys.contains_key(&destination) {
             let addr = RpcAddress::new(&self.chain_config, destination)?;
             return Err(KeyChainError::StandaloneAddressAlreadyExists(addr));
+        }
+
+        // Enforce this when registering a policy, not when loading a wallet or
+        // verifying a spend, so existing registrations and chain rules are unchanged.
+        let mut signers = BTreeSet::new();
+        if !challenge
+            .public_keys()
+            .iter()
+            .all(|key| signers.insert(key.schnorr_verification_key()))
+        {
+            return Err(KeyChainError::RepeatedMultisigSigner);
         }
 
         let id = AccountPrefixedId::new(self.get_account_id(), destination);

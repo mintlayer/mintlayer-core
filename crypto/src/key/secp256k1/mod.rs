@@ -145,6 +145,10 @@ impl Secp256k1PublicKey {
             .map_err(|_| Secp256k1KeyError::InvalidData)
     }
 
+    pub(crate) fn x_only_public_key(&self) -> secp256k1::XOnlyPublicKey {
+        self.pubkey_data.x_only_public_key().0
+    }
+
     pub fn as_native(&self) -> &secp256k1::PublicKey {
         &self.pubkey_data
     }
@@ -188,11 +192,7 @@ impl Secp256k1PublicKey {
         // (in the non-"reckless" mode, however, the I/O dominates and the difference is barely
         // noticeable, as both cases take more than 90 minutes to complete).
         VERIFIER
-            .verify_schnorr(
-                signature,
-                msg_hashed,
-                &self.pubkey_data.x_only_public_key().0,
-            )
+            .verify_schnorr(signature, msg_hashed, &self.x_only_public_key())
             .is_ok()
     }
 }

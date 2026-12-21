@@ -228,6 +228,19 @@ impl SendRequest {
         &self.utxos
     }
 
+    /// Refuse ordinary payments to destinations the current protocol cannot spend.
+    pub(crate) fn check_payment_outputs(&self) -> WalletResult<()> {
+        ensure!(
+            !self.outputs.iter().any(|output| matches!(
+                output,
+                TxOutput::Transfer(_, Destination::ScriptHash(_))
+                    | TxOutput::LockThenTransfer(_, Destination::ScriptHash(_), _)
+            )),
+            WalletError::ScriptHashPaymentUnsupported
+        );
+        Ok(())
+    }
+
     pub fn outputs(&self) -> &[TxOutput] {
         &self.outputs
     }

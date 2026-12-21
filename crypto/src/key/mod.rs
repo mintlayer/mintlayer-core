@@ -146,6 +146,13 @@ impl PublicKey {
         }
     }
 
+    /// Canonical identity of the public key used by the Schnorr verifier.
+    pub fn schnorr_verification_key(&self) -> [u8; 32] {
+        match &self.pub_key {
+            PublicKeyHolder::Secp256k1Schnorr(key) => key.x_only_public_key().serialize(),
+        }
+    }
+
     pub fn is_aggregable(&self) -> bool {
         match self.pub_key {
             PublicKeyHolder::Secp256k1Schnorr(_) => false,

@@ -6223,6 +6223,68 @@ async fn test_not_exhaustion_of_keys(#[case] seed: Seed) {
     }
 }
 
+#[tokio::test]
+async fn test_wallet_payment_rejects_script_hash_destination() {
+    let chain_config = Arc::new(create_regtest());
+    let mut wallet = create_wallet(chain_config).await;
+    let output = TxOutput::Transfer(
+        OutputValue::Coin(Amount::from_atoms(1)),
+        Destination::ScriptHash(Id::new(H256::zero())),
+    );
+    let fee_rate = FeeRate::from_amount_per_kb(Amount::ZERO);
+    let result = wallet
+        .create_transaction_to_addresses(
+            DEFAULT_ACCOUNT_INDEX,
+            [output.clone()],
+            SelectedInputs::Inputs(vec![]),
+            Default::default(),
+            fee_rate,
+            fee_rate,
+            TxAdditionalInfo::new(),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(WalletError::ScriptHashPaymentUnsupported)
+    ));
+
+    let result = wallet.create_unsigned_transaction_to_addresses(
+        DEFAULT_ACCOUNT_INDEX,
+        [output],
+        SelectedInputs::Inputs(vec![]),
+        None,
+        Default::default(),
+        fee_rate,
+        fee_rate,
+        Default::default(),
+    );
+    assert!(matches!(
+        result,
+        Err(WalletError::ScriptHashPaymentUnsupported)
+    ));
+}
+
+#[tokio::test]
+async fn test_add_standalone_multisig_rejects_repeated_signer() {
+    let chain_config = Arc::new(create_regtest());
+    let mut wallet = create_wallet(chain_config.clone()).await;
+    let (_, address) = wallet.get_new_address(DEFAULT_ACCOUNT_INDEX).unwrap();
+    let key = wallet.find_public_key(DEFAULT_ACCOUNT_INDEX, address.into_object()).unwrap();
+    let challenge = ClassicMultisigChallenge::new(
+        &chain_config,
+        NonZeroU8::new(2).unwrap(),
+        vec![key.clone(), key],
+    )
+    .unwrap();
+    let result = wallet.add_standalone_multisig(DEFAULT_ACCOUNT_INDEX, challenge, None);
+    assert!(matches!(
+        result,
+        Err(WalletError::KeyChainError(
+            crate::key_chain::KeyChainError::RepeatedMultisigSigner
+        ))
+    ));
+}
+
 #[rstest]
 #[trace]
 #[case(Seed::from_entropy())]

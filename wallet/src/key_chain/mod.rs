@@ -119,6 +119,8 @@ pub enum KeyChainError {
     NoStandaloneAddressFound(RpcAddress<Destination>),
     #[error("Standalone address already exists: {0}")]
     StandaloneAddressAlreadyExists(RpcAddress<Destination>),
+    #[error("Multisig policy contains a repeated signer key")]
+    RepeatedMultisigSigner,
 }
 
 pub enum FoundPubKey {

@@ -127,6 +127,8 @@ pub enum WalletError {
         "Unsupported wallet version: {0}, max supported version of this software is {CURRENT_WALLET_VERSION}"
     )]
     UnsupportedWalletVersion(u32),
+    #[error("Wallet payments to script-hash destinations are not supported")]
+    ScriptHashPaymentUnsupported,
     #[error("Wallet database error: {0}")]
     DatabaseError(#[from] wallet_storage::Error),
     #[error("Transaction already present: {0}")]
@@ -2047,6 +2049,7 @@ where
         additional_data_getter: impl Fn(&SendRequest) -> AddlData,
         additional_info: TxAdditionalInfo,
     ) -> WalletResult<(SignedTxWithFees, AddlData)> {
+        request.check_payment_outputs()?;
         let latest_median_time = self.latest_median_time;
         let mempool_config = Arc::clone(&self.mempool_config);
 
@@ -2090,6 +2093,7 @@ where
         ptx_additional_info: PtxAdditionalInfo,
     ) -> WalletResult<(PartiallySignedTransaction, BTreeMap<Currency, Amount>)> {
         let request = SendRequest::new().with_outputs(outputs);
+        request.check_payment_outputs()?;
         let latest_median_time = self.latest_median_time;
         let mempool_config = Arc::clone(&self.mempool_config);
 

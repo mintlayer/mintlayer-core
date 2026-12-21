@@ -33,6 +33,14 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
   listener to other hosts. An explicit method budget overrides the scanner catch-up
   preset; the batch size cap is unchanged. Both values must be positive.
 
+### Fixed
+- The wallet rejects new Classic Multisig registrations containing repeated signer
+  keys. This does not change how wallets load saved registrations or how nodes
+  validate spends of existing outputs.
+- The wallet refuses to build ordinary payments to unsupported script-hash
+  destinations, which cannot currently be spent. Existing transaction decoding
+  and consensus rules are unchanged.
+
 ## [1.5.1]
 
 ### Fixed
