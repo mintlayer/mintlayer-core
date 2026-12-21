@@ -173,6 +173,31 @@ The API serves no web pages of its own, so a request that carries an `Origin` he
 
 Requests that carry no `Origin` header (curl, server-to-server clients, same-origin tools) are not affected.
 
+#### Optional security configuration
+
+The web server accepts a TOML file via `--security-config /path/to/security.toml`.
+Without it, the request budget, browser origin policy and Host checks are unchanged.
+For a local Nexus UI served from `http://localhost:5173`, for example:
+
+```toml
+allowed_origins = ["http://localhost:5173"]
+
+[rate_limit]
+burst = 1200
+refill_per_second = 200
+```
+
+Replace the example origin with the exact origin used by the UI, including any
+non-default port. The list replaces the default allowance for other loopback
+origins, but the API's own origins remain allowed. Use an empty list to allow
+only the API's own origins. Requests without an `Origin` header still follow the
+existing Host policy. Wildcards, paths and credentials are not accepted in the list.
+The allowlist does not disable Host validation or enable any POST endpoints.
+
+Both rate values must be positive. Omit the section to keep the standard per-client
+budget of 600 requests in a burst and 100 per second. A higher value requires a
+loopback bind. Do not expose a relaxed listener through a public proxy.
+
 #### Request rate limiting
 
 Every client IP address is served with its own token-bucket request budget: a burst of 600 requests, refilled at 100 requests per second. A request that finds the budget spent is answered with `429 Too Many Requests` (with a `Retry-After` hint) without being processed. The limits are sized so that an explorer (including one whose traffic arrives through a reverse proxy, sharing the proxy's address) is unaffected in normal use, while a flood of requests from a single address — for example, hammering the transaction submission endpoint where it is enabled, or the expensive listings — is rejected once the budget is spent.

@@ -4,6 +4,14 @@ All notable changes to the API server will be documented in this file.
 
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.5.2]
+
+### Added
+- `--security-config` accepts a TOML file with the Explorer's exact browser origin
+  allowlist and per-client request budget. Without it, all existing defaults and
+  endpoint contracts are unchanged. Higher budgets require a loopback listener.
+  This change does not require a database migration or rescan.
+
 ## [1.5.0]
 
 ### Changed

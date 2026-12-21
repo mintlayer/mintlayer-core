@@ -322,8 +322,10 @@ dependencies = [
  "test-utils",
  "thiserror 1.0.69",
  "tokio",
+ "toml",
  "tower",
  "tower-http 0.5.2",
+ "url",
  "utils",
  "utils-networking",
 ]

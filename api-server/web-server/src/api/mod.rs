@@ -72,6 +72,8 @@ struct BrowserRequestPolicy {
     /// The `scheme://host:port` origins of this server, lowercased (e.g.
     /// `http://127.0.0.1:3000`), derived from the listening address.
     own_origins: Arc<[String]>,
+    /// If set, replaces the default allowance for other loopback origins.
+    allowed_origins: Option<Arc<[String]>>,
     /// Whether the server is bound to a loopback address; only then is the `Host`
     /// header validated against the loopback names of the listening port (see the type
     /// documentation).
@@ -104,6 +106,7 @@ impl BrowserRequestPolicy {
         }
         Self {
             own_origins: origins.into(),
+            allowed_origins: None,
             strict_host_validation: listener_addr.ip().is_loopback(),
             // Note: a wildcard bind is reachable through the loopback names too, so a
             // loopback-named Host is legitimate there and cannot be rejected.
@@ -182,11 +185,14 @@ impl BrowserRequestPolicy {
     }
 
     /// Whether the given `Origin` header value names an origin a browser request may
-    /// come from: an origin of this server itself, or any loopback origin (a tool
-    /// running on the same machine).
+    /// come from: this server itself, an explicitly configured origin, or (when
+    /// no list is configured) any loopback origin.
     fn origin_allowed(&self, origin: &str) -> bool {
         if self.own_origins.iter().any(|own| own.eq_ignore_ascii_case(origin)) {
             return true;
+        }
+        if let Some(origins) = &self.allowed_origins {
+            return origins.iter().any(|allowed| allowed == origin);
         }
         match parse_authority(origin) {
             Some((host, _port)) => is_loopback_host(&host),
@@ -304,14 +310,59 @@ pub fn web_server<
     socket: TcpListener,
     state: ApiServerWebServerState<Arc<T>, Arc<R>>,
     enable_post_endpoints: bool,
-) -> axum::serve::Serve<
+) -> WebServer {
+    web_server_with_security(socket, state, enable_post_endpoints, &Default::default())
+        .expect("the default security configuration is valid for all listeners")
+}
+
+pub type WebServer = axum::serve::Serve<
     axum::extract::connect_info::IntoMakeServiceWithConnectInfo<Router, SocketAddr>,
     axum::middleware::AddExtension<Router, axum::extract::ConnectInfo<SocketAddr>>,
-> {
-    // The per-client address of the connection is required by the per-client address
-    // bound of the stream subscribers.
+>;
+
+/// Start the web server with explicit security settings, leaving the API routes unchanged.
+pub fn web_server_with_security<
+    T: ApiServerStorage + Send + Sync + 'static,
+    R: TxSubmitClient + MempoolQueryClient + Send + Sync + 'static,
+>(
+    socket: TcpListener,
+    state: ApiServerWebServerState<Arc<T>, Arc<R>>,
+    enable_post_endpoints: bool,
+    security: &crate::config::WebSecurityConfig,
+) -> Result<WebServer, String> {
     let listener_addr = socket.local_addr().expect("the web server listener is bound");
-    let policy = BrowserRequestPolicy::new(listener_addr);
+    security.validate_listener(listener_addr)?;
+
+    let routes = Router::new()
+        .route("/", get(server_status))
+        .nest("/api/v2", api::v2::routes(enable_post_endpoints))
+        .fallback(bad_request)
+        .with_state(state);
+    let routes = apply_security(routes, listener_addr, security);
+
+    // The HTTP rate limit and SSE subscriber limits use the connection's address.
+    Ok(axum::serve(
+        socket,
+        routes.into_make_service_with_connect_info::<SocketAddr>(),
+    ))
+}
+
+fn apply_security(
+    routes: Router,
+    listener_addr: SocketAddr,
+    security: &crate::config::WebSecurityConfig,
+) -> Router {
+    let mut policy = BrowserRequestPolicy::new(listener_addr);
+    policy.allowed_origins = security.allowed_origins.clone().map(Into::into);
+    let limiter =
+        security
+            .rate_limit
+            .map_or_else(api::rate_limit::RequestRateLimiter::new, |limit| {
+                api::rate_limit::RequestRateLimiter::from_budget(
+                    limit.burst.get(),
+                    limit.refill_per_second.get(),
+                )
+            });
 
     // Note: cross-origin browser requests are rejected by the middleware below; the
     // CORS layer only matters for the allowed (local) origins, where it lets such a
@@ -326,11 +377,7 @@ pub fn web_server<
             }
         }));
 
-    let routes = Router::new()
-        .route("/", get(server_status))
-        .nest("/api/v2", api::v2::routes(enable_post_endpoints))
-        .fallback(bad_request)
-        .with_state(state)
+    routes
         .layer(cors_layer)
         // Note: the per-client request rate limit sits inside the CORS and the browser
         // request policy layers, so that the requests they reject do not consume the
@@ -338,7 +385,7 @@ pub fn web_server<
         // covered (including the unauthenticated POST /transaction when it is enabled);
         // see api::rate_limit for the limits and their rationale.
         .layer(axum::middleware::from_fn_with_state(
-            api::rate_limit::RequestRateLimiter::new(),
+            limiter,
             api::rate_limit::limit_request_rate,
         ))
         .layer(axum::middleware::from_fn_with_state(
@@ -348,12 +395,7 @@ pub fn web_server<
         // Defense-in-depth: map an unexpected handler panic to a 500 response
         // instead of tearing down the serving task. Note this only takes effect
         // when the process is built with an unwinding panic strategy.
-        .layer(CatchPanicLayer::new());
-
-    axum::serve(
-        socket,
-        routes.into_make_service_with_connect_info::<SocketAddr>(),
-    )
+        .layer(CatchPanicLayer::new())
 }
 
 #[cfg(test)]
@@ -381,6 +423,83 @@ mod tests {
             );
         }
         headers
+    }
+
+    #[tokio::test]
+    async fn configured_browser_origins_preserve_host_checks_and_legacy_defaults() {
+        use tower::ServiceExt as _;
+
+        let address = "127.0.0.1:3000".parse().unwrap();
+        let configured =
+            crate::config::WebSecurityConfig::parse("allowed_origins = ['http://localhost:5173']")
+                .unwrap();
+        let defaults = crate::config::WebSecurityConfig::default();
+        for (config, host, origin, status, cors) in [
+            (
+                &defaults,
+                "localhost:3000",
+                "http://localhost:5174",
+                StatusCode::OK,
+                true,
+            ),
+            (
+                &defaults,
+                "localhost:3000",
+                "https://example.com",
+                StatusCode::FORBIDDEN,
+                false,
+            ),
+            (
+                &configured,
+                "localhost:3000",
+                "http://localhost:5173",
+                StatusCode::OK,
+                true,
+            ),
+            (
+                &configured,
+                "localhost:3000",
+                "http://localhost:5174",
+                StatusCode::FORBIDDEN,
+                false,
+            ),
+            (
+                &configured,
+                "localhost:3000",
+                "http://localhost:3000",
+                StatusCode::OK,
+                true,
+            ),
+            (
+                &configured,
+                "example.com:3000",
+                "http://localhost:5173",
+                StatusCode::FORBIDDEN,
+                false,
+            ),
+        ] {
+            let response = apply_security(
+                Router::new().route("/", get(server_status)),
+                address,
+                config,
+            )
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, host)
+                    .header(header::ORIGIN, origin)
+                    .extension(axum::extract::ConnectInfo(address))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), status, "{host} {origin}");
+            assert_eq!(
+                response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                cors.then(|| HeaderValue::from_str(origin).unwrap()).as_ref(),
+            );
+        }
     }
 
     #[test]

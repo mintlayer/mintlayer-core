@@ -13,9 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod api;
-mod error;
-
 use api_server_common::RedactedSummary;
 use api_server_common::storage::impls::postgres::{
     PostgresStreamEventSource, TransactionalApiServerPostgresStorage,
@@ -23,7 +20,10 @@ use api_server_common::storage::impls::postgres::{
 use api_server_common::streaming::StreamEventsChannel;
 use api_web_server::{
     ApiServerWebServerState, CachedValues, MempoolQueryClient, StreamEventsHandle, TxSubmitClient,
-    api::web_server, config::ApiServerWebServerConfig, streaming, tx_dependency_ordering,
+    api::web_server_with_security,
+    config::{ApiServerWebServerConfig, WebSecurityConfig},
+    error::ApiServerWebServerInitError,
+    streaming, tx_dependency_ordering,
 };
 use common::{
     chain::config::{Builder, ChainType},
@@ -35,8 +35,6 @@ use node_lib::default_rpc_config;
 use rpc::RpcAuthData;
 use std::sync::{Arc, RwLock};
 use utils::{cookie::COOKIE_FILENAME, default_data_dir::default_data_dir_for_chain};
-
-use crate::error::ApiServerWebServerInitError;
 
 utils::enable_rust_backtrace!();
 
@@ -71,6 +69,18 @@ async fn main() -> Result<(), ApiServerWebServerInitError> {
         "Command line options (secrets omitted): {}",
         args.redacted_summary(),
     );
+
+    let bind_address = args.bind_address.unwrap_or_default();
+    let security = args
+        .security_config
+        .as_deref()
+        .map(WebSecurityConfig::load)
+        .transpose()
+        .map_err(ApiServerWebServerInitError::InvalidConfig)?
+        .unwrap_or_default();
+    security
+        .validate_listener(*bind_address)
+        .map_err(ApiServerWebServerInitError::InvalidConfig)?;
 
     let chain_type: ChainType = args.network.into();
     let chain_config = Arc::new(Builder::new(chain_type).build());
@@ -187,8 +197,10 @@ async fn main() -> Result<(), ApiServerWebServerInitError> {
         stream_events,
     };
 
-    let listener = args.bind_address.unwrap_or_default().tcp_listener().await?;
-    web_server(listener, state, args.enable_post_routes).await?;
+    let listener = bind_address.tcp_listener().await?;
+    web_server_with_security(listener, state, args.enable_post_routes, &security)
+        .map_err(ApiServerWebServerInitError::InvalidConfig)?
+        .await?;
 
     Ok(())
 }

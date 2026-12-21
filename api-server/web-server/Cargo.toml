@@ -29,6 +29,8 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true }
+toml.workspace = true
+url = "2.5"
 tower-http = { workspace = true, features = ["cors", "catch-panic"] }
 
 [dev-dependencies]

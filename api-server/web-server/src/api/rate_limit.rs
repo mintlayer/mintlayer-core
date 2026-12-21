@@ -53,11 +53,11 @@ use axum::{
 /// Sized so that a browser explorer walking the listings (each page fans out to several
 /// requests) stays comfortably below it, including deployments where a reverse proxy
 /// serves many clients from one address.
-const REQUEST_RATE_LIMIT_REFILL_PER_SEC: u32 = 100;
+pub(crate) const REQUEST_RATE_LIMIT_REFILL_PER_SEC: u32 = 100;
 
 /// How many requests one client IP address may serve at once before being rate-limited
 /// (the burst size). Absorbs the bursts of an interactive explorer session.
-const REQUEST_RATE_LIMIT_BURST: u32 = 600;
+pub(crate) const REQUEST_RATE_LIMIT_BURST: u32 = 600;
 
 /// The maximum number of client addresses tracked at the same time; the bound keeps the
 /// limiter's memory fixed whatever the number of addresses requests come from.
@@ -101,9 +101,13 @@ impl Default for RequestRateLimiter {
 
 impl RequestRateLimiter {
     pub(crate) fn new() -> Self {
+        Self::from_budget(REQUEST_RATE_LIMIT_BURST, REQUEST_RATE_LIMIT_REFILL_PER_SEC)
+    }
+
+    pub(crate) fn from_budget(burst: u32, refill_per_second: u32) -> Self {
         Self::with_limits(
-            REQUEST_RATE_LIMIT_BURST,
-            REQUEST_RATE_LIMIT_REFILL_PER_SEC,
+            burst,
+            refill_per_second,
             MAX_TRACKED_ADDRESSES,
             ADDRESS_STALE_AFTER,
         )

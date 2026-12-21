@@ -13,7 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{net::SocketAddr, ops::Deref};
+mod security;
+
+pub use security::WebSecurityConfig;
+
+use std::{net::SocketAddr, ops::Deref, path::PathBuf};
 
 use clap::Parser;
 
@@ -58,6 +62,10 @@ pub struct ApiServerWebServerConfig {
     /// Default: `127.0.0.1:3000`
     #[clap(long)]
     pub bind_address: Option<ListenAddress>,
+
+    /// Optional TOML file for Explorer rate limiting and allowed browser origins.
+    #[clap(long)]
+    pub security_config: Option<PathBuf>,
 
     /// Postgres config values
     #[clap(flatten)]
@@ -134,6 +142,7 @@ impl std::fmt::Debug for ApiServerWebServerConfig {
         let Self {
             network,
             bind_address,
+            security_config,
             postgres_config,
             enable_post_routes,
             node_rpc_address,
@@ -148,6 +157,7 @@ impl std::fmt::Debug for ApiServerWebServerConfig {
         f.debug_struct("ApiServerWebServerConfig")
             .field("network", network)
             .field("bind_address", bind_address)
+            .field("security_config", security_config)
             .field("postgres_config", postgres_config)
             .field("enable_post_routes", enable_post_routes)
             .field("node_rpc_address", node_rpc_address)
@@ -196,6 +206,7 @@ mod tests {
         const NON_SECRET_OPTIONS: &[&str] = &[
             "network",
             "bind-address",
+            "security-config",
             "enable-post-routes",
             "node-rpc-address",
             "node-rpc-cookie-file",
@@ -222,6 +233,7 @@ mod tests {
             bind_address: Some(ListenAddress {
                 socket: "127.0.0.1:3000".parse().unwrap(),
             }),
+            security_config: None,
             postgres_config: PostgresConfig {
                 postgres_host: "dbhost".to_string(),
                 postgres_port: 5432,
@@ -269,6 +281,7 @@ mod tests {
         let args = ApiServerWebServerConfig {
             network: Network::Mainnet,
             bind_address: None,
+            security_config: None,
             postgres_config: PostgresConfig {
                 postgres_host: "localhost".to_string(),
                 postgres_port: 5432,
