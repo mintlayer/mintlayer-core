@@ -12,6 +12,11 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
   endpoint contracts are unchanged. Higher budgets require a loopback listener.
   This change does not require a database migration or rescan.
 
+### Fixed
+- Node-backed REST endpoints recover after the node restarts without restarting
+  the Explorer. An interrupted request can still fail; transaction submissions
+  are never automatically replayed.
+
 ## [1.5.0]
 
 ### Changed

@@ -34,6 +34,7 @@ url = "2.5"
 tower-http = { workspace = true, features = ["cors", "catch-panic"] }
 
 [dev-dependencies]
+rpc = { path = "../../rpc/", features = ["test-support"] }
 chainstate-test-framework = { path = "../../chainstate/test-framework" }
 randomness = { path = "../../randomness" }
 rstest.workspace = true

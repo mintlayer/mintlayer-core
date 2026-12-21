@@ -19,7 +19,7 @@ use api_server_common::storage::impls::postgres::{
 };
 use api_server_common::streaming::StreamEventsChannel;
 use api_web_server::{
-    ApiServerWebServerState, CachedValues, StreamEventsHandle,
+    ApiServerWebServerState, CachedValues, RestNodeClient, StreamEventsHandle,
     api::web_server_with_security,
     config::{ApiServerWebServerConfig, WebSecurityConfig},
     error::ApiServerWebServerInitError,
@@ -30,7 +30,6 @@ use common::{
     primitives::time::Time,
 };
 use logging::log;
-use node_comm::make_rpc_client;
 use node_lib::default_rpc_config;
 use rpc::RpcAuthData;
 use std::sync::{Arc, RwLock};
@@ -156,22 +155,18 @@ async fn main() -> Result<(), ApiServerWebServerInitError> {
         || default_rpc_config(&chain_config).bind_address.expect("Can't fail").into();
     let rpc_address = args.node_rpc_address.unwrap_or_else(default_rpc_bind_address);
 
-    // The mempool bridge gets its own dedicated connection to the node, isolated from the
-    // connection used by the REST endpoints: a lost subscription (or a lost connection in
-    // general) is re-established by the bridge without affecting the REST traffic; the
-    // connection parameters are kept so that the bridge can re-create its client, which is the
-    // only way to recover a jsonrpsee WS client after its connection has been closed. Note that
-    // the REST client is not re-created: after a node outage the REST endpoints return errors
-    // until the web server is restarted (the client is baked into the server state).
+    // The event bridge and the REST endpoints use separate node connections.
+    // Both can reconnect after a node outage without restarting the Explorer.
     let mempool_bridge_connection = streaming::MempoolBridgeConnection::new(
         Arc::clone(&chain_config),
         rpc_address.to_string(),
         rpc_auth.clone(),
     );
 
-    let rpc_client = make_rpc_client(chain_config.clone(), rpc_address.to_string(), rpc_auth)
-        .await
-        .map_err(ApiServerWebServerInitError::RpcError)?;
+    let rpc_client =
+        RestNodeClient::connect(Arc::clone(&chain_config), rpc_address.to_string(), rpc_auth)
+            .await
+            .map_err(ApiServerWebServerInitError::RpcError)?;
 
     let rpc_client = Arc::new(rpc_client);
 

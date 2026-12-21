@@ -16,10 +16,12 @@
 pub mod api;
 pub mod config;
 pub mod error;
+mod rest_node_client;
 pub mod streaming;
 pub mod tx_dependency_ordering;
 
 pub use error::ApiServerWebServerError;
+pub use rest_node_client::RestNodeClient;
 pub use streaming::{StreamEventsHandle, StreamingConfig};
 
 use common::{
