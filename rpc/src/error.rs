@@ -18,7 +18,10 @@
 use std::fmt::Display;
 
 /// RPC error
-use jsonrpsee::types::{ErrorObject, ErrorObjectOwned, error::CALL_EXECUTION_FAILED_CODE};
+use jsonrpsee::types::{
+    ErrorObject, ErrorObjectOwned,
+    error::{CALL_EXECUTION_FAILED_CODE, INVALID_PARAMS_CODE},
+};
 
 /// The Result type with RPC-specific error.
 pub type RpcResult<T> = jsonrpsee::core::RpcResult<T>;
@@ -26,6 +29,11 @@ pub type RpcCallResult<T> = std::result::Result<T, jsonrpsee::MethodsError>;
 pub type RpcClientResult<T> = std::result::Result<T, jsonrpsee::core::ClientError>;
 pub type Error = ErrorObjectOwned;
 pub type ClientError = jsonrpsee::core::ClientError;
+
+/// Report an invalid parameter without exposing the RPC backend to callers.
+pub fn invalid_params(message: impl Into<String>) -> Error {
+    Error::owned(INVALID_PARAMS_CODE, message.into(), None::<()>)
+}
 
 /// Classification of client errors into connection-level and application-level failures.
 ///

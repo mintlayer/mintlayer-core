@@ -19,11 +19,11 @@ use api_server_common::storage::impls::postgres::{
 };
 use api_server_common::streaming::StreamEventsChannel;
 use api_web_server::{
-    ApiServerWebServerState, CachedValues, MempoolQueryClient, StreamEventsHandle, TxSubmitClient,
+    ApiServerWebServerState, CachedValues, StreamEventsHandle,
     api::web_server_with_security,
     config::{ApiServerWebServerConfig, WebSecurityConfig},
     error::ApiServerWebServerInitError,
-    streaming, tx_dependency_ordering,
+    streaming,
 };
 use common::{
     chain::config::{Builder, ChainType},

@@ -849,17 +849,13 @@ where
         limit: Option<u32>,
         cursor: Option<BlockInfo>,
     ) -> rpc::RpcResult<CreatedBlockHistoryPage> {
-        use jsonrpsee::types::error::INVALID_PARAMS_CODE;
-
         const DEFAULT_LIMIT: u32 = 100;
         const MAX_LIMIT: u32 = 1000;
         let limit = limit.unwrap_or(DEFAULT_LIMIT);
         if !(1..=MAX_LIMIT).contains(&limit) {
-            return Err(rpc::Error::owned(
-                INVALID_PARAMS_CODE,
-                format!("limit must be between 1 and {MAX_LIMIT}"),
-                None::<()>,
-            ));
+            return Err(rpc::invalid_params(format!(
+                "limit must be between 1 and {MAX_LIMIT}"
+            )));
         }
         let limit = NonZeroUsize::new(limit as usize).expect("validated page limit");
         let result = self
@@ -868,11 +864,7 @@ where
         match result {
             Err(RpcError::Controller(ControllerError::WalletError(
                 err @ WalletError::InvalidCreatedBlocksCursor,
-            ))) => Err(rpc::Error::owned(
-                INVALID_PARAMS_CODE,
-                err.to_string(),
-                None::<()>,
-            )),
+            ))) => Err(rpc::invalid_params(err.to_string())),
             result => rpc::handle_result(result),
         }
     }

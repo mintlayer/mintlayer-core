@@ -41,6 +41,7 @@ use logging::log;
 
 pub use error::{
     ClientError, ClientErrorExt, Error, RpcCallResult, RpcClientResult, RpcResult, handle_result,
+    invalid_params,
 };
 
 pub use jsonrpsee::{core::server::Methods, proc_macros::rpc};
