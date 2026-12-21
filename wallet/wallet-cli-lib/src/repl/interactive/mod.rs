@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod history;
 mod key_bindings;
 pub mod log;
 mod wallet_completion_menu;
@@ -26,9 +27,9 @@ use itertools::Itertools;
 use std::sync::Arc;
 
 use reedline::{
-    DefaultPrompt, DefaultValidator, EditMode, Emacs, FileBackedHistory, History, ListMenu,
-    MenuBuilder, Reedline, ReedlineMenu, Signal, Vi, default_emacs_keybindings,
-    default_vi_insert_keybindings, default_vi_normal_keybindings,
+    DefaultPrompt, DefaultValidator, EditMode, Emacs, History, ListMenu, MenuBuilder, Reedline,
+    ReedlineMenu, Signal, Vi, default_emacs_keybindings, default_vi_insert_keybindings,
+    default_vi_normal_keybindings,
 };
 
 use tokio::sync::{mpsc, oneshot};
@@ -46,8 +47,8 @@ use crate::{
 
 const HISTORY_MAX_LINES: usize = 1000;
 
-/// The history file stores entered command lines, which can include the seed phrase and
-/// passphrases, so it must not be readable by anyone but the owner.
+/// History files from older versions may contain entered secrets; the current
+/// history still contains private wallet activity and is restricted to the owner.
 #[cfg(unix)]
 fn restrict_history_file_permissions(file_name: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -277,8 +278,12 @@ pub fn run<N: NodeInterface>(
 
     let history = if let Some(file_name) = history_file {
         let h: Box<dyn History> = Box::new(
-            FileBackedHistory::with_file(HISTORY_MAX_LINES, file_name.clone())
-                .map_err(|e| WalletCliError::FileError(file_name.clone(), e.to_string()))?,
+            history::WalletHistory::with_file(
+                HISTORY_MAX_LINES,
+                file_name.clone(),
+                Arc::clone(&repl_command),
+            )
+            .map_err(|e| WalletCliError::FileError(file_name.clone(), e.to_string()))?,
         );
         restrict_history_file_permissions(&file_name)
             .map_err(|e| WalletCliError::FileError(file_name, e.to_string()))?;
@@ -638,7 +643,8 @@ mod view_hook_tests {
         let history_path = dir.join("history.txt");
 
         let _history =
-            FileBackedHistory::with_file(HISTORY_MAX_LINES, history_path.clone()).unwrap();
+            reedline::FileBackedHistory::with_file(HISTORY_MAX_LINES, history_path.clone())
+                .unwrap();
         restrict_history_file_permissions(&history_path).unwrap();
 
         let mode = std::fs::metadata(&history_path).unwrap().permissions().mode();

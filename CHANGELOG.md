@@ -34,6 +34,9 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
   preset; the batch size cap is unchanged. Both values must be positive.
 
 ### Fixed
+- The wallet CLI no longer saves commands containing seed phrases, passphrases,
+  passwords, private keys, or HTLC secrets to its optional history file. Existing
+  history entries are not removed; treat older history files as sensitive.
 - The wallet rejects new Classic Multisig registrations containing repeated signer
   keys. This does not change how wallets load saved registrations or how nodes
   validate spends of existing outputs.
