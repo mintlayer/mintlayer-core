@@ -1,6 +1,6 @@
 # RPC documentation for Mintlayer node developer functions
 
-Version `1.5.1`.
+Version `1.5.2`.
 
 These functions are used for testing and only enabled in regtest.
 

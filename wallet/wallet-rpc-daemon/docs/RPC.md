@@ -1,6 +1,6 @@
 # RPC documentation for Mintlayer node wallet
 
-Version `1.5.1`.
+Version `1.5.2`.
 
 ## Module `WalletRpc`
 

@@ -168,7 +168,7 @@ Note that the event pump behind the stream uses the PostgreSQL LISTEN/NOTIFY mec
 
 The API serves no web pages of its own, so a request that carries an `Origin` header is a browser request issued by some other site. To protect the default localhost-bound deployment against drive-by requests from visited web pages (and against DNS rebinding), the web server rejects such requests:
 
-- Requests with an `Origin` header are only accepted from the origin of the server itself (derived from `--bind-address`) or from other loopback addresses (local tools running on the same machine). Requests naming any other origin are answered with `403 Forbidden`.
+- By default, requests with an `Origin` header are only accepted from the origin of the server itself (derived from `--bind-address`) or from other loopback addresses (local tools running on the same machine). Requests naming any other origin are answered with `403 Forbidden`.
 - When the server is bound to a loopback address, the `Host` header must name a loopback host on the listening port (`127.0.0.1:3000`, `localhost:3000`, `[::1]:3000` for the default binding), which defeats DNS rebinding. On other bindings the operator's domain names are accepted (the server cannot know them), but a `Host` header naming a loopback host is rejected, since the server is not reachable through a loopback name there (a wildcard bind `0.0.0.0`/`::` is reachable through them, so no `Host` restriction applies there).
 
 Requests that carry no `Origin` header (curl, server-to-server clients, same-origin tools) are not affected.
@@ -177,19 +177,20 @@ Requests that carry no `Origin` header (curl, server-to-server clients, same-ori
 
 The web server accepts a TOML file via `--security-config /path/to/security.toml`.
 Without it, the request budget, browser origin policy and Host checks are unchanged.
-For a local Nexus UI served from `http://localhost:5173`, for example:
+For Nexus Desktop using its default UI port, for example:
 
 ```toml
-allowed_origins = ["http://localhost:5173"]
+allowed_origins = ["http://localhost:14321"]
 
 [rate_limit]
 burst = 1200
 refill_per_second = 200
 ```
 
-Replace the example origin with the exact origin used by the UI, including any
-non-default port. The list replaces the default allowance for other loopback
-origins, but the API's own origins remain allowed. Use an empty list to allow
+Use the exact origin launched by Nexus if it selects another port. The launcher
+can pass the config path as `ML_API_WEB_SRV_SECURITY_CONFIG` or via the flag.
+The list replaces the default allowance for other loopback origins, but the API's
+own origins remain allowed. Use an empty list to allow
 only the API's own origins. Requests without an `Origin` header still follow the
 existing Host policy. Wildcards, paths and credentials are not accepted in the list.
 The allowlist does not disable Host validation or enable any POST endpoints.
@@ -204,7 +205,9 @@ Every client IP address is served with its own token-bucket request budget: a bu
 
 The limiter tracks at most 65536 client addresses at a time; a client cannot grow its memory by connecting from many addresses at once (addresses idle for over an hour can be evicted when the bound is hit, and while the bound stays exhausted, further new addresses are not served).
 
-If you intentionally expose the API to browser applications served from another origin (for example, an explorer front end on a different domain), front the web server with a reverse proxy that strips or rewrites the `Origin` header of the requests it forwards (and serves the API on the same origin as the front end, or as a path of it). Barring that, the browser clients of such a deployment receive `403` responses to every cross-origin request.
+If a browser application is served from a different origin, explicitly list that
+origin or serve the API and front end under a shared origin through a reverse
+proxy. Requests from other browser origins are rejected.
 
 ### Testing the API web server
 

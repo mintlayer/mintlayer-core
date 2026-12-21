@@ -64,9 +64,8 @@ use crate::{
 /// accepted — but the server is provably not reachable through a loopback name there,
 /// so a `Host` header naming one is a rebinding-shaped (or misrouted) request and is
 /// rejected; a wildcard bind (`0.0.0.0`/`::`) is reachable through the loopback names,
-/// so its requests carry no `Host` restriction. Operators exposing the API beyond the
-/// loopback (or serving a browser application from another origin) are expected to
-/// front the server with a reverse proxy that strips or rewrites the `Origin` header.
+/// so its requests carry no `Host` restriction. Operators serving a browser app from
+/// a different origin can explicitly allow it or serve both under the same origin.
 #[derive(Clone)]
 struct BrowserRequestPolicy {
     /// The `scheme://host:port` origins of this server, lowercased (e.g.
@@ -431,7 +430,7 @@ mod tests {
 
         let address = "127.0.0.1:3000".parse().unwrap();
         let configured =
-            crate::config::WebSecurityConfig::parse("allowed_origins = ['http://localhost:5173']")
+            crate::config::WebSecurityConfig::parse("allowed_origins = ['http://localhost:14321']")
                 .unwrap();
         let defaults = crate::config::WebSecurityConfig::default();
         for (config, host, origin, status, cors) in [
@@ -452,7 +451,7 @@ mod tests {
             (
                 &configured,
                 "localhost:3000",
-                "http://localhost:5173",
+                "http://localhost:14321",
                 StatusCode::OK,
                 true,
             ),
@@ -473,7 +472,7 @@ mod tests {
             (
                 &configured,
                 "example.com:3000",
-                "http://localhost:5173",
+                "http://localhost:14321",
                 StatusCode::FORBIDDEN,
                 false,
             ),
