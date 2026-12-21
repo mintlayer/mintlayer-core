@@ -32,6 +32,12 @@ pub struct RpcConfigFile {
     /// Higher JSON-RPC method budget for a dedicated authenticated loopback listener.
     pub local_scanner_catch_up: Option<bool>,
 
+    /// Optional HTTP request budget (before authentication).
+    pub http_rate_limit: Option<rpc::RateLimitConfig>,
+
+    /// Optional JSON-RPC method budget (shared across HTTP, batches and WebSocket).
+    pub method_rate_limit: Option<rpc::RateLimitConfig>,
+
     /// Address to bind http RPC to
     pub bind_address: Option<SocketAddr>,
 
@@ -62,6 +68,8 @@ impl RpcConfigFile {
             bind_address,
             rpc_enabled,
             local_scanner_catch_up,
+            http_rate_limit,
+            method_rate_limit,
             username,
             password,
             cookie_file,
@@ -82,6 +90,8 @@ impl RpcConfigFile {
             bind_address: Some(bind_address),
             rpc_enabled: Some(rpc_enabled),
             local_scanner_catch_up: options.rpc_local_scanner_catch_up.or(local_scanner_catch_up),
+            http_rate_limit,
+            method_rate_limit,
             username,
             password,
             cookie_file,

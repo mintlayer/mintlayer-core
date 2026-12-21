@@ -268,8 +268,11 @@ fn create_rpc_builder(
     let local_scanner_catch_up = config.local_scanner_catch_up.unwrap_or(false);
     // Reject an invalid bind before creating or replacing the RPC cookie file.
     anyhow::ensure!(
-        !local_scanner_catch_up || bind_address.ip().is_loopback(),
-        "Local scanner catch-up requires an authenticated loopback RPC listener"
+        bind_address.ip().is_loopback()
+            || !(local_scanner_catch_up
+                || config.http_rate_limit.is_some_and(rpc::RateLimitConfig::is_above_default)
+                || config.method_rate_limit.is_some_and(rpc::RateLimitConfig::is_above_default)),
+        "Local scanner catch-up and raised rate limits require an authenticated loopback RPC listener"
     );
     let creds = RpcCreds::new(
         data_dir,
@@ -278,7 +281,8 @@ fn create_rpc_builder(
         config.cookie_file.as_deref(),
     )?;
     Ok(rpc::Builder::new(bind_address, Some(creds))
-        .with_local_scanner_catch_up(local_scanner_catch_up))
+        .with_local_scanner_catch_up(local_scanner_catch_up)
+        .with_rate_limits(config.http_rate_limit, config.method_rate_limit))
 }
 
 /// Restricts the permissions of log files left by earlier versions (which may hold
@@ -851,6 +855,50 @@ mod tests {
         let err = create_rpc_builder(&rpc_config, &chain, dir.path()).err().unwrap();
         assert!(err.to_string().contains("loopback RPC listener"));
         assert_eq!(std::fs::read(cookie_path).unwrap(), original);
+    }
+
+    #[test]
+    fn rpc_rate_limits_require_loopback_only_when_raised() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let chain = common::chain::config::create_mainnet();
+        let cookie_path = dir.path().join("existing.cookie");
+        std::fs::write(&cookie_path, b"existing-cookie-fixture").unwrap();
+
+        for (bind, burst, rate, accepted) in [
+            ("0.0.0.0:0", 513, 128, false),
+            ("0.0.0.0:0", 512, 129, false),
+            ("0.0.0.0:0", 256, 64, true),
+            ("127.0.0.1:0", 1024, 256, true),
+        ] {
+            for bucket in ["http_rate_limit", "method_rate_limit"] {
+                let config: RpcConfigFile = toml::from_str(&format!(
+                    "bind_address = '{bind}'\n[{bucket}]\nburst = {burst}\nrefill_per_second = {rate}"
+                ))
+                .unwrap();
+                let config = RpcConfigFile {
+                    cookie_file: Some(cookie_path.to_str().unwrap().to_owned()),
+                    ..config
+                };
+                let config =
+                    RpcConfigFile::with_run_options(&chain, config, &RunOptions::default());
+                let result = create_rpc_builder(&config, &chain, dir.path());
+                if accepted {
+                    assert!(result.is_ok(), "{bucket} on {bind}");
+                } else {
+                    assert!(result.err().unwrap().to_string().contains("loopback RPC listener"));
+                    assert_eq!(
+                        std::fs::read(&cookie_path).unwrap(),
+                        b"existing-cookie-fixture"
+                    );
+                }
+            }
+        }
+        assert!(
+            toml::from_str::<RpcConfigFile>(
+                "[http_rate_limit]\nburst = 0\nrefill_per_second = 128"
+            )
+            .is_err()
+        );
     }
 
     // The guard of [`file_writer_settings`]: a log file claimed by one instance must not

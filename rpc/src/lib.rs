@@ -61,6 +61,8 @@ pub mod test_support {
     pub use jsonrpsee::types::error::{CALL_EXECUTION_FAILED_CODE, INTERNAL_ERROR_CODE};
 }
 
+pub use rpc_rate_limit::RateLimitConfig;
+
 /// The RPC subsystem builder. Used to populate the RPC server with method handlers.
 pub struct Builder {
     http_bind_address: SocketAddr,
@@ -68,6 +70,8 @@ pub struct Builder {
     creds: Option<RpcCreds>,
     method_list_name: Option<&'static str>,
     local_scanner_catch_up: bool,
+    http_rate_limit: Option<RateLimitConfig>,
+    method_rate_limit: Option<RateLimitConfig>,
 }
 
 impl Builder {
@@ -81,6 +85,8 @@ impl Builder {
             creds,
             method_list_name: None,
             local_scanner_catch_up: false,
+            http_rate_limit: None,
+            method_rate_limit: None,
         }
     }
 
@@ -103,6 +109,18 @@ impl Builder {
         self
     }
 
+    /// Set explicit rate limits. An explicit method limit takes precedence over the
+    /// scanner catch-up preset. Raising either budget requires authenticated loopback.
+    pub fn with_rate_limits(
+        mut self,
+        http: Option<RateLimitConfig>,
+        method: Option<RateLimitConfig>,
+    ) -> Self {
+        self.http_rate_limit = http;
+        self.method_rate_limit = method;
+        self
+    }
+
     /// Build the RPC server and get the RPC object
     pub async fn build(mut self) -> anyhow::Result<Rpc> {
         if let Some(method_list_name) = self.method_list_name {
@@ -115,6 +133,8 @@ impl Builder {
             self.methods,
             self.creds,
             self.local_scanner_catch_up,
+            self.http_rate_limit,
+            self.method_rate_limit,
         )
         .await
     }
@@ -155,12 +175,19 @@ impl Rpc {
         methods: Methods,
         creds: Option<RpcCreds>,
         local_scanner_catch_up: bool,
+        http_rate_limit: Option<RateLimitConfig>,
+        method_rate_limit: Option<RateLimitConfig>,
     ) -> anyhow::Result<Self> {
+        let raises_budget = http_rate_limit.is_some_and(RateLimitConfig::is_above_default)
+            || method_rate_limit.is_some_and(RateLimitConfig::is_above_default);
         anyhow::ensure!(
-            !local_scanner_catch_up || (http_bind_addr.ip().is_loopback() && creds.is_some()),
-            "Local scanner catch-up requires an authenticated loopback RPC listener"
+            !(local_scanner_catch_up || raises_budget)
+                || (http_bind_addr.ip().is_loopback() && creds.is_some()),
+            "Local scanner catch-up and raised rate limits require an authenticated loopback RPC listener"
         );
-        let method_rate_limit = if local_scanner_catch_up {
+        let method_rate_limit = if let Some(config) = method_rate_limit {
+            rpc_rate_limit::RpcRateLimitLayer::from_config(config)
+        } else if local_scanner_catch_up {
             log::info!("Local scanner catch-up RPC rate enabled on authenticated loopback");
             rpc_rate_limit::RpcRateLimitLayer::local_scanner_catch_up()
         } else {
@@ -174,7 +201,10 @@ impl Rpc {
         // which authentication attempts (and any other request) are driven is bounded
         // whatever their outcome; see rpc_rate_limit for the limits and their rationale.
         let middleware = tower::ServiceBuilder::new()
-            .layer(rpc_rate_limit::RateLimitLayer::default())
+            .layer(http_rate_limit.map_or_else(
+                rpc_rate_limit::RateLimitLayer::default,
+                rpc_rate_limit::RateLimitLayer::from_config,
+            ))
             .layer(tower::util::option_layer(auth_layer));
 
         let http = {
@@ -325,4 +355,22 @@ pub async fn new_ws_client(
 fn make_http_header_value(username: &str, password: &str) -> http::HeaderValue {
     let creds = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
     http::HeaderValue::from_str(&format!("Basic {creds}")).expect("Should not fail")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn raised_rpc_rate_requires_authentication_even_on_loopback() {
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let raised = RateLimitConfig {
+            burst: 1024.try_into().unwrap(),
+            refill_per_second: 128.try_into().unwrap(),
+        };
+        for (http, method) in [(Some(raised), None), (None, Some(raised))] {
+            let result = Builder::new(bind, None).with_rate_limits(http, method).build().await;
+            assert!(result.err().unwrap().to_string().contains("authenticated loopback"));
+        }
+    }
 }

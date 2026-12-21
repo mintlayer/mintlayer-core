@@ -69,6 +69,21 @@ const RATE_LIMIT_BURST: u32 = 512;
 /// request rate of the server and, with it, the sustained rate of authentication attempts.
 const RATE_LIMIT_REFILL_PER_SEC: u32 = 128;
 
+/// Positive token bucket settings for an RPC listener.
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitConfig {
+    pub burst: std::num::NonZeroU32,
+    pub refill_per_second: std::num::NonZeroU32,
+}
+
+impl RateLimitConfig {
+    pub fn is_above_default(self) -> bool {
+        self.burst.get() > RATE_LIMIT_BURST
+            || self.refill_per_second.get() > RATE_LIMIT_REFILL_PER_SEC
+    }
+}
+
 /// The maximum number of sub-requests jsonrpsee accepts in one batch request; larger
 /// batches are rejected with a typed RPC error before any method runs. Without this cap
 /// a single rate-limited HTTP request could carry an unbounded number of method calls.
@@ -171,6 +186,10 @@ impl Default for RateLimitLayer {
 }
 
 impl RateLimitLayer {
+    pub(crate) fn from_config(config: RateLimitConfig) -> Self {
+        Self::new(config.burst.get(), config.refill_per_second.get())
+    }
+
     fn new(capacity: u32, refill_per_sec: u32) -> Self {
         Self {
             bucket: Arc::new(TokenBucket::new(capacity, refill_per_sec)),
@@ -244,6 +263,10 @@ impl Default for RpcRateLimitLayer {
 }
 
 impl RpcRateLimitLayer {
+    pub(crate) fn from_config(config: RateLimitConfig) -> Self {
+        Self::new(config.burst.get(), config.refill_per_second.get())
+    }
+
     pub(crate) fn local_scanner_catch_up() -> Self {
         Self::new(1024, 512)
     }

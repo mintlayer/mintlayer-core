@@ -9,6 +9,30 @@ Exceptions are the API server and WASM bindings, which have their own changelogs
 
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.5.2]
+
+### Added
+- The wallet RPC method `staking_list_created_block_ids_paginated` returns staking block
+  history in pages. The existing method is unchanged.
+- Node RPC request limits can be configured independently in the node TOML file:
+
+  ```toml
+  [rpc.http_rate_limit]
+  burst = 512
+  refill_per_second = 128
+
+  [rpc.method_rate_limit]
+  burst = 1024
+  refill_per_second = 512
+  ```
+
+  Omit either section to keep its existing behavior. Both buckets default to a burst of
+  512 and refill at 128 per second. The HTTP bucket counts requests before authentication;
+  the method bucket also counts WebSocket calls and batch elements. Raising either value
+  above its default requires an authenticated loopback listener. Do not proxy such a
+  listener to other hosts. An explicit method budget overrides the scanner catch-up
+  preset; the batch size cap is unchanged. Both values must be positive.
+
 ## [1.5.1]
 
 ### Fixed
