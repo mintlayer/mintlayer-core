@@ -36,7 +36,10 @@ use rpc::types::RpcHexString;
 use wallet::account::TxInfo;
 use wallet_controller::{
     ConnectedPeer,
-    types::{BlockInfo, CreatedBlockInfo, GenericTokenTransfer, SeedWithPassPhrase, WalletInfo},
+    types::{
+        BlockInfo, CreatedBlockHistoryPage, CreatedBlockInfo, GenericTokenTransfer,
+        SeedWithPassPhrase, WalletInfo,
+    },
 };
 use wallet_types::{
     partially_signed_transaction::PartiallySignedTransaction, with_locked::WithLocked,
@@ -645,6 +648,23 @@ trait WalletRpc {
         &self,
         account: AccountArg,
     ) -> rpc::RpcResult<Vec<CreatedBlockInfo>>;
+
+    /// List blocks created through staking by the selected account, sorted by descending
+    /// height and then descending block ID. `limit` defaults to 100 and must be 1–1000.
+    /// Omit `cursor` (or pass `null`) for the first page; for subsequent pages, pass the
+    /// previous page's `next_cursor` unchanged. `next_cursor` is absent on the last page.
+    ///
+    /// This is a live view of the wallet's scanned chain, not a snapshot. If a reorg removes
+    /// the cursor block from this account's history, the RPC returns invalid params (`-32602`);
+    /// restart without a cursor. If the cursor block survives, pagination continues strictly
+    /// below it. Restart from the first page to see new or replaced blocks above the cursor.
+    #[method(name = "staking_list_created_block_ids_paginated")]
+    async fn list_created_blocks_ids_paginated(
+        &self,
+        account: AccountArg,
+        limit: Option<u32>,
+        cursor: Option<BlockInfo>,
+    ) -> rpc::RpcResult<CreatedBlockHistoryPage>;
 
     /// Issue a new non-fungible token (NFT)
     #[method(name = "token_nft_issue_new")]

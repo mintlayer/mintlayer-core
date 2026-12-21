@@ -17,7 +17,7 @@ use common::{
     chain::GenBlock,
     primitives::{BlockHeight, Id},
 };
-use rpc_description::HasValueHint;
+use rpc_description::{HasValueHint, ValueHint};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, HasValueHint)]
 pub struct CreatedBlockInfo {
@@ -30,6 +30,23 @@ pub struct CreatedBlockInfo {
 pub struct BlockInfo {
     pub id: Id<GenBlock>,
     pub height: BlockHeight,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CreatedBlockHistoryPage {
+    pub blocks: Vec<CreatedBlockInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<BlockInfo>,
+}
+
+impl HasValueHint for CreatedBlockHistoryPage {
+    const HINT_SER: ValueHint = ValueHint::Choice(&[
+        &ValueHint::Object(&[
+            ("blocks", &Vec::<CreatedBlockInfo>::HINT_SER),
+            ("next_cursor", &BlockInfo::HINT_SER),
+        ]),
+        &ValueHint::Object(&[("blocks", &Vec::<CreatedBlockInfo>::HINT_SER)]),
+    ]);
 }
 
 impl BlockInfo {

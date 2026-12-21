@@ -2287,11 +2287,54 @@ async fn create_stake_pool_and_list_pool_ids(#[case] seed: Seed) {
 
     let pool_ids = wallet.get_pools(DEFAULT_ACCOUNT_INDEX, WalletPoolsFilter::All).unwrap();
     assert_eq!(pool_ids.len(), 1);
-    let (_pool_id, pool_data) = pool_ids.first().unwrap();
+    let (pool_id, pool_data) = pool_ids.first().unwrap();
+    let pool_id = *pool_id;
     assert_eq!(
         &pool_data.utxo_outpoint,
         &UtxoOutPoint::new(OutPointSourceId::BlockReward(block3.get_id().into()), 0)
     );
+
+    let block4 = Block::new(
+        vec![],
+        block3.get_id().into(),
+        block3.timestamp(),
+        ConsensusData::PoS(Box::new(PoSData::new(
+            vec![TxInput::Utxo(UtxoOutPoint::new(
+                OutPointSourceId::BlockReward(block3.get_id().into()),
+                0,
+            ))],
+            vec![],
+            pool_id,
+            pos_data.vrf_private_key().produce_vrf_data(VRFTranscript::new(&[])),
+            common::primitives::Compact(0),
+        ))),
+        BlockReward::new(block3.block_reward().outputs().to_vec()),
+    )
+    .unwrap();
+    scan_wallet(&mut wallet, BlockHeight::new(3), vec![block4.clone()]).await;
+    let page_size = std::num::NonZeroUsize::MIN;
+    let first_page =
+        wallet.get_created_blocks_page(DEFAULT_ACCOUNT_INDEX, None, page_size).unwrap();
+    let cursor = first_page.next_cursor.unwrap();
+    assert_eq!(cursor, (BlockHeight::new(4), block4.get_id().into()));
+    let next_page = wallet
+        .get_created_blocks_page(DEFAULT_ACCOUNT_INDEX, Some(cursor), page_size)
+        .unwrap();
+    assert_eq!(
+        next_page.blocks,
+        [(BlockHeight::new(3), block3.get_id().into(), pool_id)]
+    );
+    assert!(next_page.next_cursor.is_none());
+
+    // Roll back block 4; its cursor must no longer be accepted.
+    scan_wallet(&mut wallet, BlockHeight::new(2), vec![block3.clone()]).await;
+    assert!(matches!(
+        wallet.get_created_blocks_page(DEFAULT_ACCOUNT_INDEX, Some(cursor), page_size),
+        Err(WalletError::InvalidCreatedBlocksCursor)
+    ));
+    let restarted = wallet.get_created_blocks_page(DEFAULT_ACCOUNT_INDEX, None, page_size).unwrap();
+    assert_eq!(restarted.blocks, next_page.blocks);
+    assert!(restarted.next_cursor.is_none());
 
     // do a reorg back to block 2
     scan_wallet(&mut wallet, BlockHeight::new(1), vec![block2.clone()]).await;

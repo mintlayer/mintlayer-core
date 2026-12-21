@@ -18,10 +18,18 @@
 use std::{sync::Arc, time::Duration};
 
 use common::{
-    chain::config::{
-        ChainConfig, regtest::GenesisStakingSettings, regtest_options::ChainConfigOptions,
+    chain::{
+        Block, TxInput, TxOutput, UtxoOutPoint,
+        block::{
+            BlockReward,
+            consensus_data::{ConsensusData, PoSData},
+            timestamp::BlockTimestamp,
+        },
+        config::{
+            ChainConfig, regtest::GenesisStakingSettings, regtest_options::ChainConfigOptions,
+        },
     },
-    primitives::BlockHeight,
+    primitives::{BlockHeight, Compact},
 };
 use randomness::Rng;
 use rpc::RpcAuthData;
@@ -29,8 +37,14 @@ use test_utils::{test_dir::TestRoot, test_root};
 use wallet::signer::software_signer::SoftwareSignerProvider;
 use wallet_controller::NodeRpcClient;
 use wallet_rpc_lib::{WalletHandle, WalletService, config::WalletServiceConfig, types::AccountArg};
+use wallet_storage::{
+    TransactionRwLocked, Transactional, WalletStorageReadLocked, WalletStorageWriteLocked,
+};
 use wallet_test_node::{RPC_PASSWORD, RPC_USERNAME};
-use wallet_types::{seed_phrase::StoreSeedPhrase, wallet_type::WalletType};
+use wallet_types::{
+    AccountWalletTxId, WalletTx, seed_phrase::StoreSeedPhrase, wallet_tx::BlockData,
+    wallet_type::WalletType,
+};
 
 pub use rpc::test_support::{ClientT, Subscription, SubscriptionClientT};
 pub use serde_json::Value as JsonValue;
@@ -50,6 +64,10 @@ pub struct TestFramework {
 impl TestFramework {
     /// Start node, initialize a wallet, start wallet service
     pub async fn start(rng: &mut impl Rng) -> Self {
+        Self::start_with_staking_history(rng, 0).await
+    }
+
+    pub async fn start_with_staking_history(rng: &mut impl Rng, block_count: u64) -> Self {
         logging::init_logging();
 
         let chain_config = {
@@ -65,7 +83,7 @@ impl TestFramework {
             let wallet_path = test_root.fresh_test_dir("wallet").as_ref().join("wallet.sqlite");
             let db = wallet::wallet::open_or_create_wallet_file(&wallet_path).unwrap();
 
-            let _wallet = wallet::Wallet::create_new_wallet(
+            let wallet = wallet::Wallet::create_new_wallet(
                 Arc::clone(&chain_config),
                 Default::default(),
                 db,
@@ -84,6 +102,58 @@ impl TestFramework {
             )
             .await
             .unwrap();
+            drop(wallet);
+
+            if block_count > 0 {
+                // Seed stored block rewards directly: this test exercises the wallet's cache
+                // reload and real HTTP RPC without staking tens of thousands of node blocks.
+                let mut db = wallet::wallet::open_or_create_wallet_file(&wallet_path).unwrap();
+                let mut db_tx = db.transaction_rw(None).unwrap();
+                let (account_id, _) = db_tx
+                    .get_accounts_info()
+                    .unwrap()
+                    .into_iter()
+                    .find(|(_, account)| u32::from(account.account_index()) == 0)
+                    .unwrap();
+                let genesis_id = chain_config.genesis_block_id();
+                let TxOutput::CreateStakePool(pool_id, pool) =
+                    &chain_config.genesis_block().utxos()[1]
+                else {
+                    panic!("expected the regtest genesis pool");
+                };
+                let (vrf_key, _) = crypto::vrf::VRFPrivateKey::new_from_entropy(
+                    crypto::vrf::VRFKeyKind::Schnorrkel,
+                );
+                let vrf_data = vrf_key.produce_vrf_data(
+                    crypto::vrf::transcript::no_rng::VRFTranscript::new(b"wallet history test"),
+                );
+                for n in 0..block_count {
+                    let block = Block::new(
+                        vec![],
+                        genesis_id,
+                        BlockTimestamp::from_int_seconds(n),
+                        ConsensusData::PoS(Box::new(PoSData::new(
+                            vec![TxInput::Utxo(UtxoOutPoint::new(genesis_id.into(), 1))],
+                            vec![],
+                            *pool_id,
+                            vrf_data.clone(),
+                            Compact(0),
+                        ))),
+                        BlockReward::new(vec![TxOutput::ProduceBlockFromStake(
+                            pool.staker().clone(),
+                            *pool_id,
+                        )]),
+                    )
+                    .unwrap();
+                    // Include equal heights to exercise the secondary block-ID ordering.
+                    let height = BlockHeight::new(n / 2 + 1);
+                    let tx = WalletTx::Block(BlockData::from_block(&block, height));
+                    db_tx
+                        .set_transaction(&AccountWalletTxId::new(account_id.clone(), tx.id()), &tx)
+                        .unwrap();
+                }
+                db_tx.commit().unwrap();
+            }
 
             wallet_path
         };

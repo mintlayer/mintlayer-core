@@ -16,7 +16,8 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
-    ops::Add,
+    num::NonZeroUsize,
+    ops::{Add, Bound},
 };
 
 use common::{
@@ -46,13 +47,21 @@ use utils::ensure;
 use wallet_types::{
     AccountWalletTxId, BlockInfo, WalletTx,
     utxo_types::{UtxoState, UtxoStates, get_utxo_state},
-    wallet_tx::{TxData, TxState},
+    wallet_tx::{BlockData, TxData, TxState},
     with_locked::WithLocked,
 };
 
 use crate::{WalletError, WalletResult, destination_getters::get_all_tx_output_destinations};
 
 pub type UtxoWithTxOutput<'a> = (UtxoOutPoint, &'a TxOutput);
+
+pub type CreatedBlockKey = (BlockHeight, Id<GenBlock>);
+pub type CreatedBlock = (BlockHeight, Id<GenBlock>, PoolId);
+
+pub struct CreatedBlocksPage {
+    pub blocks: Vec<CreatedBlock>,
+    pub next_cursor: Option<CreatedBlockKey>,
+}
 
 #[derive(Debug, Eq, PartialEq, Clone, serde::Serialize, serde::Deserialize, HasValueHint)]
 pub struct TxInfo {
@@ -606,6 +615,9 @@ pub enum StaleInMempool {
 pub struct OutputCache {
     // Contains all txs both confirmed and unconfirmed
     txs: BTreeMap<OutPointSourceId, WalletTx>,
+    // Index of cached block rewards with stake kernels. Ownership is checked on read, just
+    // like for the legacy listing: it can change independently of the block reward.
+    staking_blocks: BTreeSet<CreatedBlockKey>,
     // The collection contains only unconfirmed txs and their descendants.
     // E.g. if there are 3 dependant txs A -> B -> C the layout would be as follows:
     //  {A: {B, C}, B: {C}, C: {}}
@@ -627,6 +639,7 @@ impl OutputCache {
     pub fn empty() -> Self {
         Self {
             txs: BTreeMap::new(),
+            staking_blocks: BTreeSet::new(),
             consumed: BTreeMap::new(),
             unconfirmed_descendants: BTreeMap::new(),
             pools: BTreeMap::new(),
@@ -1088,6 +1101,11 @@ impl OutputCache {
             already_present,
         )?;
 
+        if let WalletTx::Block(block) = &tx
+            && !block.kernel_inputs().is_empty()
+        {
+            self.staking_blocks.insert((block.height(), *block.block_id()));
+        }
         self.txs.insert(tx_id, tx);
         Ok(TxChanged::Yes)
     }
@@ -1462,6 +1480,9 @@ impl OutputCache {
     ) -> WalletResult<()> {
         if let Some(tx) = self.txs.remove(tx_id) {
             assert!(matches!(tx.state(), TxState::Confirmed(..)));
+            if let WalletTx::Block(block) = &tx {
+                self.staking_blocks.remove(&(block.height(), *block.block_id()));
+            }
             self.rollback_tx_data(chain_config, &tx)?;
         }
 
@@ -1961,13 +1982,62 @@ impl OutputCache {
             .values()
             .filter_map(|wtx| match wtx {
                 WalletTx::Tx(_) => None,
-                WalletTx::Block(block) => block
-                    .kernel_inputs()
-                    .iter()
-                    .find_map(|inp| self.created_by_our_stake_pool(inp, &is_mine))
-                    .map(|pool_id| (block.height(), *block.block_id(), pool_id)),
+                WalletTx::Block(block) => self.created_block(block, &is_mine),
             })
             .collect_vec()
+    }
+
+    pub fn get_created_blocks_page<F: Fn(&Destination) -> bool>(
+        &self,
+        before: Option<CreatedBlockKey>,
+        limit: NonZeroUsize,
+        is_mine: F,
+    ) -> WalletResult<CreatedBlocksPage> {
+        let lookup = |&(_, id): &CreatedBlockKey| {
+            let Some(WalletTx::Block(block)) = self.txs.get(&OutPointSourceId::BlockReward(id))
+            else {
+                unreachable!("staking block index must refer to a cached block reward");
+            };
+            self.created_block(block, &is_mine)
+        };
+        if let Some(key) = before {
+            ensure!(
+                self.staking_blocks.contains(&key) && lookup(&key).is_some(),
+                WalletError::InvalidCreatedBlocksCursor
+            );
+        }
+
+        let mut history = self
+            .staking_blocks
+            .range((
+                Bound::Unbounded,
+                before.map_or(Bound::Unbounded, Bound::Excluded),
+            ))
+            .rev()
+            .filter_map(lookup);
+        let blocks: Vec<_> = history.by_ref().take(limit.get()).collect();
+        let next_cursor = if history.next().is_some() {
+            let &(height, id, _) = blocks.last().expect("nonzero limit and more blocks");
+            Some((height, id))
+        } else {
+            None
+        };
+        Ok(CreatedBlocksPage {
+            blocks,
+            next_cursor,
+        })
+    }
+
+    fn created_block<F: Fn(&Destination) -> bool>(
+        &self,
+        block: &BlockData,
+        is_mine: &F,
+    ) -> Option<CreatedBlock> {
+        block
+            .kernel_inputs()
+            .iter()
+            .find_map(|inp| self.created_by_our_stake_pool(inp, is_mine))
+            .map(|pool_id| (block.height(), *block.block_id(), pool_id))
     }
 
     fn created_by_our_stake_pool<F: Fn(&Destination) -> bool>(

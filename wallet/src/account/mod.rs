@@ -21,6 +21,7 @@ mod utxo_selector;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    num::NonZeroUsize,
     ops::{Add, Sub},
     sync::Arc,
 };
@@ -107,8 +108,9 @@ use self::{
 
 pub use self::{
     output_cache::{
-        DelegationData, OrderData, OutputCacheInconsistencyError, OwnFungibleTokenInfo, PoolData,
-        TxChanged, TxInfo, UnconfirmedTokenInfo, UtxoWithTxOutput,
+        CreatedBlock, CreatedBlockKey, CreatedBlocksPage, DelegationData, OrderData,
+        OutputCacheInconsistencyError, OwnFungibleTokenInfo, PoolData, TxChanged, TxInfo,
+        UnconfirmedTokenInfo, UtxoWithTxOutput,
     },
     utxo_selector::{CoinSelectionAlgo, UtxoSelectorError},
 };
@@ -2705,6 +2707,16 @@ impl<K: AccountKeyChains> Account<K> {
     pub fn get_created_blocks(&self) -> Vec<(BlockHeight, Id<GenBlock>, PoolId)> {
         self.output_cache
             .get_created_blocks(|destination| self.is_destination_mine(destination))
+    }
+
+    pub fn get_created_blocks_page(
+        &self,
+        before: Option<CreatedBlockKey>,
+        limit: NonZeroUsize,
+    ) -> WalletResult<CreatedBlocksPage> {
+        self.output_cache.get_created_blocks_page(before, limit, |destination| {
+            self.is_destination_mine(destination)
+        })
     }
 
     pub fn top_up_addresses(

@@ -47,7 +47,7 @@ use crate::mnemonic;
 pub use common::primitives::amount::RpcAmountOut;
 
 pub use balances::Balances;
-pub use block_info::{BlockInfo, CreatedBlockInfo};
+pub use block_info::{BlockInfo, CreatedBlockHistoryPage, CreatedBlockInfo};
 pub use seed_phrase::SeedWithPassPhrase;
 pub use standalone_key::AccountStandaloneKeyDetails;
 pub use transaction::{

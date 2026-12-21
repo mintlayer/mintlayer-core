@@ -16,7 +16,8 @@
 mod utils;
 
 use common::{
-    chain::{Block, Transaction, UtxoOutPoint},
+    address::Address,
+    chain::{Block, GenBlock, Transaction, TxOutput, UtxoOutPoint},
     primitives::{Amount, BlockHeight, Id},
 };
 use logging::log;
@@ -56,6 +57,126 @@ async fn startup_shutdown(#[case] seed: Seed) {
 
     tf.stop().await;
     assert!(!wallet.is_running());
+}
+
+const CREATED_BLOCKS: &str = "staking_list_created_block_ids";
+const CREATED_BLOCKS_PAGE: &str = "staking_list_created_block_ids_paginated";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn created_blocks_pagination_empty_and_invalid() {
+    let mut rng = make_seedable_rng(Seed::from_entropy());
+    let tf = utils::TestFramework::start(&mut rng).await;
+    let rpc = tf.rpc_client_http();
+    let legacy: JsonValue = rpc.request(CREATED_BLOCKS, [ACCOUNT0_ARG]).await.unwrap();
+    assert_eq!(legacy, serde_json::json!([]));
+    let empty: JsonValue = rpc.request(CREATED_BLOCKS_PAGE, [ACCOUNT0_ARG]).await.unwrap();
+    assert_eq!(empty, serde_json::json!({"blocks": []}));
+
+    let unknown_cursor =
+        serde_json::json!({"height": 0, "id": tf.chain_config().genesis_block_id()});
+    for params in [
+        serde_json::json!([0, 0]),
+        serde_json::json!([0, 1001]),
+        serde_json::json!([0, -1]),
+        serde_json::json!([0, 1, {"height": 1, "id": "not-a-block-id"}]),
+        serde_json::json!([0, null, unknown_cursor]),
+    ] {
+        let error = rpc
+            .request::<JsonValue, _>(CREATED_BLOCKS_PAGE, params.as_array().unwrap().as_slice())
+            .await
+            .unwrap_err();
+        let rpc::ClientError::Call(error) = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(error.code(), -32602, "{error:?}");
+    }
+    tf.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn created_blocks_pagination_preserves_legacy_contract() {
+    let mut rng = make_seedable_rng(Seed::from_entropy());
+    let tf = utils::TestFramework::start_with_staking_history(&mut rng, 6).await;
+    let rpc = tf.rpc_client_http();
+    let legacy: Vec<JsonValue> = rpc.request(CREATED_BLOCKS, [ACCOUNT0_ARG]).await.unwrap();
+    assert_eq!(legacy.len(), 6);
+    let key = |block: &JsonValue| {
+        let id: Id<GenBlock> = serde_json::from_value(block["id"].clone()).unwrap();
+        (block["height"].as_u64().unwrap(), id)
+    };
+    assert!(legacy.windows(2).all(|pair| key(&pair[0]).1 < key(&pair[1]).1));
+    let TxOutput::CreateStakePool(pool_id, _) = &tf.chain_config().genesis_block().utxos()[1]
+    else {
+        panic!("expected the regtest genesis pool");
+    };
+    let pool_address = Address::new(tf.chain_config(), *pool_id).unwrap().to_string();
+    for block in &legacy {
+        assert_eq!(block.as_object().unwrap().len(), 3);
+        assert_eq!(block["pool_id"], pool_address);
+    }
+    let mut expected = legacy;
+    expected.sort_by_key(|block| std::cmp::Reverse(key(block)));
+
+    let mut cursor = None::<JsonValue>;
+    let mut actual = vec![];
+    for index in 0..3 {
+        let page: JsonValue =
+            rpc.request(CREATED_BLOCKS_PAGE, (ACCOUNT0_ARG, 2, cursor)).await.unwrap();
+        let blocks = page["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        actual.extend_from_slice(blocks);
+        cursor = page.get("next_cursor").cloned();
+        if index < 2 {
+            let cursor = cursor.as_ref().unwrap();
+            assert_eq!(cursor["height"], blocks[1]["height"]);
+            assert_eq!(cursor["id"], blocks[1]["id"]);
+        } else {
+            assert!(cursor.is_none());
+        }
+    }
+    assert_eq!(actual, expected);
+    tf.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn created_blocks_pagination_exceeds_legacy_response_limit() {
+    const BLOCK_COUNT: usize = 70_001;
+    let mut rng = make_seedable_rng(Seed::from_entropy());
+    let tf = utils::TestFramework::start_with_staking_history(&mut rng, BLOCK_COUNT as u64).await;
+    let rpc = tf.rpc_client_http();
+    let error = rpc.request::<JsonValue, _>(CREATED_BLOCKS, [ACCOUNT0_ARG]).await.unwrap_err();
+    let rpc::ClientError::Call(error) = error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(error.code(), -32008);
+    assert_eq!(error.message(), "Response is too big");
+    assert!(error.data().unwrap().get().contains("10485760"));
+
+    let page: JsonValue = rpc.request(CREATED_BLOCKS_PAGE, [ACCOUNT0_ARG]).await.unwrap();
+    assert_eq!(page["blocks"].as_array().unwrap().len(), 100);
+
+    let mut cursor = None::<JsonValue>;
+    let mut count = 0;
+    let mut previous = None;
+    // Check the first two maximum-sized pages, including a split within a tied height.
+    // The small-history test walks to exhaustion and checks the full set against legacy.
+    for _ in 0..2 {
+        let page: JsonValue =
+            rpc.request(CREATED_BLOCKS_PAGE, (ACCOUNT0_ARG, 1000, cursor)).await.unwrap();
+        let blocks = page["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1000);
+        for block in blocks {
+            let id: Id<GenBlock> = serde_json::from_value(block["id"].clone()).unwrap();
+            let height = (BLOCK_COUNT - count - 1) / 2 + 1;
+            assert_eq!(block["height"], height);
+            let key = (height, id);
+            assert!(previous.is_none_or(|previous| previous > key));
+            previous = Some(key);
+            count += 1;
+        }
+        cursor = Some(page.get("next_cursor").unwrap().clone());
+    }
+    tf.stop().await;
 }
 
 #[derive(Eq, PartialEq, Clone, Debug)]

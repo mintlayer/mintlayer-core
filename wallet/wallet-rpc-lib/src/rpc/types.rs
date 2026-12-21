@@ -57,7 +57,8 @@ pub use rpc::types::{RpcHexString, RpcString};
 pub use serde_json::Value as JsonValue;
 pub use serialization::hex_encoded::HexEncoded;
 pub use wallet_controller::types::{
-    Balances, BlockInfo, InspectTransaction, SignatureStats, ValidatedSignatures,
+    Balances, BlockInfo, CreatedBlockHistoryPage, InspectTransaction, SignatureStats,
+    ValidatedSignatures,
 };
 pub use wallet_controller::{ControllerConfig, NodeInterface};
 use wallet_controller::{UtxoState, UtxoType, types::WalletTypeArgs};

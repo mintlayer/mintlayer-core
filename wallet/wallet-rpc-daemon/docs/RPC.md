@@ -1712,6 +1712,56 @@ Returns:
 }, .. ]
 ```
 
+### Method `staking_list_created_block_ids_paginated`
+
+List blocks created through staking by the selected account, sorted by descending
+height and then descending block ID. `limit` defaults to 100 and must be 1–1000.
+Omit `cursor` (or pass `null`) for the first page; for subsequent pages, pass the
+previous page's `next_cursor` unchanged. `next_cursor` is absent on the last page.
+
+This is a live view of the wallet's scanned chain, not a snapshot. If a reorg removes
+the cursor block from this account's history, the RPC returns invalid params (`-32602`);
+restart without a cursor. If the cursor block survives, pagination continues strictly
+below it. Restart from the first page to see new or replaced blocks above the cursor.
+
+
+Parameters:
+```
+{
+    "account": number,
+    "limit": EITHER OF
+         1) number
+         2) null,
+    "cursor": EITHER OF
+         1) {
+                "id": hex string,
+                "height": number,
+            }
+         2) null,
+}
+```
+
+Returns:
+```
+EITHER OF
+     1) {
+            "blocks": [ {
+                "id": hex string,
+                "height": number,
+                "pool_id": string,
+            }, .. ],
+            "next_cursor": {
+                "id": hex string,
+                "height": number,
+            },
+        }
+     2) { "blocks": [ {
+            "id": hex string,
+            "height": number,
+            "pool_id": string,
+        }, .. ] }
+```
+
 ### Method `token_nft_issue_new`
 
 Issue a new non-fungible token (NFT)

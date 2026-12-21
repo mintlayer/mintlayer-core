@@ -32,12 +32,12 @@ use p2p_types::{PeerId, bannable_address::BannableAddress, socket_address::Socke
 use serialization::{hex::HexEncode, json_encoded::JsonEncoded};
 use utils::app_version_with_git_info;
 use utils_networking::IpOrSocketAddress;
-use wallet::account::TxInfo;
+use wallet::{WalletError, account::TxInfo};
 use wallet_controller::{
-    ConnectedPeer, NodeInterface, UtxoState, UtxoStates, UtxoType, UtxoTypes,
+    ConnectedPeer, ControllerError, NodeInterface, UtxoState, UtxoStates, UtxoType, UtxoTypes,
     types::{
-        BlockInfo, CreatedBlockInfo, GenericTokenTransfer, SeedWithPassPhrase,
-        WalletCreationOptions, WalletInfo,
+        BlockInfo, CreatedBlockHistoryPage, CreatedBlockInfo, GenericTokenTransfer,
+        SeedWithPassPhrase, WalletCreationOptions, WalletInfo,
     },
 };
 use wallet_types::{
@@ -841,6 +841,40 @@ where
         account_arg: AccountArg,
     ) -> rpc::RpcResult<Vec<CreatedBlockInfo>> {
         rpc::handle_result(self.list_created_blocks_ids(account_arg.index::<N>()?).await)
+    }
+
+    async fn list_created_blocks_ids_paginated(
+        &self,
+        account: AccountArg,
+        limit: Option<u32>,
+        cursor: Option<BlockInfo>,
+    ) -> rpc::RpcResult<CreatedBlockHistoryPage> {
+        use jsonrpsee::types::error::INVALID_PARAMS_CODE;
+
+        const DEFAULT_LIMIT: u32 = 100;
+        const MAX_LIMIT: u32 = 1000;
+        let limit = limit.unwrap_or(DEFAULT_LIMIT);
+        if !(1..=MAX_LIMIT).contains(&limit) {
+            return Err(rpc::Error::owned(
+                INVALID_PARAMS_CODE,
+                format!("limit must be between 1 and {MAX_LIMIT}"),
+                None::<()>,
+            ));
+        }
+        let limit = NonZeroUsize::new(limit as usize).expect("validated page limit");
+        let result = self
+            .list_created_blocks_ids_paginated(account.index::<N>()?, limit, cursor)
+            .await;
+        match result {
+            Err(RpcError::Controller(ControllerError::WalletError(
+                err @ WalletError::InvalidCreatedBlocksCursor,
+            ))) => Err(rpc::Error::owned(
+                INVALID_PARAMS_CODE,
+                err.to_string(),
+                None::<()>,
+            )),
+            result => rpc::handle_result(result),
+        }
     }
 
     async fn issue_new_nft(

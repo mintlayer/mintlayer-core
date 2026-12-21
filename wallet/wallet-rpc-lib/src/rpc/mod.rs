@@ -79,10 +79,10 @@ use wallet_controller::{
     ConnectedPeer, ControllerConfig, ControllerError, DEFAULT_ACCOUNT_INDEX, NodeInterface,
     UtxoState, UtxoStates, UtxoType, UtxoTypes,
     types::{
-        Balances, BlockInfo, CreatedBlockInfo, CreatedWallet, GenericTokenTransfer,
-        InspectTransaction, NewTransaction, OpenedWallet, RpcAmountOut, SeedWithPassPhrase,
-        SweepFromAddresses, TransactionToInspect, WalletCreationOptions, WalletInfo,
-        WalletTypeArgs,
+        Balances, BlockInfo, CreatedBlockHistoryPage, CreatedBlockInfo, CreatedWallet,
+        GenericTokenTransfer, InspectTransaction, NewTransaction, OpenedWallet, RpcAmountOut,
+        SeedWithPassPhrase, SweepFromAddresses, TransactionToInspect, WalletCreationOptions,
+        WalletInfo, WalletTypeArgs,
     },
 };
 use wallet_types::{
@@ -2438,6 +2438,21 @@ where
         self.wallet
             .call(move |controller| {
                 controller.readonly_controller(account_index).get_created_blocks()
+            })
+            .await?
+    }
+
+    pub async fn list_created_blocks_ids_paginated(
+        &self,
+        account_index: U31,
+        limit: NonZeroUsize,
+        cursor: Option<BlockInfo>,
+    ) -> WRpcResult<CreatedBlockHistoryPage, N> {
+        self.wallet
+            .call(move |controller| {
+                controller
+                    .readonly_controller(account_index)
+                    .get_created_blocks_page(limit, cursor)
             })
             .await?
     }

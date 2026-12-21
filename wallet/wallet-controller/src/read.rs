@@ -15,7 +15,7 @@
 
 //! Read operations for the wallet
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroUsize};
 
 use futures::{FutureExt, TryStreamExt, stream::FuturesUnordered};
 
@@ -37,7 +37,7 @@ use crypto::{
 use node_comm::node_traits::NodeInterface;
 use utils::tap_log::TapLog;
 use wallet::{
-    account::{DelegationData, PoolData, TxInfo, transaction_list::TransactionList},
+    account::{CreatedBlock, DelegationData, PoolData, TxInfo, transaction_list::TransactionList},
     wallet::WalletPoolsFilter,
 };
 use wallet_types::{
@@ -51,7 +51,9 @@ use wallet_types::{
 use crate::{
     ControllerError,
     runtime_wallet::RuntimeWallet,
-    types::{AccountStandaloneKeyDetails, Balances, CreatedBlockInfo},
+    types::{
+        AccountStandaloneKeyDetails, Balances, BlockInfo, CreatedBlockHistoryPage, CreatedBlockInfo,
+    },
 };
 
 pub struct ReadOnlyController<'a, T, B: storage::Backend + 'static> {
@@ -419,20 +421,36 @@ where
             .get_created_blocks(self.account_index)
             .map_err(ControllerError::WalletError)
             .map(|blocks| {
-                blocks
-                    .into_iter()
-                    .map(|(height, id, pool_id)| {
-                        let pool_id =
-                            Address::new(self.chain_config, pool_id).expect("addressable");
-
-                        CreatedBlockInfo {
-                            height,
-                            id,
-                            pool_id: pool_id.to_string(),
-                        }
-                    })
-                    .collect()
+                blocks.into_iter().map(|block| self.format_created_block(block)).collect()
             })
+    }
+
+    pub fn get_created_blocks_page(
+        &self,
+        limit: NonZeroUsize,
+        cursor: Option<BlockInfo>,
+    ) -> Result<CreatedBlockHistoryPage, ControllerError<T>> {
+        let page = self
+            .wallet
+            .get_created_blocks_page(
+                self.account_index,
+                cursor.map(|BlockInfo { id, height }| (height, id)),
+                limit,
+            )
+            .map_err(ControllerError::WalletError)?;
+        Ok(CreatedBlockHistoryPage {
+            blocks: page.blocks.into_iter().map(|block| self.format_created_block(block)).collect(),
+            next_cursor: page.next_cursor.map(|(height, id)| BlockInfo { id, height }),
+        })
+    }
+
+    fn format_created_block(&self, (height, id, pool_id): CreatedBlock) -> CreatedBlockInfo {
+        let pool_id = Address::new(self.chain_config, pool_id).expect("addressable");
+        CreatedBlockInfo {
+            height,
+            id,
+            pool_id: pool_id.to_string(),
+        }
     }
 
     async fn get_delegation_share(

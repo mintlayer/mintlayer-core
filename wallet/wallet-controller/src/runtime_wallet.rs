@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 use common::{
     address::{Address, pubkeyhash::PublicKeyHash},
@@ -41,8 +44,8 @@ use mempool::FeeRate;
 use wallet::{
     Wallet, WalletError, WalletResult,
     account::{
-        CoinSelectionAlgo, DelegationData, OrderData, PoolData, TxInfo, UnconfirmedTokenInfo,
-        transaction_list::TransactionList,
+        CoinSelectionAlgo, CreatedBlockKey, CreatedBlocksPage, DelegationData, OrderData, PoolData,
+        TxInfo, UnconfirmedTokenInfo, transaction_list::TransactionList,
     },
     destination_getters::HtlcSpendingCondition,
     send_request::{SelectedInputs, StakePoolCreationArguments},
@@ -656,6 +659,21 @@ where
             RuntimeWallet::Trezor(w) => w.get_created_blocks(account_index),
             #[cfg(feature = "ledger")]
             RuntimeWallet::Ledger(w) => w.get_created_blocks(account_index),
+        }
+    }
+
+    pub fn get_created_blocks_page(
+        &self,
+        account_index: U31,
+        before: Option<CreatedBlockKey>,
+        limit: NonZeroUsize,
+    ) -> WalletResult<CreatedBlocksPage> {
+        match self {
+            RuntimeWallet::Software(w) => w.get_created_blocks_page(account_index, before, limit),
+            #[cfg(feature = "trezor")]
+            RuntimeWallet::Trezor(w) => w.get_created_blocks_page(account_index, before, limit),
+            #[cfg(feature = "ledger")]
+            RuntimeWallet::Ledger(w) => w.get_created_blocks_page(account_index, before, limit),
         }
     }
 

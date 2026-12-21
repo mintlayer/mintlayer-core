@@ -15,6 +15,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -82,9 +83,9 @@ use crate::signer::trezor_signer::{FoundDevice, TrezorError};
 use crate::{
     Account, SendRequest,
     account::{
-        CoinSelectionAlgo, CurrentFeeRate, DelegationData, OrderData,
-        OutputCacheInconsistencyError, PoolData, TxInfo, UnconfirmedTokenInfo, UtxoSelectorError,
-        transaction_list::TransactionList,
+        CoinSelectionAlgo, CreatedBlockKey, CreatedBlocksPage, CurrentFeeRate, DelegationData,
+        OrderData, OutputCacheInconsistencyError, PoolData, TxInfo, UnconfirmedTokenInfo,
+        UtxoSelectorError, transaction_list::TransactionList,
     },
     destination_getters::HtlcSpendingCondition,
     key_chain::{
@@ -132,6 +133,10 @@ pub enum WalletError {
     DuplicateTransaction(Id<Transaction>),
     #[error("No transaction found: {0}")]
     NoTransactionFound(Id<Transaction>),
+    #[error(
+        "Cursor does not refer to a created block in this account's current history; restart pagination"
+    )]
+    InvalidCreatedBlocksCursor,
     #[error("Key chain error: {0}")]
     KeyChainError(#[from] KeyChainError),
     #[error("No account found")] // TODO implement display for AccountId
@@ -1780,6 +1785,15 @@ where
     ) -> WalletResult<Vec<(BlockHeight, Id<GenBlock>, PoolId)>> {
         let block_ids = self.get_account(account_index)?.get_created_blocks();
         Ok(block_ids)
+    }
+
+    pub fn get_created_blocks_page(
+        &self,
+        account_index: U31,
+        before: Option<CreatedBlockKey>,
+        limit: NonZeroUsize,
+    ) -> WalletResult<CreatedBlocksPage> {
+        self.get_account(account_index)?.get_created_blocks_page(before, limit)
     }
 
     pub fn standalone_address_label_rename(
