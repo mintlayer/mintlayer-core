@@ -267,12 +267,16 @@ fn create_rpc_builder(
         .unwrap_or_else(|| RpcConfigFile::default_bind_address(chain_config));
     let local_scanner_catch_up = config.local_scanner_catch_up.unwrap_or(false);
     // Reject an invalid bind before creating or replacing the RPC cookie file.
+    let loopback = bind_address.ip().is_loopback();
     anyhow::ensure!(
-        bind_address.ip().is_loopback()
-            || !(local_scanner_catch_up
-                || config.http_rate_limit.is_some_and(rpc::RateLimitConfig::is_above_default)
-                || config.method_rate_limit.is_some_and(rpc::RateLimitConfig::is_above_default)),
-        "Local scanner catch-up and raised rate limits require an authenticated loopback RPC listener"
+        !local_scanner_catch_up || loopback,
+        "Local scanner catch-up requires an authenticated loopback RPC listener"
+    );
+    let raises_budget = config.http_rate_limit.is_some_and(rpc::RateLimitConfig::is_above_default)
+        || config.method_rate_limit.is_some_and(rpc::RateLimitConfig::is_above_default);
+    anyhow::ensure!(
+        !raises_budget || loopback,
+        "Raised rate limits require an authenticated loopback RPC listener"
     );
     let creds = RpcCreds::new(
         data_dir,

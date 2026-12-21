@@ -180,10 +180,14 @@ impl Rpc {
     ) -> anyhow::Result<Self> {
         let raises_budget = http_rate_limit.is_some_and(RateLimitConfig::is_above_default)
             || method_rate_limit.is_some_and(RateLimitConfig::is_above_default);
+        let authenticated_loopback = http_bind_addr.ip().is_loopback() && creds.is_some();
         anyhow::ensure!(
-            !(local_scanner_catch_up || raises_budget)
-                || (http_bind_addr.ip().is_loopback() && creds.is_some()),
-            "Local scanner catch-up and raised rate limits require an authenticated loopback RPC listener"
+            !local_scanner_catch_up || authenticated_loopback,
+            "Local scanner catch-up requires an authenticated loopback RPC listener"
+        );
+        anyhow::ensure!(
+            !raises_budget || authenticated_loopback,
+            "Raised rate limits require an authenticated loopback RPC listener"
         );
         let method_rate_limit = if let Some(config) = method_rate_limit {
             rpc_rate_limit::RpcRateLimitLayer::from_config(config)
