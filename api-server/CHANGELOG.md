@@ -14,8 +14,9 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ### Fixed
 - Node-backed REST endpoints recover after the node restarts without restarting
-  the Explorer. An interrupted request can still fail; transaction submissions
-  are never automatically replayed.
+  the Explorer. The REST client checks the node's genesis ID on startup and on
+  reconnect before using it. An interrupted request can still fail; transaction
+  submissions are never automatically replayed.
 
 ## [1.5.0]
 

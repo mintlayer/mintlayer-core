@@ -165,8 +165,7 @@ async fn main() -> Result<(), ApiServerWebServerInitError> {
 
     let rpc_client =
         RestNodeClient::connect(Arc::clone(&chain_config), rpc_address.to_string(), rpc_auth)
-            .await
-            .map_err(ApiServerWebServerInitError::RpcError)?;
+            .await?;
 
     let rpc_client = Arc::new(rpc_client);
 

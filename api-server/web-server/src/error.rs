@@ -26,7 +26,14 @@ use thiserror::Error;
 #[derive(thiserror::Error, Debug)]
 pub enum ApiServerWebServerInitError {
     #[error("RPC error: {0}")]
-    RpcError(node_comm::rpc_client::NodeRpcError),
+    RpcError(#[from] node_comm::rpc_client::NodeRpcError),
+    #[error(
+        "Node chain does not match Explorer configuration: expected genesis {expected}, got {actual:?}"
+    )]
+    NodeChainMismatch {
+        expected: common::primitives::Id<common::chain::GenBlock>,
+        actual: Option<common::primitives::Id<common::chain::GenBlock>>,
+    },
     #[error("Invalid config: {0}")]
     InvalidConfig(String),
     #[error("Postgres connection error: {0}")]

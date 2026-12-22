@@ -17,11 +17,12 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use common::{
     chain::{ChainConfig, SignedTransaction, Transaction},
-    primitives::Id,
+    primitives::{BlockHeight, Id},
 };
 use mempool::FeeRate;
 use node_comm::{
     make_rpc_client,
+    node_traits::NodeInterface as _,
     rpc_client::{NodeRpcClient, NodeRpcError},
 };
 use rpc::RpcAuthData;
@@ -30,7 +31,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{MempoolQueryClient, TxSubmitClient};
+use crate::{MempoolQueryClient, TxSubmitClient, error::ApiServerWebServerInitError};
 
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
@@ -49,9 +50,9 @@ impl RestNodeClient {
         chain_config: Arc<ChainConfig>,
         address: String,
         auth: RpcAuthData,
-    ) -> Result<Self, NodeRpcError> {
+    ) -> Result<Self, ApiServerWebServerInitError> {
         let client =
-            make_rpc_client(Arc::clone(&chain_config), address.clone(), auth.clone()).await?;
+            connect_to_chain(Arc::clone(&chain_config), address.clone(), auth.clone()).await?;
         Ok(Self {
             chain_config,
             address,
@@ -87,16 +88,36 @@ impl RestNodeClient {
             return;
         }
         *last_attempt = Some(Instant::now());
-        let reconnect = make_rpc_client(
+        let reconnect = connect_to_chain(
             Arc::clone(&self.chain_config),
             self.address.clone(),
             self.auth.clone(),
         );
-        if let Ok(Ok(client)) = tokio::time::timeout(RECONNECT_TIMEOUT, reconnect).await {
-            *self.client.write().await = Arc::new(client);
-            logging::log::info!("Explorer REST connection to the node restored");
+        match tokio::time::timeout(RECONNECT_TIMEOUT, reconnect).await {
+            Ok(Ok(client)) => {
+                *self.client.write().await = Arc::new(client);
+                logging::log::info!("Explorer REST connection to the node restored");
+            }
+            Ok(Err(err @ ApiServerWebServerInitError::NodeChainMismatch { .. })) => {
+                logging::log::warn!("Explorer REST reconnect rejected: {err}");
+            }
+            Ok(Err(_)) | Err(_) => {}
         }
     }
+}
+
+async fn connect_to_chain(
+    chain_config: Arc<ChainConfig>,
+    address: String,
+    auth: RpcAuthData,
+) -> Result<NodeRpcClient, ApiServerWebServerInitError> {
+    let expected = chain_config.genesis_block_id();
+    let client = make_rpc_client(chain_config, address, auth).await?;
+    let actual = client.get_block_id_at_height(BlockHeight::new(0)).await?;
+    if actual != Some(expected) {
+        return Err(ApiServerWebServerInitError::NodeChainMismatch { expected, actual });
+    }
+    Ok(client)
 }
 
 #[async_trait::async_trait]
@@ -146,6 +167,13 @@ mod tests {
             })
             .unwrap();
         methods
+            .register_method("chainstate_block_id_at_height", move |params, _, _| {
+                let (height,) = params.parse::<(u64,)>()?;
+                assert_eq!(height, 0);
+                Ok::<_, rpc::Error>(Some(genesis))
+            })
+            .unwrap();
+        methods
             .register_method("mempool_get_fee_rate_points", |_, _, _| {
                 Vec::<(usize, FeeRate)>::new()
             })
@@ -156,6 +184,58 @@ mod tests {
             })
             .unwrap();
         rpc::Builder::new(address, None).register(methods).build().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn refuses_to_connect_to_a_different_chain_at_startup() {
+        let chain = Arc::new(common::chain::config::create_regtest());
+        let other = common::chain::config::create_mainnet();
+        let server = start_rpc(
+            "127.0.0.1:0".parse().unwrap(),
+            &other,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let expected = chain.genesis_block_id();
+        let result =
+            RestNodeClient::connect(chain, server.http_address().to_string(), RpcAuthData::None)
+                .await;
+        assert!(
+            matches!(result, Err(ApiServerWebServerInitError::NodeChainMismatch {
+            expected: expected_from_error, actual: Some(actual),
+        }) if expected_from_error == expected && actual == other.genesis_block_id())
+        );
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn refuses_a_replacement_on_a_different_chain_and_recovers_on_the_right_chain() {
+        let chain = Arc::new(common::chain::config::create_regtest());
+        let other = common::chain::config::create_mainnet();
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let original = start_rpc(
+            "127.0.0.1:0".parse().unwrap(),
+            &chain,
+            Arc::clone(&submissions),
+        )
+        .await;
+        let address = *original.http_address();
+        let client =
+            RestNodeClient::connect(Arc::clone(&chain), address.to_string(), RpcAuthData::None)
+                .await
+                .unwrap();
+        original.shutdown().await;
+        let wrong = start_rpc(address, &other, Arc::clone(&submissions)).await;
+        assert!(client.get_feerate_points().await.unwrap_err().is_connection_error());
+        assert!(client.get_feerate_points().await.unwrap_err().is_connection_error());
+        wrong.shutdown().await;
+
+        let right = start_rpc(address, &chain, Arc::clone(&submissions)).await;
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+        // The first call observes the old connection failure and reconnects; it is not replayed.
+        assert!(client.get_feerate_points().await.unwrap_err().is_connection_error());
+        assert!(client.get_feerate_points().await.unwrap().is_empty());
+        right.shutdown().await;
     }
 
     #[tokio::test]
