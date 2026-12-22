@@ -105,6 +105,7 @@ use wallet::{
         currency_grouper::{self},
     },
     destination_getters::{HtlcSpendingCondition, get_tx_output_destination},
+    send_request::check_payment_outputs,
     signer::software_signer::SoftwareSignerProvider,
     wallet::{WalletCreation, WalletPoolsFilter},
     wallet_events::WalletEvents,
@@ -1428,6 +1429,7 @@ where
         htlc_secrets: Option<Vec<Option<HtlcSecret>>>,
         only_transaction: bool,
     ) -> Result<(TransactionToSign, Balances), ControllerError<N>> {
+        check_payment_outputs(&outputs).map_err(ControllerError::WalletError)?;
         let input_utxos = self.fetch_utxos(&inputs).await?;
         let fees = self.get_fees(&[], &input_utxos, &outputs, None).await?;
 

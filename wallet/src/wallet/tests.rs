@@ -3006,6 +3006,39 @@ async fn create_spend_from_delegations(#[case] seed: Seed) {
     )
     .await;
 
+    let unsupported = Address::new(
+        &chain_config,
+        Destination::ScriptHash(Id::new(H256::zero())),
+    )
+    .unwrap();
+    let result = wallet
+        .create_transaction_to_addresses_from_delegation(
+            DEFAULT_ACCOUNT_INDEX,
+            unsupported.clone(),
+            Amount::from_atoms(1),
+            delegation_id,
+            Amount::from_atoms(2),
+            FeeRate::from_amount_per_kb(Amount::ZERO),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(WalletError::ScriptHashPaymentUnsupported)
+    ));
+    let result = wallet
+        .create_sweep_from_delegation_transaction(
+            DEFAULT_ACCOUNT_INDEX,
+            unsupported,
+            delegation_id,
+            Amount::from_atoms(2),
+            FeeRate::from_amount_per_kb(Amount::ZERO),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(WalletError::ScriptHashPaymentUnsupported)
+    ));
+
     let delegation_tx1 = wallet
         .create_transaction_to_addresses_from_delegation(
             DEFAULT_ACCOUNT_INDEX,
@@ -6258,6 +6291,54 @@ async fn test_wallet_payment_rejects_script_hash_destination() {
         fee_rate,
         Default::default(),
     );
+    assert!(matches!(
+        result,
+        Err(WalletError::ScriptHashPaymentUnsupported)
+    ));
+}
+
+#[tokio::test]
+async fn wallet_rejects_script_hash_sweeps_and_generated_change() {
+    let chain_config = Arc::new(create_regtest());
+    let mut wallet = create_wallet(Arc::clone(&chain_config)).await;
+    let (_, recipient) = wallet.get_new_address(DEFAULT_ACCOUNT_INDEX).unwrap();
+    let reward = make_address_output(recipient.as_object().clone(), Amount::from_atoms(1000));
+    let block = Block::new(
+        vec![],
+        chain_config.genesis_block_id(),
+        chain_config.genesis_block().timestamp(),
+        ConsensusData::None,
+        BlockReward::new(vec![reward.clone()]),
+    )
+    .unwrap();
+    let outpoint = UtxoOutPoint::new(OutPointSourceId::BlockReward(block.get_id().into()), 0);
+    scan_wallet(&mut wallet, BlockHeight::new(0), vec![block]).await;
+    let unsupported = Destination::ScriptHash(Id::new(H256::zero()));
+    let fee = FeeRate::from_amount_per_kb(Amount::ZERO);
+    let change = Address::new(&chain_config, unsupported.clone()).unwrap();
+    let result = wallet.create_unsigned_transaction_to_addresses(
+        DEFAULT_ACCOUNT_INDEX,
+        [make_address_output(recipient.into_object(), Amount::from_atoms(1))],
+        SelectedInputs::Utxos(vec![outpoint.clone()]),
+        None,
+        BTreeMap::from([(Currency::Coin, change)]),
+        fee,
+        fee,
+        PtxAdditionalInfo::new(),
+    );
+    assert!(matches!(
+        result,
+        Err(WalletError::ScriptHashPaymentUnsupported)
+    ));
+    let result = wallet
+        .create_sweep_transaction(
+            DEFAULT_ACCOUNT_INDEX,
+            unsupported,
+            vec![(outpoint, reward)],
+            fee,
+            TxAdditionalInfo::new(),
+        )
+        .await;
     assert!(matches!(
         result,
         Err(WalletError::ScriptHashPaymentUnsupported)

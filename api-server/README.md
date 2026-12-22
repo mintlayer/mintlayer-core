@@ -189,8 +189,10 @@ refill_per_second = 200
 
 Use the exact origin launched by Nexus if it selects another port. The launcher
 can pass the config path as `ML_API_WEB_SRV_SECURITY_CONFIG` or via the flag.
-The list replaces the default allowance for other loopback origins, but the API's
-own origins remain allowed. Use an empty list to allow
+The list replaces the default allowance for other loopback origins, but any
+origin derived from the API's own listen address remains allowed. On a wildcard
+bind (`0.0.0.0` or `::`), list each browser-facing origin explicitly, including
+`localhost` if clients use it. Use an empty list to allow
 only the API's own origins. Requests without an `Origin` header still follow the
 existing Host policy. Wildcards, paths and credentials are not accepted in the list.
 The allowlist does not disable Host validation or enable any POST endpoints.
@@ -201,13 +203,19 @@ loopback bind. Do not expose a relaxed listener through a public proxy.
 
 #### Request rate limiting
 
+When a security policy is configured, permitted browser origins can read
+`Retry-After` on rate-limited requests. Browsers report a rejected CORS
+preflight as a network error instead, so clients should also back off on that
+error without relying on response headers.
+
 Every client IP address is served with its own token-bucket request budget: a burst of 600 requests, refilled at 100 requests per second. A request that finds the budget spent is answered with `429 Too Many Requests` (with a `Retry-After` hint) without being processed. The limits are sized so that an explorer (including one whose traffic arrives through a reverse proxy, sharing the proxy's address) is unaffected in normal use, while a flood of requests from a single address — for example, hammering the transaction submission endpoint where it is enabled, or the expensive listings — is rejected once the budget is spent.
 
 The limiter tracks at most 65536 client addresses at a time; a client cannot grow its memory by connecting from many addresses at once (addresses idle for over an hour can be evicted when the bound is hit, and while the bound stays exhausted, further new addresses are not served).
 
-If a browser application is served from a different origin, explicitly list that
-origin or serve the API and front end under a shared origin through a reverse
-proxy. Requests from other browser origins are rejected.
+If you serve the API behind a reverse proxy, add the browser-facing origin to the
+allowlist whenever the proxy forwards it in the `Origin` header. Browsers can send
+this header even on same-origin POST requests, so serving the API and front end
+under one public origin does not, by itself, satisfy the backend's origin check.
 
 ### Testing the API web server
 

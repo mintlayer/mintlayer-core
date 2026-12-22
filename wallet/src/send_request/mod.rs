@@ -39,6 +39,19 @@ use crate::{
     destination_getters::{HtlcSpendingCondition, get_tx_output_destination},
 };
 
+/// Refuse ordinary wallet payments to unsupported script-hash destinations.
+pub fn check_payment_outputs(outputs: &[TxOutput]) -> WalletResult<()> {
+    ensure!(
+        !outputs.iter().any(|output| matches!(
+            output,
+            TxOutput::Transfer(_, Destination::ScriptHash(_))
+                | TxOutput::LockThenTransfer(_, Destination::ScriptHash(_), _)
+        )),
+        WalletError::ScriptHashPaymentUnsupported
+    );
+    Ok(())
+}
+
 /// The `SendRequest` struct provides the necessary information to the wallet
 /// on the precise method of sending funds to a designated destination.
 #[derive(Debug, Clone)]
@@ -228,19 +241,6 @@ impl SendRequest {
         &self.utxos
     }
 
-    /// Refuse ordinary payments to destinations the current protocol cannot spend.
-    pub(crate) fn check_payment_outputs(&self) -> WalletResult<()> {
-        ensure!(
-            !self.outputs.iter().any(|output| matches!(
-                output,
-                TxOutput::Transfer(_, Destination::ScriptHash(_))
-                    | TxOutput::LockThenTransfer(_, Destination::ScriptHash(_), _)
-            )),
-            WalletError::ScriptHashPaymentUnsupported
-        );
-        Ok(())
-    }
-
     pub fn outputs(&self) -> &[TxOutput] {
         &self.outputs
     }
@@ -317,6 +317,8 @@ impl SendRequest {
         self,
         additional_info: PtxAdditionalInfo,
     ) -> WalletResult<PartiallySignedTransaction> {
+        // Coin selection and specialized builders can append outputs to the request.
+        check_payment_outputs(&self.outputs)?;
         let num_inputs = self.inputs.len();
         let destinations = self.destinations.into_iter().map(Some).collect();
         let utxos = self.utxos;

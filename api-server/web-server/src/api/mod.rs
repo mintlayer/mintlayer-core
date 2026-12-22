@@ -65,7 +65,7 @@ use crate::{
 /// so a `Host` header naming one is a rebinding-shaped (or misrouted) request and is
 /// rejected; a wildcard bind (`0.0.0.0`/`::`) is reachable through the loopback names,
 /// so its requests carry no `Host` restriction. Operators serving a browser app from
-/// a different origin can explicitly allow it or serve both under the same origin.
+/// a reverse proxy should allowlist the browser-facing origin if the proxy forwards it in `Origin`.
 #[derive(Clone)]
 struct BrowserRequestPolicy {
     /// The `scheme://host:port` origins of this server, lowercased (e.g.
@@ -113,6 +113,29 @@ impl BrowserRequestPolicy {
                 && !listener_addr.ip().is_unspecified(),
             listen_port: listener_addr.port(),
         }
+    }
+
+    fn with_configured_origins(mut self, listener: SocketAddr, origins: &[String]) -> Self {
+        // Socket addresses may carry an IPv6 scope ID, which is not part of an HTTP origin.
+        let authority = SocketAddr::new(listener.ip(), listener.port());
+        let origin = url::Url::parse(&format!("http://{authority}"))
+            .expect("an IP address and port form a valid URL authority")
+            .origin()
+            .ascii_serialization();
+        let mut own_origins = vec![origin];
+        if listener.ip() == IpAddr::from([127, 0, 0, 1])
+            || listener.ip() == IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1])
+        {
+            let origin = if listener.port() == 80 {
+                "http://localhost".to_owned()
+            } else {
+                format!("http://localhost:{}", listener.port())
+            };
+            own_origins.push(origin);
+        }
+        self.own_origins = own_origins.into();
+        self.allowed_origins = Some(Arc::from(origins));
+        self
     }
 
     /// Whether the browser request described by the headers (and, for HTTP/2, by the
@@ -352,7 +375,9 @@ fn apply_security(
     security: &crate::config::WebSecurityConfig,
 ) -> Router {
     let mut policy = BrowserRequestPolicy::new(listener_addr);
-    policy.allowed_origins = security.allowed_origins.clone().map(Into::into);
+    if let Some(origins) = &security.allowed_origins {
+        policy = policy.with_configured_origins(listener_addr, origins);
+    }
     let limiter =
         security
             .rate_limit
@@ -376,15 +401,12 @@ fn apply_security(
             }
         }));
 
+    let expose_retry_to_browser =
+        security.allowed_origins.is_some() || security.rate_limit.is_some();
     routes
         .layer(cors_layer)
-        // Note: the per-client request rate limit sits inside the CORS and the browser
-        // request policy layers, so that the requests they reject do not consume the
-        // budget of their client, and outside the handlers, so that every endpoint is
-        // covered (including the unauthenticated POST /transaction when it is enabled);
-        // see api::rate_limit for the limits and their rationale.
         .layer(axum::middleware::from_fn_with_state(
-            limiter,
+            (limiter, expose_retry_to_browser),
             api::rate_limit::limit_request_rate,
         ))
         .layer(axum::middleware::from_fn_with_state(
@@ -498,6 +520,77 @@ mod tests {
                 response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
                 cors.then(|| HeaderValue::from_str(origin).unwrap()).as_ref(),
             );
+        }
+    }
+
+    #[test]
+    fn explicit_origin_policy_uses_canonical_reachable_self_origins() {
+        let listener = "[::1]:80".parse().unwrap();
+        let policy = BrowserRequestPolicy::new(listener).with_configured_origins(listener, &[]);
+        assert!(policy.origin_allowed("http://[::1]"));
+        assert!(policy.origin_allowed("http://localhost"));
+        assert!(!policy.origin_allowed("http://127.0.0.1"));
+        let listener = "192.0.2.1:80".parse().unwrap();
+        let policy = BrowserRequestPolicy::new(listener).with_configured_origins(listener, &[]);
+        assert!(policy.origin_allowed("http://192.0.2.1"));
+        assert!(!policy.origin_allowed("http://localhost"));
+        let listener = "[::ffff:192.0.2.1]:80".parse().unwrap();
+        let policy = BrowserRequestPolicy::new(listener).with_configured_origins(listener, &[]);
+        assert!(policy.origin_allowed("http://[::ffff:c000:201]"));
+    }
+
+    #[tokio::test]
+    async fn preflights_consume_budget_and_rate_limit_responses_carry_cors_headers() {
+        use tower::ServiceExt as _;
+        let address = "127.0.0.1:3000".parse().unwrap();
+        let origin = "http://localhost:14321";
+        for origins in [String::new(), format!("allowed_origins = ['{origin}']\n")] {
+            let security = crate::config::WebSecurityConfig::parse(&format!(
+                "{origins}[rate_limit]\nburst = 1\nrefill_per_second = 1"
+            ))
+            .unwrap();
+            let routes = apply_security(
+                Router::new().route("/", get(server_status)),
+                address,
+                &security,
+            );
+            let request = |method: Method| {
+                let builder = Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "localhost:3000")
+                    .header(header::ORIGIN, origin);
+                let builder = if method == Method::OPTIONS {
+                    builder.header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                } else {
+                    builder
+                };
+                builder
+                    .method(method)
+                    .extension(axum::extract::ConnectInfo(address))
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            };
+            let preflight = routes.clone().oneshot(request(Method::OPTIONS)).await.unwrap();
+            assert_eq!(preflight.status(), StatusCode::OK);
+            assert_eq!(
+                preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                origin
+            );
+            // Check the GET headers a browser can read, and the OPTIONS wire
+            // response separately: Fetch reports a rejected preflight as an error.
+            for method in [Method::GET, Method::OPTIONS] {
+                let response = routes.clone().oneshot(request(method)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(
+                    response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                    origin
+                );
+                assert_eq!(
+                    response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+                    "retry-after"
+                );
+                assert!(response.headers().contains_key(header::RETRY_AFTER));
+            }
         }
     }
 

@@ -31,12 +31,15 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
   the method bucket also counts WebSocket calls and batch elements. Raising either value
   above its default requires an authenticated loopback listener. Do not proxy such a
   listener to other hosts. An explicit method budget overrides the scanner catch-up
-  preset; the batch size cap is unchanged. Both values must be positive.
+  preset. Both values must be positive. The protocol allows up to 16 methods
+  per batch, but a batch is charged all at once, so set the method burst to
+  at least 16 if clients need the full batch size.
 
 ### Fixed
 - The wallet CLI no longer saves commands containing seed phrases, passphrases,
-  passwords, private keys, or HTLC secrets to its optional history file. Existing
-  history entries are not removed; treat older history files as sensitive.
+  passwords, private keys, or HTLC secrets to its optional history file. It also
+  omits raw transaction and block arguments, which can carry secrets. Existing history
+  entries are not removed; treat older history files as sensitive.
 - The wallet rejects new Classic Multisig registrations containing repeated signer
   keys. This does not change how wallets load saved registrations or how nodes
   validate spends of existing outputs.

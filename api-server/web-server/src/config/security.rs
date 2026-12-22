@@ -22,6 +22,7 @@ use crate::api::rate_limit::{REQUEST_RATE_LIMIT_BURST, REQUEST_RATE_LIMIT_REFILL
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebSecurityConfig {
+    #[serde(default, deserialize_with = "deserialize_origins")]
     pub(crate) allowed_origins: Option<Vec<String>>,
     pub(crate) rate_limit: Option<WebRateLimit>,
 }
@@ -46,23 +47,9 @@ impl WebSecurityConfig {
 
     pub fn parse(content: &str) -> Result<Self, String> {
         // Do not include raw TOML or invalid values in errors.
-        let config: Self = toml::from_str(content).map_err(|_| {
-            "Invalid Explorer security TOML; check field names and positive rate limits".to_owned()
-        })?;
-        if let Some(origins) = &config.allowed_origins {
-            for (index, origin) in origins.iter().enumerate() {
-                let valid = url::Url::parse(origin).is_ok_and(|url| {
-                    matches!(url.scheme(), "http" | "https")
-                        && url.origin().ascii_serialization() == *origin
-                });
-                if !valid {
-                    return Err(format!(
-                        "allowed_origins entry {index} must be an exact HTTP(S) origin (scheme, host and optional non-default port)"
-                    ));
-                }
-            }
-        }
-        Ok(config)
+        toml::from_str(content).map_err(|_| {
+            "Invalid Explorer security TOML; check field names, exact HTTP(S) origins, and positive rate limits".to_owned()
+        })
     }
 
     pub fn validate_listener(&self, address: SocketAddr) -> Result<(), String> {
@@ -78,6 +65,23 @@ impl WebSecurityConfig {
     }
 }
 
+fn deserialize_origins<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    let origins = Option::<Vec<String>>::deserialize(deserializer)?;
+    for origin in origins.iter().flatten() {
+        if origin.contains('*')
+            || !url::Url::parse(origin).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.origin().ascii_serialization() == *origin
+            })
+        {
+            return Err(serde::de::Error::custom("expected an exact HTTP(S) origin"));
+        }
+    }
+    Ok(origins)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +90,7 @@ mod tests {
     fn only_exact_http_origins_are_accepted() {
         for origin in [
             "*",
+            "https://*.example.org",
             "null",
             "file://local",
             "https://example.org/",
@@ -94,7 +99,8 @@ mod tests {
             "http://localhost:80",
         ] {
             assert!(
-                WebSecurityConfig::parse(&format!("allowed_origins = ['{origin}']")).is_err(),
+                toml::from_str::<WebSecurityConfig>(&format!("allowed_origins = ['{origin}']"))
+                    .is_err(),
                 "{origin}"
             );
         }

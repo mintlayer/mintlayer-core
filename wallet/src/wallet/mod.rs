@@ -93,7 +93,8 @@ use crate::{
         make_account_path, make_path_to_vrf_key,
     },
     send_request::{
-        IssueNftArguments, SelectedInputs, StakePoolCreationArguments, make_issue_token_outputs,
+        IssueNftArguments, SelectedInputs, StakePoolCreationArguments, check_payment_outputs,
+        make_issue_token_outputs,
     },
     signer::{Signer, SignerError, SignerProvider},
     wallet_events::{WalletEvents, WalletEventsNoOp},
@@ -2049,7 +2050,7 @@ where
         additional_data_getter: impl Fn(&SendRequest) -> AddlData,
         additional_info: TxAdditionalInfo,
     ) -> WalletResult<(SignedTxWithFees, AddlData)> {
-        request.check_payment_outputs()?;
+        check_payment_outputs(request.outputs())?;
         let latest_median_time = self.latest_median_time;
         let mempool_config = Arc::clone(&self.mempool_config);
 
@@ -2093,7 +2094,7 @@ where
         ptx_additional_info: PtxAdditionalInfo,
     ) -> WalletResult<(PartiallySignedTransaction, BTreeMap<Currency, Amount>)> {
         let request = SendRequest::new().with_outputs(outputs);
-        request.check_payment_outputs()?;
+        check_payment_outputs(request.outputs())?;
         let latest_median_time = self.latest_median_time;
         let mempool_config = Arc::clone(&self.mempool_config);
 

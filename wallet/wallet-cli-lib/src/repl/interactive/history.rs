@@ -38,34 +38,51 @@ impl WalletHistory {
     }
 }
 
-fn safe_to_save(line: &str, grammar: &Command) -> bool {
-    // Reedline saves before returning the line to the caller. Classify it here,
-    // with the REPL grammar, so aliases and quoted arguments follow the parser.
-    // Do not persist failed parses, which may be mistyped secret-bearing commands.
-    shlex::split(line)
-        .and_then(|args| grammar.clone().try_get_matches_from(args).ok())
-        .is_some_and(|matches| !contains_secret_arg(&matches))
+fn history_line(line: &str, grammar: &Command) -> Option<String> {
+    // Reedline saves before returning the line to the caller. Use the REPL
+    // grammar, then persist only the tokens we classified, never the original
+    // buffer: text discarded by the shell lexer can contain secrets too.
+    let args = shlex::split(line)?;
+    let tokens = || args.iter().map(String::as_str);
+    let matches = grammar.clone().try_get_matches_from(tokens()).ok()?;
+    if contains_secret_arg(&matches) {
+        return None;
+    }
+    shlex::try_join(tokens()).ok()
 }
 
 fn contains_secret_arg(matches: &ArgMatches) -> bool {
-    matches.ids().any(|id| {
-        matches!(
-            id.as_str(),
-            "mnemonic"
-                | "mnemonic_flag"
-                | "passphrase"
-                | "password"
-                | "password_file"
-                | "encryption_password"
-                | "hex_private_key"
-                | "htlc_secret"
-        ) && matches.value_source(id.as_str()) == Some(ValueSource::CommandLine)
-    }) || matches.subcommand().is_some_and(|(_, sub)| contains_secret_arg(sub))
+    let seed_in_path = matches
+        .try_get_one::<PathBuf>("wallet_path")
+        .ok()
+        .flatten()
+        .is_some_and(|path| wallet_cli_commands::is_mnemonic_looking_path(path));
+    seed_in_path
+        || matches.ids().any(|id| {
+            matches!(
+                id.as_str(),
+                "mnemonic"
+                    | "mnemonic_flag"
+                    | "passphrase"
+                    | "password"
+                    | "password_file"
+                    | "encryption_password"
+                    | "hex_private_key"
+                    | "htlc_secret"
+                    | "secret"
+                    // Opaque transactions and blocks can include unpublished preimages.
+                    | "transaction"
+                    | "transactions"
+                    | "block"
+            ) && matches.value_source(id.as_str()) == Some(ValueSource::CommandLine)
+        })
+        || matches.subcommand().is_some_and(|(_, sub)| contains_secret_arg(sub))
 }
 
 impl History for WalletHistory {
-    fn save(&mut self, item: HistoryItem) -> reedline::Result<HistoryItem> {
-        if safe_to_save(&item.command_line, &self.grammar) {
+    fn save(&mut self, mut item: HistoryItem) -> reedline::Result<HistoryItem> {
+        if let Some(line) = history_line(&item.command_line, &self.grammar) {
+            item.command_line = line;
             self.inner.save(item)
         } else {
             Ok(item)
@@ -90,8 +107,9 @@ impl History for WalletHistory {
         updater: &dyn Fn(HistoryItem) -> HistoryItem,
     ) -> reedline::Result<()> {
         self.inner.update(id, &|previous| {
-            let updated = updater(previous.clone());
-            if safe_to_save(&updated.command_line, &self.grammar) {
+            let mut updated = updater(previous.clone());
+            if let Some(line) = history_line(&updated.command_line, &self.grammar) {
+                updated.command_line = line;
                 updated
             } else {
                 previous
@@ -119,6 +137,23 @@ impl History for WalletHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use common::{
+        address::pubkeyhash::PublicKeyHash,
+        chain::{
+            Block, Destination, GenBlock, SignedTransaction, Transaction, TxInput, TxOutput,
+            UtxoOutPoint,
+            block::{BlockReward, ConsensusData, timestamp::BlockTimestamp},
+            htlc::{HashedTimelockContract, HtlcSecret},
+            output_value::OutputValue,
+            signature::inputsig::InputWitness,
+            timelock::OutputTimeLock,
+        },
+        primitives::{Amount, H256, Id},
+    };
+    use serialization::Encode as _;
+    use wallet_types::partially_signed_transaction::{
+        PartiallySignedTransaction, PartiallySignedTransactionWalletExt as _, PtxAdditionalInfo,
+    };
 
     #[test]
     fn file_history_only_persists_non_secret_commands() {
@@ -134,9 +169,18 @@ mod tests {
             Arc::new(wallet_cli_commands::build_repl_command(false, true)),
         )
         .unwrap();
-        history.save(HistoryItem::from_command_line("wallet-info")).unwrap();
+        for command in [
+            "wallet-info",
+            "wallet create software 'normal wallet.db'",
+            "wallet-open software wallet.db #synthetic-unquoted-password",
+        ] {
+            history.save(HistoryItem::from_command_line(command)).unwrap();
+        }
         for command in [
             "wallet-open software wallet.db synthetic-open-password",
+            "wallet create software 'one two three four five six seven eight nine ten eleven twelve'",
+            "htlc calc-secret-hash synthetic-preimage",
+            "htlc-calc-secret-hash synthetic-preimage",
             "wallet-encrypt-private-keys 'secret password'",
             "wallet-unlock-private-keys another-secret",
             "wallet create software test.db --passphrase=secret-test-value",
@@ -154,10 +198,72 @@ mod tests {
                 "wallet recover software test.db --mnemonic 'unterminated secret",
             ))
             .unwrap();
+        let input = TxInput::Utxo(UtxoOutPoint::new(
+            Id::<Transaction>::new(H256::zero()).into(),
+            0,
+        ));
+        let tx = Transaction::new(0, vec![input], vec![]).unwrap();
+        let signed =
+            SignedTransaction::new(tx.clone(), vec![InputWitness::NoSignature(None)]).unwrap();
+        let signed_hex = hex::encode(signed.encode());
+        let block = Block::new(
+            vec![signed],
+            Id::<GenBlock>::new(H256::zero()),
+            BlockTimestamp::from_int_seconds(0),
+            ConsensusData::None,
+            BlockReward::new(vec![]),
+        )
+        .unwrap();
+        let block_hex = hex::encode(block.encode());
+        let secret = HtlcSecret::new([1; 32]);
+        let destination = Destination::PublicKeyHash(PublicKeyHash::from([2; 20]));
+        let utxo = TxOutput::Htlc(
+            OutputValue::Coin(Amount::from_atoms(1)),
+            Box::new(HashedTimelockContract {
+                secret_hash: secret.hash(),
+                spend_key: destination.clone(),
+                refund_timelock: OutputTimeLock::ForBlockCount(1),
+                refund_key: destination.clone(),
+            }),
+        );
+        let partial = PartiallySignedTransaction::new_for_wallet(
+            tx,
+            vec![None],
+            vec![Some(utxo)],
+            vec![Some(destination)],
+            Some(vec![Some(secret)]),
+            PtxAdditionalInfo::new(),
+        )
+        .unwrap();
+        let encoded = hex::encode(partial.encode());
+        for (spelling, payload) in [
+            ("transaction sign", &encoded),
+            ("account-sign-raw-transaction", &encoded),
+            ("transaction inspect", &encoded),
+            ("transaction-inspect", &encoded),
+            ("node generate-block", &signed_hex),
+            ("node-generate-block", &signed_hex),
+            ("node submit-block", &block_hex),
+            ("node-submit-block", &block_hex),
+        ] {
+            let command = format!("{spelling} {payload}");
+            let matches = history
+                .grammar
+                .as_ref()
+                .clone()
+                .try_get_matches_from(shlex::split(&command).unwrap())
+                .unwrap();
+            assert!(contains_secret_arg(&matches), "{spelling}");
+            history.save(HistoryItem::from_command_line(&command)).unwrap();
+        }
         history.sync().unwrap();
         assert_eq!(
             std::fs::read_to_string(path).unwrap().lines().collect::<Vec<_>>(),
-            ["wallet-info"]
+            [
+                "wallet-info",
+                "wallet create software 'normal wallet.db'",
+                "wallet-open software wallet.db",
+            ]
         );
         drop(history);
         root.delete();

@@ -43,7 +43,7 @@ use std::{
 
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -210,7 +210,7 @@ const TOKEN_MILLI: u64 = 1000;
 /// [module documentation](self).
 #[allow(clippy::unused_async)]
 pub(crate) async fn limit_request_rate(
-    State(limiter): State<RequestRateLimiter>,
+    State((limiter, expose_retry_to_browser)): State<(RequestRateLimiter, bool)>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -227,12 +227,27 @@ pub(crate) async fn limit_request_rate(
         Some(_) => {
             // Note: no log line per rejection: a hostile client must not be able to flood
             // the log with one line per request.
-            (
+            let mut response = (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, "1")],
                 "Too many requests",
             )
-                .into_response()
+                .into_response();
+            if expose_retry_to_browser {
+                // The outer browser policy has already checked Origin and Host.
+                // Add headers to this response directly so that OPTIONS still
+                // goes through the limiter before reaching the CORS layer.
+                let headers = response.headers_mut();
+                headers.append(header::VARY, HeaderValue::from_static("origin"));
+                if let Some(origin) = request.headers().get(header::ORIGIN) {
+                    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+                    headers.insert(
+                        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                        HeaderValue::from_static("retry-after"),
+                    );
+                }
+            }
+            response
         }
         None => next.run(request).await,
     }
@@ -329,7 +344,7 @@ mod tests {
         client_addr: std::net::SocketAddr,
     ) -> Response {
         let app = axum::Router::new().route("/", get(|| async { "ok" })).layer(
-            axum::middleware::from_fn_with_state(limiter, limit_request_rate),
+            axum::middleware::from_fn_with_state((limiter, false), limit_request_rate),
         );
 
         let request = Request::builder()

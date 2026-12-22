@@ -240,6 +240,32 @@ async fn general_test(#[case] seed: Seed, #[case] use_htlc_secret: bool) {
         create_order_output,
     ];
     let htlc_secrets = vec![None, None, None, use_htlc_secret.then_some(htlc_secret)];
+    let unsupported = TxOutput::Transfer(
+        OutputValue::Coin(Amount::from_atoms(1)),
+        Destination::ScriptHash(Id::new(H256::zero())),
+    );
+    for only_transaction in [false, true] {
+        let result = controller
+            .compose_transaction(
+                inputs.clone(),
+                vec![unsupported.clone()],
+                None,
+                only_transaction,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(crate::ControllerError::WalletError(
+                wallet::WalletError::ScriptHashPaymentUnsupported
+            ))
+        ));
+    }
+    let (plain_tx, _) = controller
+        .compose_transaction(inputs.clone(), outputs.clone(), None, true)
+        .await
+        .unwrap();
+    assert!(matches!(plain_tx, TransactionToSign::Tx(tx) if tx.outputs() == outputs));
+
     let (composed_tx, fees) = controller
         .compose_transaction(
             inputs.clone(),

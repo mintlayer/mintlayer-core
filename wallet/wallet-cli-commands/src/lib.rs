@@ -132,14 +132,11 @@ fn reject_mnemonic_looking_path(
     // A mnemonic-looking path: no path separators (a typed seed contains
     // none, while a genuine multi-component file path almost always has
     // some) and a seed-shaped word count.
-    let path_str = wallet_path.to_string_lossy();
-    let looks_like_seed =
-        !path_str.contains(['/', '\\']) && path_str.split_whitespace().count() >= 8;
-    if looks_like_seed {
+    if is_mnemonic_looking_path(wallet_path) {
         // The path may literally be the pasted seed: echo only the word
         // count, never the words themselves, and give a remedy that uses the
         // seed as the seed (not as a file name).
-        let word_count = path_str.split_whitespace().count();
+        let word_count = wallet_path.to_string_lossy().split_whitespace().count();
         return Err(format!(
             "the wallet path looks like a mnemonic (seed) phrase ({word_count} \
              words); the wallet path is missing. Do not paste the seed as the \
@@ -148,6 +145,12 @@ fn reject_mnemonic_looking_path(
         ));
     }
     Ok(())
+}
+
+/// Whether a wallet path resembles an accidentally pasted recovery phrase.
+pub fn is_mnemonic_looking_path(wallet_path: &std::path::Path) -> bool {
+    let path = wallet_path.to_string_lossy();
+    !path.contains(['/', '\\']) && path.split_whitespace().count() >= 8
 }
 
 /// Merge the positional mnemonic with the `--mnemonic` flag: the two spellings
