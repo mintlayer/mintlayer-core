@@ -90,6 +90,12 @@ impl NodeInterfaceError for MockNodeInterfaceError {
 pub trait NodeInterface {
     type Error: NodeInterfaceError;
 
+    /// Changes when the transport is replaced. None while the node is disconnected.
+    /// Cold wallets and embedded nodes have no replaceable transport.
+    fn connection_generation(&self) -> Option<u64> {
+        Some(0)
+    }
+
     // TODO: rename this, e.g. to wallet_mode.
     async fn is_cold_wallet_node(&self) -> WalletControllerMode;
 

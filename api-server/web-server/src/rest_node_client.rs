@@ -21,7 +21,6 @@ use common::{
 };
 use mempool::FeeRate;
 use node_comm::{
-    make_rpc_client,
     node_traits::NodeInterface as _,
     rpc_client::{NodeRpcClient, NodeRpcError},
 };
@@ -112,7 +111,7 @@ async fn connect_to_chain(
     auth: RpcAuthData,
 ) -> Result<NodeRpcClient, ApiServerWebServerInitError> {
     let expected = chain_config.genesis_block_id();
-    let client = make_rpc_client(chain_config, address, auth).await?;
+    let client = NodeRpcClient::new_single_connection(chain_config, address, auth).await?;
     let actual = client.get_block_id_at_height(BlockHeight::new(0)).await?;
     if actual != Some(expected) {
         return Err(ApiServerWebServerInitError::NodeChainMismatch { expected, actual });
