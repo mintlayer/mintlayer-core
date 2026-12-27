@@ -304,6 +304,23 @@ async fn create_wallet(chain_config: Arc<ChainConfig>) -> DefaultWallet {
     create_wallet_with_mnemonic(chain_config, MNEMONIC).await
 }
 
+#[tokio::test]
+async fn replacing_node_policy_preserves_the_locked_wallet() {
+    let mut wallet = create_wallet(Arc::new(create_mainnet())).await;
+    let identity = wallet.wallet_info();
+    wallet.encrypt_wallet(&Some("test password".to_owned())).unwrap();
+    wallet.lock_wallet().unwrap();
+    let new_limit = *wallet.mempool_config.max_cluster_size_bytes + 1;
+    let config = mempool::MempoolConfig {
+        max_cluster_size_bytes: new_limit.into(),
+        ..Default::default()
+    };
+    wallet.replace_mempool(config, &[], &WalletEventsNoOp).unwrap();
+    assert_eq!(*wallet.mempool_config.max_cluster_size_bytes, new_limit);
+    assert_eq!(wallet.wallet_info(), identity);
+    assert!(wallet.is_locked());
+}
+
 async fn create_block_with_reward_address<B, P>(
     chain_config: &Arc<ChainConfig>,
     wallet: &mut Wallet<B, P>,

@@ -243,6 +243,9 @@ pub struct Controller<T, W, B: storage::Backend + 'static> {
     wallet_events: W,
 
     mempool_events: MempoolEvents,
+    /// The session whose configuration, subscription and snapshot we have applied.
+    /// None if the stream ended independently of the transport.
+    mempool_generation: Option<u64>,
     should_rescan_mempool_txs: bool,
 
     /// The earliest time the pending-transaction reconcile-and-rebroadcast pass may
@@ -311,6 +314,9 @@ where
             staking_started: BTreeSet::new(),
             wallet_events,
             mempool_events,
+            // The wallet was opened with the initial configuration. If a reconnect
+            // raced opening it, refresh on the first sync as well.
+            mempool_generation: Some(0),
             should_rescan_mempool_txs: true,
             rebroadcast_timer: get_time(),
             repush_tracker: rebroadcast::RepushTracker::new(),
@@ -1059,6 +1065,7 @@ where
 
     /// Synchronize the wallet to the current node tip height and return
     pub async fn sync_once(&mut self) -> Result<(), ControllerError<N>> {
+        let generation = self.rpc_client.connection_generation();
         let res = match &mut self.wallet {
             RuntimeWallet::Software(w) => {
                 sync::sync_once(&self.chain_config, &self.rpc_client, w, &self.wallet_events).await
@@ -1074,9 +1081,60 @@ where
         }?;
 
         match res {
-            InSync::Synced => Ok(()),
+            InSync::Synced => self.restore_mempool_if_needed(generation).await,
             InSync::NodeOutOfSync => Err(ControllerError::NodeNotInSyncYet),
         }
+    }
+
+    /// Finish recovery before staking or handing out a synced controller. Subscribe before
+    /// taking the snapshot so transactions arriving during pagination are not missed.
+    async fn restore_mempool_if_needed(
+        &mut self,
+        generation: Option<u64>,
+    ) -> Result<(), ControllerError<N>> {
+        if generation.is_none() || self.rpc_client.connection_generation() != generation {
+            return Err(ControllerError::SyncError(
+                "Node connection changed during sync".into(),
+            ));
+        }
+        if self.mempool_generation == generation {
+            return Ok(());
+        }
+        let config = self
+            .rpc_client
+            .mempool_get_config()
+            .await
+            .map_err(ControllerError::NodeCallError)?
+            .ok_or_else(|| {
+                ControllerError::SyncError("Missing hot wallet mempool configuration".into())
+            })?;
+        let events = self
+            .rpc_client
+            .mempool_subscribe_to_events()
+            .await
+            .map_err(ControllerError::NodeCallError)?;
+        let transactions = self
+            .rpc_client
+            .mempool_get_transactions()
+            .await
+            .map_err(ControllerError::NodeCallError)?;
+        if self.rpc_client.connection_generation() != generation {
+            return Err(ControllerError::SyncError(
+                "Node connection changed during mempool scan".into(),
+            ));
+        }
+        self.wallet
+            .replace_mempool(config, &transactions, &self.wallet_events)
+            .map_err(ControllerError::WalletError)?;
+        self.repush_tracker.forget_node_observations();
+        self.mempool_events = events;
+        self.mempool_generation = generation;
+        self.should_rescan_mempool_txs = false;
+        log::info!(
+            "Wallet synchronization and mempool notifications restored at height {}",
+            self.best_block().1
+        );
+        Ok(())
     }
 
     pub async fn try_sync_once(&mut self) -> Result<(), ControllerError<N>> {
@@ -1713,13 +1771,19 @@ where
     /// so each iteration runs to completion even if the service observes a shutdown
     /// request or a user command while it is in flight.
     pub async fn do_periodic_work(&mut self) {
+        // The connection supervisor owns the outage and its backoff. Return the
+        // wallet to the worker regularly for local commands and shutdown.
+        if self.rpc_client.connection_generation().is_none() {
+            tokio::time::sleep(NORMAL_DELAY).await;
+            return;
+        }
         let staking_started = self.staking_started.clone();
 
-        let sync_res = self.sync_once().await;
-
-        if let Err(e) = sync_res {
-            log::error!("Wallet sync error: {e}");
-            tokio::time::sleep(ERROR_DELAY).await;
+        if let Err(e) = self.sync_once().await {
+            if self.rpc_client.connection_generation().is_some() {
+                log::error!("Wallet sync error: {e}");
+                tokio::time::sleep(ERROR_DELAY).await;
+            }
             return;
         }
 
@@ -1788,35 +1852,12 @@ where
                     let event = match maybe_event {
                         Some(e) => e,
                         None => {
-                            // Note: currently the wallet is unable to automatically reconnect to the node when
-                            // the connection is dropped, so for now this branch mostly handles a hypothetical
-                            // situation when the connection is still up, but the stream itself somehow got closed.
-
-                            log::error!("Mempool notifications channel is closed");
-
-                            // Reset in-mempool transactions to inactive so we can rescan them when we connect again.
-                            // Note: an error here must not propagate out of the background work: the wallet service
-                            // would restart it immediately without any backoff, spinning on a persistent
-                            // error. Log it and go through the same ERROR_DELAY as the other error paths.
-                            if let Err(err) =
-                                self.wallet.reset_inmempool_txs_to_inactive(Some(&self.wallet_events))
-                            {
-                                log::error!("Failed to reset in-mempool transactions: {err}");
-                            }
-                            self.should_rescan_mempool_txs = true;
-
-                            tokio::time::sleep(ERROR_DELAY).await;
-                            match self.rpc_client
-                                .mempool_subscribe_to_events()
-                                .await {
-                                Ok(events) => {
-                                    self.mempool_events = events;
-                                }
-                                Err(err) => {
-                                    log::error!("Re-subscribing to mempool notifications failed: {err}");
-                                }
-                            }
-                            break
+                            // A stream can also end independently of its socket. Do not
+                            // rebroadcast against a stale view; restore it after block sync.
+                            log::warn!("Mempool notifications channel is closed");
+                            self.mempool_generation = None;
+                            tokio::time::sleep(NORMAL_DELAY).await;
+                            return;
                         }
                     };
 
@@ -2005,6 +2046,9 @@ where
         let mut presence = BTreeMap::new();
         let mut probed = std::collections::BTreeSet::new();
         for tx in &pending {
+            if self.rpc_client.connection_generation() != self.mempool_generation {
+                return Ok(());
+            }
             match self.rpc_client.mempool_get_transaction(tx.id).await {
                 Ok(found) => {
                     presence.insert(tx.id, found.is_some());
@@ -2060,6 +2104,10 @@ where
         // map to cover exactly the transactions it is given.
         presence.retain(|id, _| !skipped.contains(id));
 
+        // Never prune or resubmit based on observations from a different session.
+        if self.rpc_client.connection_generation() != self.mempool_generation {
+            return Ok(());
+        }
         let pass_now = get_time();
         let outcome =
             rebroadcast::reconcile(&pending, &presence, &mut self.repush_tracker, pass_now);
@@ -2120,6 +2168,9 @@ where
             .copied()
             .collect();
         for tx_id in &outcome.to_submit {
+            if self.rpc_client.connection_generation() != self.mempool_generation {
+                return Ok(());
+            }
             if !self.repush_tracker.is_due(tx_id, now) {
                 // Already seeded above; kept as a guard so a not-due
                 // transaction is never submitted.

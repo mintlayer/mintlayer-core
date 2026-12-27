@@ -852,6 +852,22 @@ where
         Ok(())
     }
 
+    /// Replace the previous node's mempool view in one wallet transaction. Inactive
+    /// transactions retain their identity and remain subject to normal reconciliation.
+    pub fn replace_mempool(
+        &mut self,
+        config: MempoolConfig,
+        transactions: &[SignedTransaction],
+        wallet_events: &impl WalletEvents,
+    ) -> WalletResult<()> {
+        self.for_accounts_rw(false, |account, db_tx| {
+            account.reset_inmempool_txs_to_inactive(db_tx, Some(wallet_events))?;
+            account.scan_new_inmempool_transactions(transactions, db_tx, wallet_events)
+        })?;
+        self.mempool_config = Arc::new(config);
+        Ok(())
+    }
+
     /// Resets all transactions in all accounts from in-mempool state to inactive.
     pub fn reset_inmempool_txs_to_inactive(
         &mut self,

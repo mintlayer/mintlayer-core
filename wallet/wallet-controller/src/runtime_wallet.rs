@@ -40,7 +40,7 @@ use crypto::{
     },
     vrf::VRFPublicKey,
 };
-use mempool::FeeRate;
+use mempool::{FeeRate, MempoolConfig};
 use wallet::{
     Wallet, WalletError, WalletResult,
     account::{
@@ -105,16 +105,18 @@ where
         }
     }
 
-    pub fn reset_inmempool_txs_to_inactive(
+    pub fn replace_mempool(
         &mut self,
-        wallet_events: Option<&impl WalletEvents>,
+        config: MempoolConfig,
+        transactions: &[SignedTransaction],
+        wallet_events: &impl WalletEvents,
     ) -> WalletResult<()> {
         match self {
-            RuntimeWallet::Software(w) => w.reset_inmempool_txs_to_inactive(wallet_events),
+            RuntimeWallet::Software(w) => w.replace_mempool(config, transactions, wallet_events),
             #[cfg(feature = "trezor")]
-            RuntimeWallet::Trezor(w) => w.reset_inmempool_txs_to_inactive(wallet_events),
+            RuntimeWallet::Trezor(w) => w.replace_mempool(config, transactions, wallet_events),
             #[cfg(feature = "ledger")]
-            RuntimeWallet::Ledger(w) => w.reset_inmempool_txs_to_inactive(wallet_events),
+            RuntimeWallet::Ledger(w) => w.replace_mempool(config, transactions, wallet_events),
         }
     }
 
