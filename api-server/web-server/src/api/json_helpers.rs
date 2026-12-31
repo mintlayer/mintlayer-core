@@ -604,6 +604,7 @@ pub fn order_to_json(
         "ask_balance": amount_to_json(order.ask_balance, ask_currency_decimals),
         "nonce": order.next_nonce,
         "frozen": order.is_frozen,
+        "concluded": order.is_concluded,
         "ask_decimals": ask_decimals,
         "give_decimals": give_decimals,
     })

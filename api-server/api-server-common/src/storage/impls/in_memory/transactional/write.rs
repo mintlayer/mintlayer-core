@@ -696,6 +696,15 @@ impl ApiServerStorageRead for ApiServerInMemoryStorageTransactionalRw<'_> {
         self.transaction.get_orders_by_height(len, offset)
     }
 
+    async fn get_orders_by_destination(
+        &self,
+        destination: &Destination,
+        before: Option<(BlockHeight, String)>,
+        len: u32,
+    ) -> Result<Vec<(OrderId, Order)>, ApiServerStorageError> {
+        self.transaction.get_orders_by_destination(destination, before, len)
+    }
+
     async fn get_orders_for_trading_pair(
         &self,
         pair: (CoinOrTokenId, CoinOrTokenId),

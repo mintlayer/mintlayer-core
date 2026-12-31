@@ -50,6 +50,12 @@ impl ApiServerStorageWrite for ApiServerPostgresTransactionalRw<'_> {
         conn.set_secondary_indexed_height(block_height).await
     }
 
+    async fn upgrade_order_index(&mut self) -> Result<(), ApiServerStorageError> {
+        let mut conn =
+            QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
+        conn.upgrade_order_index(&self.chain_config).await
+    }
+
     async fn reinitialize_storage(
         &mut self,
         chain_config: &ChainConfig,
@@ -1075,6 +1081,18 @@ impl ApiServerStorageRead for ApiServerPostgresTransactionalRw<'_> {
         let res = conn.get_orders_by_height(len, offset, &self.chain_config).await?;
 
         Ok(res)
+    }
+
+    async fn get_orders_by_destination(
+        &self,
+        destination: &Destination,
+        before: Option<(BlockHeight, String)>,
+        len: u32,
+    ) -> Result<Vec<(OrderId, Order)>, ApiServerStorageError> {
+        let conn =
+            QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
+        conn.get_orders_by_destination(destination, before, len, &self.chain_config)
+            .await
     }
 
     async fn get_orders_for_trading_pair(
