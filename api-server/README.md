@@ -32,7 +32,31 @@ In addition to the PostgreSQL, an implementation of a full in-memory storage exi
 
 #### Database schema versions and upgrades
 
-The storage schema is versioned (`CURRENT_STORAGE_VERSION` in the source code, currently 29). When the blockchain scanner daemon encounters a database with a different version than the one it expects, it re-initializes the database from scratch, dropping the old data and performing a full re-scan of the blockchain; this is also when missing tables are created. Version 26 added the `ml.emitted_events` table, the append-only log that backs the [real-time event stream](#real-time-event-stream). Since the event stream has no replay and old events are never read again, the scanner prunes stream events older than the most recent 10,000.
+The scanner uses storage schema **32**. Version 31 (Core 1.5.0–1.5.2) has a targeted upgrade. Versions below 31 still require a full rescan: the scanner drops and recreates the `ml` schema, including dependent objects. It refuses to reset versions above 32.
+
+To upgrade from 31:
+
+1. Stop the old scanner. Back up the database, including custom objects. Prefer upgrading a separate copy, keeping the original available for rollback. Run only one scanner per database. Do not serve the new API against a partially upgraded database.
+2. Start the new scanner with the same chain and database settings. Before syncing, it checks genesis, then reads the stored canonical blocks at order-update heights. Each transaction processes up to 128 such heights. It records conclusions from commands, not balances. The final transaction rebuilds the latest-order cache and owner index and publishes version 32. Allow space for the new index and time for table locks. This does not require a node or wallet rescan.
+3. If interrupted, restart the **new** scanner on the same database. A missing block, inconsistent order update or genesis mismatch stops the upgrade. Check the network configuration and restore a consistent backup or rescan into a fresh database if necessary. Never edit the version or fill in missing flags by hand.
+4. Once the scanner has caught up, start the matching web server. Verify `/api/v2/chain/genesis` and `/api/v2/chain/tip` against the node and check order reads before switching traffic. To roll back, use the old binaries with the preserved **version 31** database. **An old scanner pointed at version 32 can drop the schema.**
+
+## Order state and owner discovery
+
+`GET /api/v2/order/{id}` returns one order or 404. `GET /api/v2/order` and `GET /api/v2/order/pair/{pair}` retain their offset-paginated arrays. All three include concluded orders. Each row adds:
+
+- `frozen` and `concluded`: independent booleans. A fully filled order can still be unconcluded, with or without a residual give balance. These fields do not prove eligibility to trade or control of the destination.
+- `ask_decimals` and `give_decimals`: 11 for native coins, the known scale for tokens (including 0), or `null` when no issuance is known. Use the exact `atoms` strings. Legacy `decimal` strings retain their display-only zero-scale fallback when precision is unknown.
+
+The numeric `nonce` is the scanner's next counter, not the optional last nonce returned by `chainstate_order_info`. V0 account commands require the next nonce. V1 order commands do **not** take a nonce. Parse `nonce` as a lossless unsigned 64-bit integer, not a JavaScript floating-point number. See the [Mainnet and Babbage wire fixtures](stack-test-suite/tests/v2/orders/rows.json).
+
+`GET /api/v2/address/{address}/orders?items=50&cursor=…` returns unconcluded orders whose decoded conclusion destination exactly matches the address. A public key and its public-key hash are distinct destinations. Frozen and fully filled orders are included. No matches is a successful empty page:
+
+```json
+{"block_id":"<indexed block hash>","block_height":123,"orders":[],"next_cursor":null,"complete":true}
+```
+
+Omit `cursor` or use an empty value to start. `items` defaults to 10 and accepts 1–100. Rows use the same format as the single-order endpoint, sorted by creation height descending, then encoded order ID descending in byte order. Pass `next_cursor` unchanged until `complete` is true. Unknown or duplicate parameters, invalid addresses and wrong-scope cursors return 400. A changed indexed tip, including a replacement at the same height, returns `409 {"error":"stale_cursor"}`. Discard the entire walk and restart. While the index version is unavailable, discovery returns 503 rather than reporting a partial set. Clients combining multiple addresses must verify the same chain and tip across **all** pages and addresses.
 
 ## Real-time event stream
 

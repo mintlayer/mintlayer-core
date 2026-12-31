@@ -29,8 +29,9 @@ use crate::{
     tx_dependency_ordering,
 };
 use api_server_common::storage::storage_api::{
-    AmountWithDecimals, ApiServerStorage, ApiServerStorageError, ApiServerStorageRead, BlockInfo,
-    CoinOrTokenStatistic, Order, TransactionInfo, TxAdditionalInfo, block_aux_data::BlockAuxData,
+    AmountWithDecimals, ApiServerStorage, ApiServerStorageError, ApiServerStorageRead,
+    ApiServerTransactionRo, BlockInfo, CoinOrTokenStatistic, Order, TransactionInfo,
+    TxAdditionalInfo, block_aux_data::BlockAuxData,
 };
 use axum::{
     Json, Router,
@@ -43,8 +44,8 @@ use common::{
     Uint256,
     address::Address,
     chain::{
-        AccountCommand, Block, ChainConfig, Destination, OutPointSourceId, SignedTransaction,
-        Transaction, TxInput, TxOutput, UtxoOutPoint,
+        AccountCommand, Block, ChainConfig, Destination, OrderId, OutPointSourceId,
+        SignedTransaction, Transaction, TxInput, TxOutput, UtxoOutPoint,
         block::timestamp::BlockTimestamp,
         make_token_id,
         tokens::{IsTokenFreezable, IsTokenFrozen, IsTokenUnfreezable, TokenId},
@@ -176,6 +177,7 @@ pub fn routes<
         .route("/address/:address/all-utxos", get(all_address_utxos))
         .route("/address/:address/spendable-utxos", get(address_utxos))
         .route("/address/:address/delegations", get(address_delegations))
+        .route("/address/:address/orders", get(address_orders))
         .route(
             "/address/:address/token-authority",
             get(address_token_authority),
@@ -2527,20 +2529,118 @@ async fn get_tokens_decimals(
     for token_id in token_ids {
         // An unissued token has no known scale. Keep it distinct from a known
         // zero-decimal token or NFT until the final display formatting.
-        let decimals = db_tx
-            .get_token_num_decimals(token_id)
-            .await
-            .map_err(|e| {
-                logging::log::error!("internal error: {e}");
-                ApiServerWebServerError::ServerError(
-                    ApiServerWebServerServerError::InternalServerError,
-                )
-            })?;
+        let decimals = db_tx.get_token_num_decimals(token_id).await.map_err(|e| {
+            logging::log::error!("internal error: {e}");
+            ApiServerWebServerError::ServerError(ApiServerWebServerServerError::InternalServerError)
+        })?;
         if let Some(decimals) = decimals {
             token_decimals.insert(token_id, decimals);
         }
     }
     Ok(token_decimals)
+}
+
+/// A walk is valid only at the original indexed tip. The sort key is the
+/// creation height and the canonical (not decoded) order id, both descending.
+pub async fn address_orders<T: ApiServerStorage>(
+    Path(address): Path<String>,
+    Query(query): Query<Vec<(String, String)>>,
+    State(state): State<ApiServerWebServerState<Arc<T>, Arc<impl TxSubmitClient>>>,
+) -> Result<impl IntoResponse, ApiServerWebServerError> {
+    const TAG: &str = "address-orders-v1";
+    let invalid = || ApiServerWebServerClientError::InvalidCursor;
+    let internal = |err: ApiServerStorageError| {
+        logging::log::error!("order discovery: {err}");
+        ApiServerWebServerServerError::InternalServerError
+    };
+    let cfg = &state.chain_config;
+    let dest = Address::<Destination>::from_string(cfg, &address)
+        .map_err(|_| ApiServerWebServerClientError::InvalidAddress)?
+        .into_object();
+    let owner = Address::new(cfg, dest.clone())
+        .map_err(|_| ApiServerWebServerClientError::InvalidAddress)?
+        .into_string();
+    let mut params = BTreeMap::new();
+    for (name, value) in query {
+        if !matches!(name.as_str(), "items" | "cursor") || params.insert(name, value).is_some() {
+            return Err(ApiServerWebServerClientError::BadRequest.into());
+        }
+    }
+    let items = parse_num_items(&params)?;
+    let cursor = Cursor::decode_start(params.get("cursor").map_or("", String::as_str))?;
+    let db = state.db.transaction_ro().await.map_err(internal)?;
+    db.pin_snapshot().await.map_err(internal)?;
+    if db.get_storage_version().await.map_err(internal)?
+        != Some(api_server_common::storage::impls::CURRENT_STORAGE_VERSION)
+    {
+        return Err(ApiServerWebServerError::CatchupInProgress);
+    }
+    let tip = db.get_best_block().await.map_err(internal)?;
+    let genesis = cfg.genesis_block_id().to_hash().encode_hex::<String>();
+    let block_id = tip.block_id().to_hash().encode_hex::<String>();
+    let height = tip.block_height().into_int();
+    let before = if let Some(cursor) = cursor {
+        let (keys, id) = cursor.into_parts(TAG)?;
+        let [chain, destination, pinned_height, pinned_id, creation] = keys.as_slice() else {
+            return Err(invalid().into());
+        };
+        if chain != &genesis || destination != &owner {
+            return Err(invalid().into());
+        }
+        let created = BlockHeight::new(creation.parse().map_err(|_| invalid())?);
+        let order_id =
+            Address::<OrderId>::from_string(cfg, &id).map_err(|_| invalid())?.into_object();
+        if pinned_height != &height.to_string() || pinned_id != &block_id {
+            return Err(ApiServerWebServerError::StaleCursor);
+        }
+        let anchor = db.get_order(order_id).await.map_err(internal)?.ok_or_else(invalid)?;
+        if anchor.is_concluded
+            || anchor.conclude_destination != dest
+            || anchor.creation_block_height != created
+        {
+            return Err(invalid().into());
+        }
+        let encoded = Address::new(cfg, order_id).map_err(|_| invalid())?.into_string();
+        Some((created, encoded))
+    } else {
+        None
+    };
+    let mut page =
+        db.get_orders_by_destination(&dest, before, items + 1).await.map_err(internal)?;
+    let complete = page.len() <= items as usize;
+    page.truncate(items as usize);
+    let next_cursor = if complete {
+        None
+    } else {
+        let (id, order) = page.last().expect("positive page size with a lookahead row");
+        Some(
+            Cursor::new(
+                TAG,
+                vec![
+                    genesis,
+                    owner,
+                    height.to_string(),
+                    block_id.clone(),
+                    order.creation_block_height.into_int().to_string(),
+                ],
+                Address::new(cfg, *id).expect("encodable order id").into_string(),
+            )
+            .encode(),
+        )
+    };
+    let decimals =
+        collect_currency_decimals_for_orders(&db, page.iter().map(|(_, o)| o), cfg).await?;
+    let orders: Vec<_> = page
+        .into_iter()
+        .map(|(id, order)| json_helpers::order_to_json(cfg, id, &order, &decimals))
+        .collect();
+    Ok(Json(json!({
+        "block_id": block_id,
+        "block_height": height,
+        "orders": orders,
+        "complete": complete,
+        "next_cursor": next_cursor,
+    })))
 }
 
 pub async fn order<T: ApiServerStorage>(
