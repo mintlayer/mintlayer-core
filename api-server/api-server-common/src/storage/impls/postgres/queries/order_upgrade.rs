@@ -85,6 +85,10 @@ impl QueryFromConnection<'_, '_> {
                 "Unexpected genesis or version during order migration".into(),
             ));
         }
+        // DDL and cache publication can exceed the normal 60-second query budget.
+        // Bound lock waits separately and never change the pooled session defaults.
+        self.just_execute("SET LOCAL lock_timeout = '5s'").await?;
+        self.just_execute("SET LOCAL statement_timeout = '15min'").await?;
         let started: bool = self
             .tx
             .query_one(

@@ -22,10 +22,9 @@ use api_server_common::storage::{
 use common::chain::{Block, ChainConfig, OrderId};
 use serialization::Encode;
 
-/// Compare a fresh scan to a restarted schema-31 upgrade of the same V0/V1 history.
-pub(super) async fn check(cfg: Arc<ChainConfig>, blocks: Vec<Block>, id: OrderId) {
-    let (_container, port) = tokio::task::spawn_blocking(|| {
-        let mut pg = Podman::new("MintlayerOrderUpgrade", Container::PostgresFromDockerHub)
+async fn database(name: &'static str) -> (Podman, u16, tokio_postgres::Client) {
+    let (container, port) = tokio::task::spawn_blocking(move || {
+        let mut pg = Podman::new(name, Container::PostgresFromDockerHub)
             .with_env("POSTGRES_HOST_AUTH_METHOD", "trust")
             .with_port_mapping(None, 5432);
         pg.run();
@@ -51,7 +50,54 @@ pub(super) async fn check(cfg: Arc<ChainConfig>, blocks: Vec<Block>, id: OrderId
     })
     .await
     .unwrap();
-    let connection = tokio::spawn(connection);
+    tokio::spawn(connection);
+    (container, port, client)
+}
+
+async fn uninitialized_discovery(
+    cfg: Arc<ChainConfig>,
+    storage: TransactionalApiServerPostgresStorage,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let owner = Address::new(&cfg, Destination::AnyoneCanSpend).unwrap();
+    let state = ApiServerWebServerState {
+        db: Arc::new(storage),
+        chain_config: cfg,
+        rpc: Arc::new(DummyRPC {}),
+        cached_values: Arc::new(CachedValues {
+            feerate_points: RwLock::new((get_time(), vec![])),
+        }),
+        time_getter: Default::default(),
+        stream_events: Default::default(),
+    };
+    let task = tokio::spawn(async move { web_server(listener, state, true).await.unwrap() });
+    let response = reqwest::get(format!("http://{addr}/api/v2/address/{owner}/orders"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    shutdown_task(task).await;
+}
+
+async fn restore_v31_layout(client: &tokio_postgres::Client) {
+    client.batch_execute("ALTER TABLE ml.orders DROP COLUMN concluded;
+        ALTER TABLE ml.latest_orders_cache DROP COLUMN concluded, DROP COLUMN conclude_destination;").await.unwrap();
+    client
+        .execute(
+            "UPDATE ml.misc_data SET value = $1 WHERE name = 'version'",
+            &[&31u32.encode()],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn scanner_resumes_committed_order_batch() {
+    if std::env::var_os("ML_CONTAINERIZED_TESTS").is_none() {
+        return;
+    }
+    let (cfg, blocks) = history::order_history();
+    let (_container, port, client) = database("MintlayerOrderBatches").await;
     let connect = || {
         TransactionalApiServerPostgresStorage::new(
             "127.0.0.1",
@@ -63,6 +109,101 @@ pub(super) async fn check(cfg: Arc<ChainConfig>, blocks: Vec<Block>, id: OrderId
             cfg.clone(),
         )
     };
+    let mut reference = BlockchainState::new(
+        cfg.clone(),
+        TransactionalApiServerInMemoryStorage::new(&cfg),
+    );
+    reference.scan_genesis(cfg.genesis_block()).await.unwrap();
+    reference.scan_blocks(BlockHeight::zero(), blocks.clone()).await.unwrap();
+    let expected = reference
+        .storage()
+        .transaction_ro()
+        .await
+        .unwrap()
+        .get_all_orders(200, 0)
+        .await
+        .unwrap();
+    assert_eq!(expected.len(), 129);
+
+    let mut storage = connect().await.unwrap();
+    // A separate compatibility run can preload a dump from the released scanner
+    // into this disposable container. Ordinary CI constructs the same layout.
+    if !storage.transaction_ro().await.unwrap().is_initialized().await.unwrap() {
+        let mut tx = storage.transaction_rw().await.unwrap();
+        tx.reinitialize_storage(&cfg).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut scanner = BlockchainState::new(cfg.clone(), storage);
+        scanner.scan_genesis(cfg.genesis_block()).await.unwrap();
+        scanner.scan_blocks(BlockHeight::zero(), blocks).await.unwrap();
+        drop(scanner);
+        restore_v31_layout(&client).await;
+        storage = connect().await.unwrap();
+    }
+    let tip = storage.transaction_ro().await.unwrap().get_best_block().await.unwrap();
+    assert_eq!(tip.block_height(), BlockHeight::new(131));
+    // Check the settings inside the migration, including final publication.
+    client.batch_execute("CREATE FUNCTION check_timeouts() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF current_setting('statement_timeout') <> '15min' OR current_setting('lock_timeout') <> '5s' THEN
+                RAISE EXCEPTION 'migration timeout settings missing';
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER check_backfill BEFORE UPDATE ON ml.orders FOR EACH ROW EXECUTE FUNCTION check_timeouts();
+        CREATE TRIGGER check_publication BEFORE UPDATE ON ml.misc_data FOR EACH ROW WHEN (NEW.name = 'version') EXECUTE FUNCTION check_timeouts();").await.unwrap();
+    for remaining in [129_i64, 1] {
+        let mut tx = storage.transaction_rw().await.unwrap();
+        assert_eq!(tx.get_storage_version().await.unwrap(), Some(31));
+        tx.upgrade_order_index().await.unwrap();
+        tx.commit().await.unwrap();
+        let count: i64 = client
+            .query_one(
+                "SELECT count(*) FROM ml.orders WHERE concluded IS NULL",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(count, remaining);
+    }
+    drop(storage);
+    // The first attempted node connection happens only after the real scanner
+    // startup has committed the final batch and published the index.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let restarted = connect().await.unwrap();
+    let _lock = restarted.acquire_single_writer_lock().await.unwrap();
+    tokio::select! {
+        result = api_blockchain_scanner_daemon::run(&cfg, listener.local_addr().unwrap().to_string(), rpc::RpcAuthData::None, restarted) => panic!("scanner exited: {result:?}"),
+        connected = tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept()) => { connected.unwrap().unwrap(); }
+    }
+    let storage = connect().await.unwrap();
+    let tx = storage.transaction_ro().await.unwrap();
+    assert_eq!(tx.get_storage_version().await.unwrap(), Some(32));
+    assert_eq!(tx.get_best_block().await.unwrap(), tip);
+    assert_eq!(tx.get_all_orders(200, 0).await.unwrap(), expected);
+    assert_eq!(
+        tx.get_orders_by_destination(&Destination::AnyoneCanSpend, None, 200)
+            .await
+            .unwrap(),
+        expected
+    );
+}
+
+/// Compare a fresh scan to a restarted schema-31 upgrade of the same V0/V1 history.
+pub(super) async fn check(cfg: Arc<ChainConfig>, blocks: Vec<Block>, id: OrderId) {
+    let (_container, port, client) = database("MintlayerOrderUpgrade").await;
+    let connect = || {
+        TransactionalApiServerPostgresStorage::new(
+            "127.0.0.1",
+            port,
+            "postgres",
+            None,
+            Some("postgres"),
+            5,
+            cfg.clone(),
+        )
+    };
+    uninitialized_discovery(cfg.clone(), connect().await.unwrap()).await;
     let mut storage = connect().await.unwrap();
     let mut tx = storage.transaction_rw().await.unwrap();
     tx.reinitialize_storage(&cfg).await.unwrap();
@@ -75,15 +216,7 @@ pub(super) async fn check(cfg: Arc<ChainConfig>, blocks: Vec<Block>, id: OrderId
     let expected = storage.transaction_ro().await.unwrap().get_order(id).await.unwrap().unwrap();
     assert!(expected.is_concluded);
 
-    client.batch_execute("ALTER TABLE ml.orders DROP COLUMN concluded;
-        ALTER TABLE ml.latest_orders_cache DROP COLUMN concluded, DROP COLUMN conclude_destination;").await.unwrap();
-    client
-        .execute(
-            "UPDATE ml.misc_data SET value = $1 WHERE name = 'version'",
-            &[&31u32.encode()],
-        )
-        .await
-        .unwrap();
+    restore_v31_layout(&client).await;
     let mut tx = storage.transaction_rw().await.unwrap();
     tx.upgrade_order_index().await.unwrap();
     tx.commit().await.unwrap();
@@ -151,5 +284,4 @@ pub(super) async fn check(cfg: Arc<ChainConfig>, blocks: Vec<Block>, id: OrderId
     assert!(tx.get_orders_by_destination(owner, before, 50).await.unwrap().is_empty());
     tx.rollback().await.unwrap();
     drop(client);
-    connection.await.unwrap().unwrap();
 }

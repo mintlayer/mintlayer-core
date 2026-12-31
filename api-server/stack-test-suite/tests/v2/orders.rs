@@ -22,6 +22,7 @@ use common::chain::{
 use super::*;
 
 mod discovery;
+mod history;
 mod upgrade;
 
 async fn get_json(url: &str) -> serde_json::Value {

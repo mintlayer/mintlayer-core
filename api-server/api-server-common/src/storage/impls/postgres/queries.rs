@@ -257,17 +257,6 @@ const fn placeholder_count_1(text: &str) -> usize {
 }
 
 impl<'a, 'b> QueryFromConnection<'a, 'b> {
-    fn get_table_exists_query(table_name: &str) -> String {
-        format!(
-            "SELECT COALESCE( (
-            SELECT 1
-            FROM information_schema.tables
-            WHERE table_name = '{}' AND table_schema = 'ml'
-        ), 0) AS count;",
-            table_name
-        )
-    }
-
     pub fn new(
         tx: &'a PooledConnection<'b, PostgresConnectionManager<NoTls>>,
         statements: &'a StatementCache,
@@ -315,35 +304,23 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
 
     /// Whether the schema exists and carries a storage version. Note that a `true`
     /// result does NOT mean the stored version is current: the caller must compare
-    /// [`Self::get_storage_version`] with the current version and reinitialize when
-    /// they differ (the scanner daemon does exactly that).
+    /// [`Self::get_storage_version`] with the current version before use.
     pub async fn is_initialized(&mut self) -> Result<bool, ApiServerStorageError> {
-        let query_str = Self::get_table_exists_query("misc_data");
-        let row_count = self
-            .tx
-            .query_one(&query_str, &[])
-            .await
-            .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
-
-        let row_count: i32 = row_count.get(0);
-
-        if row_count == 0 {
-            return Ok(false);
-        }
-
-        let version = self.get_storage_version().await?;
-
-        let version = match version {
-            Some(v) => v,
-            None => return Ok(false),
-        };
-
-        logging::log::info!("Found database version: {version}");
-
-        Ok(true)
+        Ok(self.get_storage_version().await?.is_some())
     }
 
     pub async fn get_storage_version(&mut self) -> Result<Option<u32>, ApiServerStorageError> {
+        // The web server can start before the scanner. Avoid aborting its read
+        // transaction by querying a missing relation; real query errors propagate.
+        let exists: bool = self
+            .tx
+            .query_one("SELECT to_regclass('ml.misc_data') IS NOT NULL", &[])
+            .await
+            .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?
+            .get(0);
+        if !exists {
+            return Ok(None);
+        }
         let query_result = self
             .tx
             .query_opt(
