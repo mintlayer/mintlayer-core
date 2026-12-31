@@ -6,6 +6,8 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+## [1.5.3]
+
 ### Added
 - Order details and listings now expose `frozen`, `concluded`, `ask_decimals`
   and `give_decimals`. Unknown token precision is `null`, not zero.

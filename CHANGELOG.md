@@ -11,6 +11,8 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+## [1.5.3]
+
 ### Fixed
 - After a node RPC disconnect, `wallet-rpc-daemon` and the local hot wallet CLI
   reconnect automatically to the configured node, verify its genesis block, and
