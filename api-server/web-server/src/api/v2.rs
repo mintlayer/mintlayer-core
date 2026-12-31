@@ -2525,12 +2525,8 @@ async fn get_tokens_decimals(
 ) -> Result<BTreeMap<TokenId, u8>, ApiServerWebServerError> {
     let mut token_decimals = BTreeMap::new();
     for token_id in token_ids {
-        // Consensus-valid history can reference a token id without an issuance
-        // record (e.g. zero-amount transfers or orders); such a reference
-        // carries no decimals information, so default to 0 (display-only)
-        // instead of failing the whole listing, consistent with the scanner
-        // indexer. The default may misgroup the digits of a token that is
-        // issued only later, until a re-index.
+        // An unissued token has no known scale. Keep it distinct from a known
+        // zero-decimal token or NFT until the final display formatting.
         let decimals = db_tx
             .get_token_num_decimals(token_id)
             .await
@@ -2539,9 +2535,10 @@ async fn get_tokens_decimals(
                 ApiServerWebServerError::ServerError(
                     ApiServerWebServerServerError::InternalServerError,
                 )
-            })?
-            .unwrap_or(0);
-        token_decimals.insert(token_id, decimals);
+            })?;
+        if let Some(decimals) = decimals {
+            token_decimals.insert(token_id, decimals);
+        }
     }
     Ok(token_decimals)
 }
@@ -3369,13 +3366,8 @@ mod tests {
         assert_eq!(levels.get(&Rational::new(1, 1)), Some(&30));
     }
 
-    /// Consensus-valid history can reference a token without an issuance record
-    /// (e.g. an order referencing a token issued later), so a missing token
-    /// must not fail the whole listing: it gets the display-only default of 0
-    /// decimals, consistent with the scanner indexer, while the issued token
-    /// keeps its stored decimals.
     #[tokio::test]
-    async fn unissued_token_reference_gets_zero_decimals() {
+    async fn unissued_token_reference_has_unknown_order_precision() {
         use api_server_common::storage::impls::in_memory::transactional::TransactionalApiServerInMemoryStorage;
         use api_server_common::storage::storage_api::{
             ApiServerStorageWrite as _, ApiServerTransactionRw as _, FungibleTokenData,
@@ -3423,10 +3415,7 @@ mod tests {
             get_tokens_decimals(&db_tx, [issued_token_id, unissued_token_id].into_iter())
                 .await
                 .unwrap();
-        assert_eq!(
-            decimals,
-            BTreeMap::from([(issued_token_id, 5), (unissued_token_id, 0)]),
-        );
+        assert_eq!(decimals, BTreeMap::from([(issued_token_id, 5)]));
     }
 
     /// The order book pair decimals follow the same display-only tolerance as the

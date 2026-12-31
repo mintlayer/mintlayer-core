@@ -547,6 +547,18 @@ async fn order_pairs(#[case] seed: Seed) {
 
     let (order_id, ml, tkn) = rx.await.unwrap();
 
+    let get = |path: String| async move {
+        let response = reqwest::get(format!("http://{addr}/api/v2/{path}")).await.unwrap();
+        assert_eq!(response.status(), 200);
+        serde_json::from_str::<serde_json::Value>(&response.text().await.unwrap()).unwrap()
+    };
+    let row = get(format!("order/{order_id}")).await;
+    assert_eq!(row["frozen"], false);
+    assert_eq!(row["ask_decimals"], 11);
+    assert!(row["give_decimals"].is_u64());
+    assert_eq!(get("order".to_owned()).await, json!([row]));
+    assert_eq!(get(format!("order/pair/{ml}_{tkn}")).await, json!([row]));
+
     // ML_TKN
     {
         let url = format!("/api/v2/order/pair/{}_{}?offset=0&items={}", ml, tkn, 1);

@@ -587,8 +587,11 @@ pub fn order_to_json(
     let order_id = Address::new(chain_config, order_id).expect("no error in encoding");
     let conclude_destination = Address::new(chain_config, order.conclude_destination.clone())
         .expect("no error in encoding");
-    let give_currency_decimals = *decimals.get(&order.give_currency).expect("must be present");
-    let ask_currency_decimals = *decimals.get(&order.ask_currency).expect("must be present");
+    // The legacy amount strings use a display fallback; the explicit scales never do.
+    let give_decimals = decimals.get(&order.give_currency).copied();
+    let ask_decimals = decimals.get(&order.ask_currency).copied();
+    let give_currency_decimals = give_decimals.unwrap_or(0);
+    let ask_currency_decimals = ask_decimals.unwrap_or(0);
 
     json!({
         "order_id": order_id.as_str(),
@@ -600,6 +603,9 @@ pub fn order_to_json(
         "initially_asked": amount_to_json(order.initially_asked, ask_currency_decimals),
         "ask_balance": amount_to_json(order.ask_balance, ask_currency_decimals),
         "nonce": order.next_nonce,
+        "frozen": order.is_frozen,
+        "ask_decimals": ask_decimals,
+        "give_decimals": give_decimals,
     })
 }
 
