@@ -154,6 +154,83 @@ async fn one_replacement_for_all_clones_even_after_a_wrong_chain_and_late_errors
 }
 
 #[tokio::test]
+async fn pinned_session_cannot_continue_reads_or_send_on_replacement() {
+    let chain = Arc::new(config::create_regtest());
+    let calls = Arc::new(Calls::default());
+    let node = server(ephemeral(), &chain, Arc::clone(&calls), None).await;
+    let address = *node.http_address();
+    let mut live = NodeRpcClient::new(chain.clone(), address.to_string(), RpcAuthData::None)
+        .await
+        .unwrap();
+    let mut operation = live.clone();
+    operation.pin_session();
+    let tip = operation.get_best_block_id().await.unwrap();
+    node.shutdown().await;
+    let replacement = server(address, &chain, calls.clone(), None).await;
+    timeout(DEADLINE, live.rpc_client.changed()).await.unwrap().unwrap();
+    assert_eq!(live.get_best_block_id().await.unwrap(), tip);
+    assert_eq!(operation.connection_generation(), None);
+    assert!(
+        operation
+            .get_last_common_ancestor(tip, tip)
+            .await
+            .unwrap_err()
+            .is_connection_error()
+    );
+    calls.respond.notify_one();
+    let tx = SignedTransaction::new(Transaction::new(0, vec![], vec![]).unwrap(), vec![]).unwrap();
+    assert!(operation.submit_transaction(tx, Default::default()).await.is_err());
+    assert_eq!(calls.submissions.load(Ordering::SeqCst), 0);
+    replacement.shutdown().await;
+}
+
+#[tokio::test]
+async fn expired_cursor_discards_the_entire_interrupted_pass() {
+    use serialization::hex_encoded::HexEncoded;
+    let chain = Arc::new(config::create_regtest());
+    let genesis = chain.genesis_block_id();
+    let mut methods = RpcModule::new(AtomicUsize::new(0));
+    methods
+        .register_method("chainstate_block_id_at_height", move |_, _, _| {
+            Some(genesis)
+        })
+        .unwrap();
+    let tx = |flags| {
+        SignedTransaction::new(Transaction::new(flags, vec![], vec![]).unwrap(), vec![]).unwrap()
+    };
+    let retained = tx(1);
+    let expected = retained.clone();
+    let expired = tx(2);
+    methods
+        .register_method("mempool_transactions", move |_, count, _| {
+            let retained = HexEncoded::from(retained.clone());
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    let mut page = vec![retained; mempool::rpc::MAX_COUNT - 1];
+                    page.push(HexEncoded::from(expired.clone()));
+                    Ok(page)
+                }
+                1 => Err(rpc::Error::owned(
+                    -32000,
+                    mempool::rpc::CURSOR_EXPIRED_ERROR_MSG,
+                    None::<()>,
+                )),
+                2 => Ok(vec![retained]),
+                _ => panic!("unexpected extra scan"),
+            }
+        })
+        .unwrap();
+    let node = rpc::Builder::new(ephemeral(), None).register(methods).build().await.unwrap();
+    let client = NodeRpcClient::new(chain, node.http_address().to_string(), RpcAuthData::None)
+        .await
+        .unwrap();
+    let result = client.mempool_get_transactions().await.unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0], expected);
+    node.shutdown().await;
+}
+
+#[tokio::test]
 async fn lost_submission_response_is_not_replayed() {
     let chain = Arc::new(config::create_regtest());
     let calls = Arc::new(Calls::default());

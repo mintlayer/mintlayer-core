@@ -74,6 +74,13 @@ fn is_cursor_expired_error(err: &RpcClientError) -> bool {
 impl NodeInterface for NodeRpcClient {
     type Error = NodeRpcError;
 
+    fn pin_session(&mut self) {
+        // Like new_single_connection, this receiver has no publisher. Every
+        // subsequent call, including a busy retry, must use this very socket.
+        let session = self.rpc_client.borrow().clone();
+        self.rpc_client = tokio::sync::watch::channel(session).1;
+    }
+
     fn connection_generation(&self) -> Option<u64> {
         let session = self.rpc_client.borrow();
         session.client.is_connected().then_some(session.generation)
@@ -465,9 +472,8 @@ impl NodeInterface for NodeRpcClient {
         // one unbounded response. A page shorter than the requested count ends the scan.
         // A cursor transaction that has left the pool (confirmed, evicted or replaced
         // meanwhile) is reported by the node as a typed error; the scan then restarts
-        // from the beginning once, skipping the transactions already collected, instead
-        // of stopping and silently hiding all the transactions inserted after the cursor
-        // left the pool.
+        // from the beginning once. Discard the failed pass, including the expired
+        // transaction itself, rather than merging two different mempool views.
         const MAX_SCAN_PAGES: usize = 100;
 
         // Never join pages from different nodes across a reconnect.
@@ -489,6 +495,8 @@ impl NodeInterface for NodeRpcClient {
                 Ok(page) => page,
                 Err(err) if !restart_used && is_cursor_expired_error(&err) => {
                     restart_used = true;
+                    txs.clear();
+                    seen_tx_ids.clear();
                     log::warn!(
                         "Mempool pagination cursor expired; restarting the scan from the beginning"
                     );
@@ -502,8 +510,7 @@ impl NodeInterface for NodeRpcClient {
             let last_tx_id = page.last().map(|tx| tx.as_ref().transaction().get_id());
             for tx in page {
                 let tx = tx.take();
-                // The pages of a single pass are disjoint; the deduplication only
-                // matters for the transactions already collected before the restart.
+                // A transaction may have left and re-entered the pool during a pass.
                 if seen_tx_ids.insert(tx.transaction().get_id()) {
                     txs.push(tx);
                 }

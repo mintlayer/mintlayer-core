@@ -30,7 +30,7 @@ use super::{NodeRpcClient, NodeRpcError};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DELAY: Duration = Duration::from_secs(30);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Session {
     pub(super) client: Arc<RpcWsClient>,
     pub(super) generation: u64,
