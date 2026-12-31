@@ -1906,6 +1906,7 @@ where
 
         loop {
             tokio::select! {
+                _ = interrupt.notified() => return,
                 _ = &mut delay => {
                     break;
                 }
@@ -1971,7 +1972,7 @@ where
         match self.wallet_mode {
             WalletControllerMode::Cold => {}
             WalletControllerMode::Hot => {
-                self.reconcile_and_rebroadcast(&node).await;
+                self.reconcile_and_rebroadcast(&node, interrupt).await;
             }
         }
     }
@@ -1983,13 +1984,17 @@ where
     /// time, so a due transaction can never trigger a hot loop.
     const MIN_PASS_GAP_SEC: u64 = 5;
 
-    async fn reconcile_and_rebroadcast(&mut self, node: &N) {
+    async fn reconcile_and_rebroadcast(&mut self, node: &N, interrupt: &tokio::sync::Notify) {
         if get_time() < self.rebroadcast_timer {
             return;
         }
 
-        if let Err(error) = self.reconcile_and_repush(node).await {
-            log::error!("Reconcile-and-rebroadcast pass failed: {error}");
+        match self.reconcile_and_repush(node, interrupt).await {
+            // An interrupted probe pass has not pruned or submitted anything.
+            // Leave it due for the next iteration instead of waiting minutes.
+            Err(ControllerError::SyncInterrupted) => return,
+            Err(error) => log::error!("Reconcile-and-rebroadcast pass failed: {error}"),
+            Ok(()) => (),
         }
 
         // Base pass interval: randomized between 2 and 5 minutes. If some
@@ -2021,7 +2026,11 @@ where
     ///    child) together with their descendants;
     /// 4. submit the remaining missing transactions parents-first, with
     ///    per-transaction backoff and a retry budget.
-    async fn reconcile_and_repush(&mut self, node: &N) -> Result<(), ControllerError<N>> {
+    async fn reconcile_and_repush(
+        &mut self,
+        node: &N,
+        interrupt: &tokio::sync::Notify,
+    ) -> Result<(), ControllerError<N>> {
         let per_account = self
             .wallet
             .get_unconfirmed_transactions_per_account()
@@ -2096,9 +2105,8 @@ where
         // Probe the mempool for each pending transaction. A probe that fails
         // with a transport error only excludes that transaction from this
         // pass (its evidence streak is left untouched); the pass itself
-        // continues so one blip cannot stall the others. Probes run with
-        // bounded concurrency: a long pending chain must not turn the pass
-        // into one serial round-trip per transaction.
+        // continues so one blip cannot stall the others. A queued command
+        // discards partial observations before reconciliation mutates state.
         // Probes run sequentially: a concurrent (buffer_unordered) probe
         // stream here trips the rustc auto-trait leak ("implementation of
         // Send is not general enough") inside the event-loop future and
@@ -2111,7 +2119,12 @@ where
             if self.rpc_client.connection_generation() != self.mempool_generation {
                 return Ok(());
             }
-            match node.mempool_get_transaction(tx.id).await {
+            let result = tokio::select! {
+                biased;
+                _ = interrupt.notified() => return Err(ControllerError::SyncInterrupted),
+                result = node.mempool_get_transaction(tx.id) => result,
+            };
+            match result {
                 Ok(found) => {
                     presence.insert(tx.id, found.is_some());
                     probed.insert(tx.id);

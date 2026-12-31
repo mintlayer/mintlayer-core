@@ -59,6 +59,68 @@ async fn startup_shutdown(#[case] seed: Seed) {
     assert!(!wallet.is_running());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_yields_stalled_recovery_but_finishes_a_wallet_write() {
+    use std::sync::Arc;
+    use tokio::sync::{Notify, oneshot};
+    let mut rng = make_seedable_rng(Seed::from_u64(504));
+    let tf = utils::TestFramework::start(&mut rng).await;
+    let handle = tf.handle();
+    let genesis = tf.chain_config().genesis_block_id();
+    tf.shutdown_trigger.initiate();
+    tf.node_manager_task.join().await;
+
+    // Accept the replacement handshake, then hold the first recovery read open.
+    let gate = Arc::new((Notify::new(), Notify::new()));
+    let mut methods = rpc::test_support::RpcModule::new(gate.clone());
+    methods
+        .register_method("chainstate_block_id_at_height", move |_, _, _| {
+            Some(genesis)
+        })
+        .unwrap();
+    methods
+        .register_async_method("chainstate_info", |_, gate, _| async move {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        })
+        .unwrap();
+    let replacement = rpc::Builder::new(tf.node_rpc_addr, None)
+        .register(methods)
+        .build()
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(15), gate.0.notified()).await.unwrap();
+
+    let (started, entered) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    let write = handle.call_async(move |wallet| {
+        Box::pin(async move {
+            started.send(()).unwrap();
+            wait.await.unwrap();
+            wallet.update_account_name(
+                wallet_controller::DEFAULT_ACCOUNT_INDEX,
+                Some("renamed".into()),
+            )
+        })
+    });
+    // This command must enter well before the 60-second node timeout.
+    timeout(Duration::from_secs(5), entered).await.unwrap().unwrap();
+    tf.wallet_service.handle().stop().unwrap();
+    assert!(timeout(Duration::from_millis(100), handle.closed()).await.is_err());
+    release.send(()).unwrap();
+    let (_, name) = timeout(Duration::from_secs(5), write).await.unwrap().unwrap().unwrap();
+    assert_eq!(name.as_deref(), Some("renamed"));
+    timeout(
+        Duration::from_secs(5),
+        wallet_rpc_lib::wait_for_shutdown(tf.wallet_service, tf.rpc_server),
+    )
+    .await
+    .unwrap();
+    gate.1.notify_waiters();
+    replacement.shutdown().await;
+    tf.test_root.delete();
+}
+
 const CREATED_BLOCKS: &str = "staking_list_created_block_ids";
 const CREATED_BLOCKS_PAGE: &str = "staking_list_created_block_ids_paginated";
 

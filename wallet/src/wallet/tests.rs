@@ -345,18 +345,23 @@ async fn mempool_replacement_reports_only_committed_states() {
     );
     assert!(matches!(events.0.lock().unwrap()[0], TxState::InMempool(_)));
     events.0.lock().unwrap().clear();
-    let updates = crate::wallet_events::MempoolUpdates::default();
-    let result = wallet.for_accounts_rw(false, |account, db_tx| {
-        account.reset_inmempool_txs_to_inactive(db_tx, Some(&updates))?;
+    // The reset writes an Inactive update before the scan reads its counter.
+    // Omit the counter from a disposable copy to force that second step to fail.
+    let mut dump = wallet.db.dump_raw().unwrap();
+    dump.remove(&DbMapId::new::<schema::DBUnconfirmedTxCounters, _>());
+    let incomplete =
+        Store::new_from_dump(create_named_in_memory_backend("rollback-mempool"), dump).unwrap();
+    let original = std::mem::replace(&mut wallet.db, incomplete);
+    assert_eq!(
+        wallet.replace_mempool(Default::default(), &txs, &events),
         Err(WalletError::WalletNotInitialized)
-    });
-    assert_eq!(result, Err(WalletError::WalletNotInitialized));
-    drop(updates);
+    );
     assert!(events.0.lock().unwrap().is_empty());
     assert!(matches!(
         wallet.get_transaction(DEFAULT_ACCOUNT_INDEX, id).unwrap().state(),
         TxState::InMempool(_)
     ));
+    wallet.db = original;
     wallet.replace_mempool(Default::default(), &[], &events).unwrap();
     assert!(matches!(
         events.0.lock().unwrap().as_slice(),
