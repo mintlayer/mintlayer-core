@@ -860,11 +860,13 @@ where
         transactions: &[SignedTransaction],
         wallet_events: &impl WalletEvents,
     ) -> WalletResult<()> {
+        let updates = crate::wallet_events::MempoolUpdates::default();
         self.for_accounts_rw(false, |account, db_tx| {
-            account.reset_inmempool_txs_to_inactive(db_tx, Some(wallet_events))?;
-            account.scan_new_inmempool_transactions(transactions, db_tx, wallet_events)
+            account.reset_inmempool_txs_to_inactive(db_tx, Some(&updates))?;
+            account.scan_new_inmempool_transactions(transactions, db_tx, &updates)
         })?;
         self.mempool_config = Arc::new(config);
+        updates.publish(wallet_events);
         Ok(())
     }
 
