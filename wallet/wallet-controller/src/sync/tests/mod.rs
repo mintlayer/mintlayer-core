@@ -202,6 +202,8 @@ struct MockNode {
     // When set, `get_last_common_ancestor` returns this value instead of the honest one,
     // imitating a misbehaving remote node.
     common_ancestor_override: CommonAncestorOverride,
+    disconnect_on_ancestry: bool,
+    disconnected: Arc<std::sync::atomic::AtomicBool>,
     // Per-outpoint UTXO payloads returned by `get_utxo`; an outpoint absent from
     // the map is reported as unknown (None).
     utxos: Arc<Mutex<BTreeMap<common::chain::UtxoOutPoint, Option<common::chain::TxOutput>>>>,
@@ -213,6 +215,8 @@ impl MockNode {
         Self {
             tf,
             common_ancestor_override: Arc::new(Mutex::new(None)),
+            disconnect_on_ancestry: false,
+            disconnected: Default::default(),
             utxos: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -225,6 +229,10 @@ impl MockNode {
 #[async_trait::async_trait]
 impl NodeInterface for MockNode {
     type Error = NodeRpcError;
+
+    fn connection_generation(&self) -> Option<u64> {
+        (!self.disconnected.load(std::sync::atomic::Ordering::SeqCst)).then_some(0)
+    }
 
     async fn is_cold_wallet_node(&self) -> WalletControllerMode {
         WalletControllerMode::Hot
@@ -290,6 +298,10 @@ impl NodeInterface for MockNode {
         first_block: Id<GenBlock>,
         second_block: Id<GenBlock>,
     ) -> Result<Option<(Id<GenBlock>, BlockHeight)>, Self::Error> {
+        if self.disconnect_on_ancestry {
+            self.disconnected.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(None);
+        }
         if let Some(ancestor) = *self.common_ancestor_override.lock().unwrap() {
             return Ok(Some(ancestor));
         }
@@ -518,6 +530,32 @@ async fn wait_new_tip(node: &MockNode, new_tip_tx: &mut mpsc::Receiver<(AccountT
     tokio::time::timeout(Duration::from_secs(60), wait_fut).await.unwrap();
 }
 
+async fn sync_once(
+    cfg: &ChainConfig,
+    node: &MockNode,
+    wallet: &mut MockWallet,
+    events: &WalletEventsNoOp,
+) -> Result<InSync, ControllerError<MockNode>> {
+    super::sync_once(cfg, &Session::new(node.clone(), None), wallet, events).await
+}
+
+#[tokio::test]
+async fn pending_recovery_read_yields_to_a_command() {
+    let mut rng = make_seedable_rng(Seed::from_u64(505));
+    let interrupt = tokio::sync::Notify::new();
+    let session = Session::new(MockNode::new(&mut rng), Some(&interrupt));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        session.read(async {
+            interrupt.notify_one();
+            std::future::pending::<()>().await
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(ControllerError::SyncInterrupted)));
+}
+
 fn run_sync(chain_config: Arc<ChainConfig>, node: MockNode, mut wallet: MockWallet) {
     tokio::spawn(async move {
         loop {
@@ -683,6 +721,24 @@ async fn account_out_of_sync(#[case] seed: Seed) {
 
 fn chain_info(node: &MockNode) -> ChainInfo {
     node.tf.lock().unwrap().chainstate.info().unwrap()
+}
+
+#[tokio::test]
+async fn disconnected_ancestry_does_not_trigger_a_genesis_rescan() {
+    let mut rng = make_seedable_rng(Seed::from_u64(507));
+    let mut node = MockNode::new(&mut rng);
+    let cfg = Arc::clone(node.tf.lock().unwrap().chainstate.get_chain_config());
+    let (tips, mut events) = mpsc::channel(100);
+    let mut wallet = MockWallet::new(&cfg, tips);
+    create_chain(&node, &mut rng, 0, 3);
+    sync_once(&cfg, &node, &mut wallet, &WalletEventsNoOp).await.unwrap();
+    let saved = wallet.get_best_block_id();
+    while events.try_recv().is_ok() {}
+    create_chain(&node, &mut rng, 3, 1);
+    node.disconnect_on_ancestry = true;
+    assert!(sync_once(&cfg, &node, &mut wallet, &WalletEventsNoOp).await.is_err());
+    assert_eq!(wallet.get_best_block_id(), saved);
+    assert!(events.try_recv().is_err());
 }
 
 /// A misbehaving node reporting a common ancestor above the wallet's best block must

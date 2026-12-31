@@ -142,6 +142,9 @@ pub enum ControllerError<N: NodeInterface> {
     #[error("Wallet sync error: {0}")]
     SyncError(String),
 
+    #[error("Background sync yielded to a wallet command")]
+    SyncInterrupted,
+
     #[error("Synchronization is paused until the node has {0} blocks ({1} blocks currently)")]
     NotEnoughBlockHeight(BlockHeight, BlockHeight),
 
@@ -746,16 +749,35 @@ where
         transaction_ids: Vec<Id<Transaction>>,
         packing_strategy: PackingStrategy,
     ) -> Result<Block, ControllerError<N>> {
+        let mut node = self.rpc_client.clone();
+        node.pin_session();
+        self.generate_block_by_pool_on(
+            &node,
+            account_index,
+            pool_id,
+            transactions,
+            transaction_ids,
+            packing_strategy,
+        )
+        .await
+    }
+
+    async fn generate_block_by_pool_on(
+        &self,
+        node: &N,
+        account_index: U31,
+        pool_id: PoolId,
+        transactions: Vec<SignedTransaction>,
+        transaction_ids: Vec<Id<Transaction>>,
+        packing_strategy: PackingStrategy,
+    ) -> Result<Block, ControllerError<N>> {
         let pos_data = self
             .wallet
             .get_pos_gen_block_data(account_index, pool_id)
             .map_err(ControllerError::WalletError)?;
 
-        let public_key = self
-            .rpc_client
-            .blockprod_e2e_public_key()
-            .await
-            .map_err(ControllerError::NodeCallError)?;
+        let public_key =
+            node.blockprod_e2e_public_key().await.map_err(ControllerError::NodeCallError)?;
 
         let input_data = GenerateBlockInputData::PoS(pos_data.into());
 
@@ -765,22 +787,41 @@ where
         let shared_secret = ephemeral_private_key.shared_secret(&public_key)?;
         let encrypted_input_data = shared_secret.encode_then_encrypt(&input_data, &mut rng)?;
 
-        self.rpc_client
-            .generate_block_e2e(
-                encrypted_input_data,
-                ephemeral_public_key,
-                transactions,
-                transaction_ids,
-                packing_strategy,
-            )
-            .await
-            .map_err(ControllerError::NodeCallError)
+        node.generate_block_e2e(
+            encrypted_input_data,
+            ephemeral_public_key,
+            transactions,
+            transaction_ids,
+            packing_strategy,
+        )
+        .await
+        .map_err(ControllerError::NodeCallError)
     }
 
     /// Attempt to generate a new block by trying all pools. If all pools fail,
     /// the last pool block generation error is returned (or `ControllerError::NoStakingPool` if there are no staking pools).
     pub async fn generate_block(
         &self,
+        account_index: U31,
+        transactions: Vec<SignedTransaction>,
+        transaction_ids: Vec<Id<Transaction>>,
+        packing_strategy: PackingStrategy,
+    ) -> Result<Block, ControllerError<N>> {
+        let mut node = self.rpc_client.clone();
+        node.pin_session();
+        self.generate_block_on(
+            &node,
+            account_index,
+            transactions,
+            transaction_ids,
+            packing_strategy,
+        )
+        .await
+    }
+
+    async fn generate_block_on(
+        &self,
+        node: &N,
         account_index: U31,
         transactions: Vec<SignedTransaction>,
         transaction_ids: Vec<Id<Transaction>>,
@@ -794,7 +835,8 @@ where
         let mut last_error = ControllerError::NoStakingPool;
         for (pool_id, _) in pools {
             let block_res = self
-                .generate_block_by_pool(
+                .generate_block_by_pool_on(
+                    node,
                     account_index,
                     pool_id,
                     transactions.clone(),
@@ -845,9 +887,10 @@ where
                 (block_idx + 1).saturating_sub(recoverable_errors_seen_count) + 5;
             let mut recoverable_error_retry_idx = 0;
             loop {
-                self.sync_once().await?;
+                let node = self.synced_node(None).await?;
                 let block_gen_result = self
-                    .generate_block(
+                    .generate_block_on(
+                        &node,
                         account_index,
                         vec![],
                         vec![],
@@ -857,10 +900,7 @@ where
 
                 match block_gen_result {
                     Ok(block) => {
-                        self.rpc_client
-                            .submit_block(block)
-                            .await
-                            .map_err(ControllerError::NodeCallError)?;
+                        node.submit_block(block).await.map_err(ControllerError::NodeCallError)?;
                         break;
                     }
                     Err(err) => {
@@ -869,6 +909,7 @@ where
                                 err.is_recoverable_mempool_error_during_block_production()
                             }
                             ControllerError::SyncError(_)
+                            | ControllerError::SyncInterrupted
                             | ControllerError::NotEnoughBlockHeight(_, _)
                             | ControllerError::WalletFileError(_, _)
                             | ControllerError::WalletError(_)
@@ -1065,33 +1106,47 @@ where
 
     /// Synchronize the wallet to the current node tip height and return
     pub async fn sync_once(&mut self) -> Result<(), ControllerError<N>> {
-        let generation = self.rpc_client.connection_generation();
-        let res = match &mut self.wallet {
+        self.synced_node(None).await.map(drop)
+    }
+
+    async fn sync_blocks(
+        &mut self,
+        session: &sync::Session<'_, N>,
+    ) -> Result<InSync, ControllerError<N>> {
+        match &mut self.wallet {
             RuntimeWallet::Software(w) => {
-                sync::sync_once(&self.chain_config, &self.rpc_client, w, &self.wallet_events).await
+                sync::sync_once(&self.chain_config, session, w, &self.wallet_events).await
             }
             #[cfg(feature = "trezor")]
             RuntimeWallet::Trezor(w) => {
-                sync::sync_once(&self.chain_config, &self.rpc_client, w, &self.wallet_events).await
+                sync::sync_once(&self.chain_config, session, w, &self.wallet_events).await
             }
             #[cfg(feature = "ledger")]
             RuntimeWallet::Ledger(w) => {
-                sync::sync_once(&self.chain_config, &self.rpc_client, w, &self.wallet_events).await
+                sync::sync_once(&self.chain_config, session, w, &self.wallet_events).await
             }
-        }?;
-
-        match res {
-            InSync::Synced => self.restore_mempool_if_needed(generation).await,
-            InSync::NodeOutOfSync => Err(ControllerError::NodeNotInSyncYet),
         }
+    }
+
+    async fn synced_node(
+        &mut self,
+        interrupt: Option<&tokio::sync::Notify>,
+    ) -> Result<N, ControllerError<N>> {
+        let session = sync::Session::new(self.rpc_client.clone(), interrupt);
+        match self.sync_blocks(&session).await? {
+            InSync::Synced => self.restore_mempool_if_needed(&session).await?,
+            InSync::NodeOutOfSync => return Err(ControllerError::NodeNotInSyncYet),
+        }
+        Ok(session.node)
     }
 
     /// Finish recovery before staking or handing out a synced controller. Subscribe before
     /// taking the snapshot so transactions arriving during pagination are not missed.
     async fn restore_mempool_if_needed(
         &mut self,
-        generation: Option<u64>,
+        session: &sync::Session<'_, N>,
     ) -> Result<(), ControllerError<N>> {
+        let generation = session.node.connection_generation();
         if generation.is_none() || self.rpc_client.connection_generation() != generation {
             return Err(ControllerError::SyncError(
                 "Node connection changed during sync".into(),
@@ -1100,24 +1155,31 @@ where
         if self.mempool_generation == generation {
             return Ok(());
         }
-        let config = self
-            .rpc_client
-            .mempool_get_config()
-            .await
-            .map_err(ControllerError::NodeCallError)?
-            .ok_or_else(|| {
-                ControllerError::SyncError("Missing hot wallet mempool configuration".into())
-            })?;
-        let events = self
-            .rpc_client
-            .mempool_subscribe_to_events()
-            .await
-            .map_err(ControllerError::NodeCallError)?;
-        let transactions = self
-            .rpc_client
-            .mempool_get_transactions()
-            .await
-            .map_err(ControllerError::NodeCallError)?;
+        let (config, events, transactions) = session
+            .read(async {
+                let config = session
+                    .node
+                    .mempool_get_config()
+                    .await
+                    .map_err(ControllerError::NodeCallError)?
+                    .ok_or_else(|| {
+                        ControllerError::SyncError(
+                            "Missing hot wallet mempool configuration".into(),
+                        )
+                    })?;
+                let events = session
+                    .node
+                    .mempool_subscribe_to_events()
+                    .await
+                    .map_err(ControllerError::NodeCallError)?;
+                let transactions = session
+                    .node
+                    .mempool_get_transactions()
+                    .await
+                    .map_err(ControllerError::NodeCallError)?;
+                Ok::<_, ControllerError<N>>((config, events, transactions))
+            })
+            .await??;
         if self.rpc_client.connection_generation() != generation {
             return Err(ControllerError::SyncError(
                 "Node connection changed during mempool scan".into(),
@@ -1138,24 +1200,8 @@ where
     }
 
     pub async fn try_sync_once(&mut self) -> Result<(), ControllerError<N>> {
-        match &mut self.wallet {
-            RuntimeWallet::Software(w) => {
-                sync::sync_once(&self.chain_config, &self.rpc_client, w, &self.wallet_events)
-                    .await?;
-            }
-            #[cfg(feature = "trezor")]
-            RuntimeWallet::Trezor(w) => {
-                sync::sync_once(&self.chain_config, &self.rpc_client, w, &self.wallet_events)
-                    .await?;
-            }
-            #[cfg(feature = "ledger")]
-            RuntimeWallet::Ledger(w) => {
-                sync::sync_once(&self.chain_config, &self.rpc_client, w, &self.wallet_events)
-                    .await?;
-            }
-        }
-
-        Ok(())
+        let session = sync::Session::new(self.rpc_client.clone(), None);
+        self.sync_blocks(&session).await.map(drop)
     }
 
     pub async fn synced_controller(
@@ -1163,10 +1209,10 @@ where
         account_index: U31,
         config: ControllerConfig,
     ) -> Result<SyncedController<'_, N, W, B>, ControllerError<N>> {
-        self.sync_once().await?;
+        let node = self.synced_node(None).await?;
         Ok(SyncedController::new(
             &mut self.wallet,
-            self.rpc_client.clone(),
+            node,
             self.chain_config.as_ref(),
             &self.wallet_events,
             &mut self.staking_started,
@@ -1767,10 +1813,13 @@ where
     /// handle the mempool events that arrive within one poll interval and run the
     /// pending-transaction reconcile-and-rebroadcast pass.
     ///
-    /// The wallet service calls this repeatedly as the units of its background work,
-    /// so each iteration runs to completion even if the service observes a shutdown
-    /// request or a user command while it is in flight.
     pub async fn do_periodic_work(&mut self) {
+        self.do_periodic_work_until(&tokio::sync::Notify::new()).await;
+    }
+
+    /// Queued commands can interrupt network reads during synchronization. Wallet
+    /// writes and submissions always run to completion before yielding ownership.
+    pub async fn do_periodic_work_until(&mut self, interrupt: &tokio::sync::Notify) {
         // The connection supervisor owns the outage and its backoff. Return the
         // wallet to the worker regularly for local commands and shutdown.
         if self.rpc_client.connection_generation().is_none() {
@@ -1779,17 +1828,25 @@ where
         }
         let staking_started = self.staking_started.clone();
 
-        if let Err(e) = self.sync_once().await {
-            if self.rpc_client.connection_generation().is_some() {
-                log::error!("Wallet sync error: {e}");
-                tokio::time::sleep(ERROR_DELAY).await;
+        let node = match self.synced_node(Some(interrupt)).await {
+            Ok(node) => node,
+            Err(ControllerError::SyncInterrupted) => return,
+            Err(e) => {
+                if self.rpc_client.connection_generation().is_some() {
+                    log::error!("Wallet sync error: {e}");
+                    tokio::select! {
+                        _ = interrupt.notified() => (),
+                        _ = tokio::time::sleep(ERROR_DELAY) => (),
+                    }
+                }
+                return;
             }
-            return;
-        }
+        };
 
         for account_index in staking_started.iter() {
             let generate_res = self
-                .generate_block(
+                .generate_block_on(
+                    &node,
                     *account_index,
                     vec![],
                     vec![],
@@ -1803,7 +1860,7 @@ where
                     block.get_id()
                 );
 
-                let submit_res = self.rpc_client.submit_block(block).await;
+                let submit_res = node.submit_block(block).await;
                 if let Err(e) = submit_res {
                     log::error!("Block submit failed: {e}");
                     tokio::time::sleep(ERROR_DELAY).await;
@@ -1817,7 +1874,11 @@ where
             WalletControllerMode::Hot => {
                 // fetch all mempool transactions after a broken connection or after the initial sync
                 if self.should_rescan_mempool_txs {
-                    let txs = self.rpc_client.mempool_get_transactions().await;
+                    let session = sync::Session::new(node.clone(), Some(interrupt));
+                    let txs = session
+                        .read(node.mempool_get_transactions())
+                        .await
+                        .and_then(|res| res.map_err(ControllerError::NodeCallError));
 
                     match txs {
                         Ok(txs) => {
@@ -1829,6 +1890,7 @@ where
                                 self.should_rescan_mempool_txs = false
                             }
                         }
+                        Err(ControllerError::SyncInterrupted) => return,
                         Err(err) => {
                             log::error!("Failed to fetch all transactions from the mempool: {err}");
                             tokio::time::sleep(ERROR_DELAY).await;
@@ -1878,7 +1940,7 @@ where
                         // (plus maybe the reason for the eviction/removal).
 
                         MempoolEvent::NewTransaction { tx_id } => {
-                            let transaction = self.rpc_client
+                            let transaction = node
                                 .mempool_get_transaction(tx_id)
                                 .await;
 
@@ -1909,7 +1971,7 @@ where
         match self.wallet_mode {
             WalletControllerMode::Cold => {}
             WalletControllerMode::Hot => {
-                self.reconcile_and_rebroadcast().await;
+                self.reconcile_and_rebroadcast(&node).await;
             }
         }
     }
@@ -1921,12 +1983,12 @@ where
     /// time, so a due transaction can never trigger a hot loop.
     const MIN_PASS_GAP_SEC: u64 = 5;
 
-    async fn reconcile_and_rebroadcast(&mut self) {
+    async fn reconcile_and_rebroadcast(&mut self, node: &N) {
         if get_time() < self.rebroadcast_timer {
             return;
         }
 
-        if let Err(error) = self.reconcile_and_repush().await {
+        if let Err(error) = self.reconcile_and_repush(node).await {
             log::error!("Reconcile-and-rebroadcast pass failed: {error}");
         }
 
@@ -1959,7 +2021,7 @@ where
     ///    child) together with their descendants;
     /// 4. submit the remaining missing transactions parents-first, with
     ///    per-transaction backoff and a retry budget.
-    async fn reconcile_and_repush(&mut self) -> Result<(), ControllerError<N>> {
+    async fn reconcile_and_repush(&mut self, node: &N) -> Result<(), ControllerError<N>> {
         let per_account = self
             .wallet
             .get_unconfirmed_transactions_per_account()
@@ -2049,7 +2111,7 @@ where
             if self.rpc_client.connection_generation() != self.mempool_generation {
                 return Ok(());
             }
-            match self.rpc_client.mempool_get_transaction(tx.id).await {
+            match node.mempool_get_transaction(tx.id).await {
                 Ok(found) => {
                     presence.insert(tx.id, found.is_some());
                     probed.insert(tx.id);
@@ -2219,7 +2281,7 @@ where
             };
 
             log::info!("Rebroadcasting transaction {tx_id:x}");
-            match self.rpc_client.submit_transaction((*tx).clone(), Default::default()).await {
+            match node.submit_transaction((*tx).clone(), Default::default()).await {
                 Ok(()) => {
                     self.repush_tracker.on_success(tx_id, get_time());
                 }

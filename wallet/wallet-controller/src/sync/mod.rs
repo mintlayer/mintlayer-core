@@ -141,9 +141,55 @@ pub enum InSync {
     NodeOutOfSync,
 }
 
-pub async fn sync_once<T: NodeInterface>(
+/// A sync pass and any send it prepares must stay on the same transport. Only
+/// network reads may yield the wallet to a waiting service command.
+pub(super) struct Session<'a, T> {
+    pub node: T,
+    generation: Option<u64>,
+    interrupt: Option<&'a tokio::sync::Notify>,
+}
+
+impl<'a, T: NodeInterface> Session<'a, T> {
+    pub fn new(mut node: T, interrupt: Option<&'a tokio::sync::Notify>) -> Self {
+        node.pin_session();
+        let generation = node.connection_generation();
+        Self {
+            node,
+            generation,
+            interrupt,
+        }
+    }
+
+    pub async fn read<R>(
+        &self,
+        read: impl std::future::Future<Output = R>,
+    ) -> Result<R, ControllerError<T>> {
+        let interrupt = async {
+            match self.interrupt {
+                Some(notify) => notify.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        // Bound the whole read (including all pages), not only each underlying RPC.
+        let result = tokio::select! {
+            biased;
+            _ = interrupt => return Err(ControllerError::SyncInterrupted),
+            result = tokio::time::timeout(std::time::Duration::from_secs(60), read) => {
+                result.map_err(|_| ControllerError::SyncError("Node sync read timed out".into()))?
+            }
+        };
+        if self.generation.is_none() || self.node.connection_generation() != self.generation {
+            return Err(ControllerError::SyncError(
+                "Node disconnected during sync".into(),
+            ));
+        }
+        Ok(result)
+    }
+}
+
+pub(super) async fn sync_once<T: NodeInterface>(
     chain_config: &ChainConfig,
-    rpc_client: &T,
+    session: &Session<'_, T>,
     wallet: &mut impl SyncingWallet,
     wallet_events: &impl WalletEvents,
 ) -> Result<InSync, ControllerError<T>> {
@@ -151,8 +197,10 @@ pub async fn sync_once<T: NodeInterface>(
     let mut _log_on_exit = None;
 
     loop {
-        let chain_info =
-            rpc_client.chainstate_info().await.map_err(ControllerError::NodeCallError)?;
+        let chain_info = session
+            .read(session.node.chainstate_info())
+            .await?
+            .map_err(ControllerError::NodeCallError)?;
 
         let WalletSyncingState {
             account_best_blocks,
@@ -182,15 +230,16 @@ pub async fn sync_once<T: NodeInterface>(
             .map_err(ControllerError::WalletError)?;
 
         // Group accounts in the same state
-        let mut accounts_grouped = group_accounts_by_mainchain_blocks(
-            chain_config,
-            rpc_client,
-            chain_info.best_block_id,
-            chain_info.best_block_height,
-            account_best_blocks,
-            unused_account_best_block,
-        )
-        .await?;
+        let mut accounts_grouped = session
+            .read(group_accounts_by_mainchain_blocks(
+                chain_config,
+                &session.node,
+                chain_info.best_block_id,
+                chain_info.best_block_height,
+                account_best_blocks,
+                unused_account_best_block,
+            ))
+            .await??;
 
         // Print the log message informing about the syncing process only once
         if !print_flag.test_and_set() {
@@ -221,7 +270,7 @@ pub async fn sync_once<T: NodeInterface>(
                 &mut current,
                 next.0,
                 next.1,
-                rpc_client,
+                session,
                 wallet,
                 wallet_events,
             )
@@ -233,7 +282,7 @@ pub async fn sync_once<T: NodeInterface>(
         fetch_and_sync(
             &current,
             MAX_FETCH_BLOCK_COUNT,
-            rpc_client,
+            session,
             wallet,
             wallet_events,
         )
@@ -245,7 +294,7 @@ async fn fetch_and_sync_to_next_group<T: NodeInterface>(
     current: &mut (NextBlockInfo, Vec<AccountType>),
     next_group_block_info: NextBlockInfo,
     mut next_group_accounts: Vec<AccountType>,
-    rpc_client: &T,
+    session: &Session<'_, T>,
     wallet: &mut impl SyncingWallet,
     wallet_events: &impl WalletEvents,
 ) -> Result<(NextBlockInfo, Vec<AccountType>), ControllerError<T>> {
@@ -267,7 +316,7 @@ async fn fetch_and_sync_to_next_group<T: NodeInterface>(
             ControllerError::SyncError("block distance does not fit into usize".to_owned())
         })?;
         current.0 =
-            fetch_and_sync(&*current, block_to_fetch, rpc_client, wallet, wallet_events).await?;
+            fetch_and_sync(&*current, block_to_fetch, session, wallet, wallet_events).await?;
     }
 
     utils::ensure!(
@@ -288,15 +337,20 @@ async fn fetch_and_sync_to_next_group<T: NodeInterface>(
 async fn fetch_and_sync<T: NodeInterface>(
     accounts: &(NextBlockInfo, Vec<AccountType>),
     block_to_fetch: usize,
-    rpc_client: &T,
+    session: &Session<'_, T>,
     wallet: &mut impl SyncingWallet,
     wallet_events: &impl WalletEvents,
 ) -> Result<NextBlockInfo, ControllerError<T>> {
     let FetchedBlocks {
         blocks,
         common_block_height,
-    } = fetch_next_blocks(&accounts.0, block_to_fetch, rpc_client)
-        .await
+    } = session
+        .read(fetch_next_blocks(
+            &accounts.0,
+            block_to_fetch,
+            &session.node,
+        ))
+        .await?
         .map_err(|e| ControllerError::SyncError(e.to_string()))?;
     let block_id = blocks.last().expect("blocks must not be empty").header().block_id();
     let new_height = common_block_height
