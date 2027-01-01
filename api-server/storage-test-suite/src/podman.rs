@@ -123,8 +123,9 @@ impl Podman {
         for (host_port, container_port) in &self.port_mappings {
             command.arg("-p");
             match host_port {
-                Some(host_port) => command.arg(format!("{}:{}", host_port, container_port)),
-                None => command.arg(format!("{}", container_port)),
+                // The test databases use trust authentication. Only expose them to loopback.
+                Some(host_port) => command.arg(format!("127.0.0.1:{host_port}:{container_port}")),
+                None => command.arg(format!("127.0.0.1::{container_port}")),
             };
         }
         command.arg(self.container.container_name());

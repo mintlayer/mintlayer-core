@@ -115,36 +115,45 @@ pub async fn run<S: ApiServerStorage>(
     // keep retrying against a database in an unknown state. A Postgres that is unreachable at
     // startup already fails gracefully with an error in `make_postgres_storage`.
     let mut local_block = {
-        let needs_reinit =
+        let needs_reinit = loop {
+            let mut db_tx = storage
+                .transaction_rw()
+                .await
+                .unwrap_or_else(|e| panic!("Initial transaction for initialization failed {}", e));
+            if !db_tx
+                .is_initialized()
+                .await
+                .unwrap_or_else(|e| panic!("Storage initialization checking failed {}", e))
             {
-                let db_tx = storage.transaction_rw().await.unwrap_or_else(|e| {
-                    panic!("Initial transaction for initialization failed {}", e)
-                });
-                if !db_tx
-                    .is_initialized()
-                    .await
-                    .unwrap_or_else(|e| panic!("Storage initialization checking failed {}", e))
-                {
-                    true
-                } else {
-                    let storage_version = db_tx
-                        .get_storage_version()
-                        .await
-                        .unwrap_or_else(|e| panic!("Storage version read failed {}", e))
-                        .expect(
-                            "storage is initialized but has no storage version row (the row \
-                             is missing or the database is corrupt)",
-                        );
-                    if storage_version != CURRENT_STORAGE_VERSION {
-                        true
-                    } else {
-                        db_tx.commit().await.unwrap_or_else(|e| {
-                            panic!("Storage initialization commit failed {}", e)
-                        });
-                        false
-                    }
-                }
-            };
+                break true;
+            }
+            let storage_version = db_tx
+                .get_storage_version()
+                .await
+                .unwrap_or_else(|e| panic!("Storage version read failed {}", e))
+                .expect(
+                    "storage is initialized but has no storage version row (the row \
+                         is missing or the database is corrupt)",
+                );
+            if storage_version == 31 {
+                db_tx.upgrade_order_index().await.map_err(ApiServerScannerError::OrderUpgrade)?;
+                db_tx.commit().await.map_err(ApiServerScannerError::OrderUpgrade)?;
+                continue;
+            }
+            if storage_version > CURRENT_STORAGE_VERSION {
+                return Err(ApiServerScannerError::InvalidConfig(format!(
+                    "Refusing to reset newer storage version {storage_version}"
+                )));
+            }
+            if storage_version != CURRENT_STORAGE_VERSION {
+                break true;
+            }
+            db_tx
+                .commit()
+                .await
+                .unwrap_or_else(|e| panic!("Storage initialization commit failed {}", e));
+            break false;
+        };
 
         if needs_reinit {
             reinitialize_and_rescan(chain_config, storage).await
@@ -449,6 +458,8 @@ pub enum ApiServerScannerError {
     RpcError(node_comm::rpc_client::NodeRpcError),
     #[error("Invalid config: {0}")]
     InvalidConfig(String),
+    #[error("Order index upgrade failed: {0}")]
+    OrderUpgrade(ApiServerStorageError),
     #[error("Postgres connection error: {0}")]
     PostgresConnectionError(ApiServerStorageError),
 }

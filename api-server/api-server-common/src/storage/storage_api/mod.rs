@@ -331,6 +331,8 @@ pub struct Order {
     pub ask_balance: Amount,
 
     pub is_frozen: bool,
+    // An exact fill can leave both balances zero without concluding the order.
+    pub is_concluded: bool,
 
     pub next_nonce: AccountNonce,
 }
@@ -380,6 +382,7 @@ impl Order {
             initially_asked: self.initially_asked,
             ask_balance,
             is_frozen: self.is_frozen,
+            is_concluded: self.is_concluded,
             next_nonce,
         })
     }
@@ -399,6 +402,7 @@ impl Order {
             initially_asked: self.initially_asked,
             ask_balance: Amount::ZERO,
             is_frozen: self.is_frozen,
+            is_concluded: true,
             next_nonce,
         })
     }
@@ -417,6 +421,7 @@ impl Order {
             initially_asked: self.initially_asked,
             ask_balance: self.ask_balance,
             is_frozen: true,
+            is_concluded: self.is_concluded,
             next_nonce: self.next_nonce,
         })
     }
@@ -1088,6 +1093,15 @@ pub trait ApiServerStorageRead: Sync {
         offset: u64,
     ) -> Result<Vec<(OrderId, Order)>, ApiServerStorageError>;
 
+    /// Unconcluded orders, including frozen and fully filled orders. Seek strictly
+    /// below (creation height, canonical encoded order id) in descending byte order.
+    async fn get_orders_by_destination(
+        &self,
+        destination: &Destination,
+        before: Option<(BlockHeight, String)>,
+        len: u32,
+    ) -> Result<Vec<(OrderId, Order)>, ApiServerStorageError>;
+
     async fn get_orders_for_trading_pair(
         &self,
         pair: (CoinOrTokenId, CoinOrTokenId),
@@ -1128,6 +1142,14 @@ pub trait ApiServerStorageRead: Sync {
 
 #[async_trait::async_trait]
 pub trait ApiServerStorageWrite: ApiServerStorageRead {
+    /// Upgrade one batch of schema 31 order history. Commit and check the version
+    /// again before starting the scanner. Never fall back to a reset on failure.
+    async fn upgrade_order_index(&mut self) -> Result<(), ApiServerStorageError> {
+        Err(ApiServerStorageError::InitializationError(
+            "Order index migration not supported by this backend".to_owned(),
+        ))
+    }
+
     async fn reinitialize_storage(
         &mut self,
         chain_config: &ChainConfig,
@@ -1420,6 +1442,9 @@ pub trait ApiServerTransactionRw: ApiServerStorageWrite + ApiServerStorageRead {
 
 #[async_trait::async_trait]
 pub trait ApiServerTransactionRo: ApiServerStorageRead {
+    /// Pin a consistent snapshot before the first read of a multi-query page.
+    async fn pin_snapshot(&self) -> Result<(), ApiServerStorageError>;
+
     async fn close(self) -> Result<(), ApiServerStorageError>;
 }
 
@@ -1647,6 +1672,7 @@ mod tests {
             give_balance: Amount::from_atoms(10),
             give_currency: CoinOrTokenId::Coin,
             is_frozen: false,
+            is_concluded: false,
             next_nonce: AccountNonce::new(u64::MAX),
         };
         assert!(matches!(

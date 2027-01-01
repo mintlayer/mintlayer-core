@@ -6,6 +6,17 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ## [Unreleased]
 
+### Added
+- Order details and listings now expose `frozen`, `concluded`, `ask_decimals`
+  and `give_decimals`. Unknown token precision is `null`, not zero.
+- `GET /api/v2/address/{address}/orders` lists unconcluded orders by exact
+  conclusion destination, with cursors bound to the indexed chain tip.
+
+### Changed
+- The scanner upgrades schema 31 to 32 from locally stored order history and
+  blocks. Back up first. Do not point older scanners at the upgraded database.
+  See [upgrade and rollback instructions](README.md#database-schema-versions-and-upgrades).
+
 ### Fixed
 - The Postgres storage returned the order book (`GET /order-book/{ask_currency}/{give_currency}`) from a mis-ordered internal read once a trading pair exceeded the 10,000-order cap: the query selected `ask_balance::text` while ordering by bare `ask_balance`, which Postgres resolves to the text OUTPUT alias rather than the numeric column, so the cap truncation kept the lexicographically largest atom strings instead of the largest ask balances ('99' ranking above '100' and above '1000000000000000000'). The select now aliases the casts (`ask_balance_text`, `give_balance_text`) so the ordering is numeric (balance descending, the encoded order id descending as tie-break), consistent with the in-memory storage and the ask-balance index. Below the cap the web layer re-sorts into price levels and was unaffected. Read-path fix only: no storage version change and no resync required.
 - The scanner's fast catch-up mode no longer leaves the address and token transaction history permanently incomplete: a backfill pass now rebuilds the deferred history rows from the locally stored blocks after catching up, without touching balances or UTXOs. Databases written by builds predating the history watermark are seeded at startup so their history is rebuilt too.
