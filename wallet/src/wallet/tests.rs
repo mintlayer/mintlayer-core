@@ -304,6 +304,88 @@ async fn create_wallet(chain_config: Arc<ChainConfig>) -> DefaultWallet {
     create_wallet_with_mnemonic(chain_config, MNEMONIC).await
 }
 
+#[tokio::test]
+async fn mempool_replacement_reports_only_committed_states() {
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<TxState>>);
+    impl WalletEvents for Recorder {
+        fn new_block(&self) {
+            panic!("unexpected block");
+        }
+        fn del_transaction(&self, _: U31, _: OutPointSourceId) {
+            panic!("unexpected deletion");
+        }
+        fn set_transaction(&self, _: U31, tx: &WalletTx) {
+            self.0.lock().unwrap().push(tx.state());
+        }
+    }
+    let cfg = Arc::new(create_mainnet());
+    let mut wallet = create_wallet(cfg.clone()).await;
+    let dest = get_address(
+        &cfg,
+        MNEMONIC,
+        DEFAULT_ACCOUNT_INDEX,
+        KeyPurpose::ReceiveFunds,
+        0.try_into().unwrap(),
+    );
+    let tx = Transaction::new(
+        0,
+        vec![],
+        vec![make_address_output(dest.into_object(), Amount::from_atoms(12))],
+    )
+    .unwrap();
+    let id = tx.get_id();
+    let txs = [SignedTransaction::new(tx, vec![]).unwrap()];
+    wallet.add_mempool_transactions(&txs, &WalletEventsNoOp).unwrap();
+    let events = Recorder::default();
+    wallet.replace_mempool(Default::default(), &txs, &events).unwrap();
+    assert_eq!(
+        *events.0.lock().unwrap(),
+        vec![*wallet.get_transaction(DEFAULT_ACCOUNT_INDEX, id).unwrap().state()]
+    );
+    assert!(matches!(events.0.lock().unwrap()[0], TxState::InMempool(_)));
+    events.0.lock().unwrap().clear();
+    // The reset writes an Inactive update before the scan reads its counter.
+    // Omit the counter from a disposable copy to force that second step to fail.
+    let mut dump = wallet.db.dump_raw().unwrap();
+    dump.remove(&DbMapId::new::<schema::DBUnconfirmedTxCounters, _>());
+    let incomplete =
+        Store::new_from_dump(create_named_in_memory_backend("rollback-mempool"), dump).unwrap();
+    let original = std::mem::replace(&mut wallet.db, incomplete);
+    assert_eq!(
+        wallet.replace_mempool(Default::default(), &txs, &events),
+        Err(WalletError::WalletNotInitialized)
+    );
+    assert!(events.0.lock().unwrap().is_empty());
+    assert!(matches!(
+        wallet.get_transaction(DEFAULT_ACCOUNT_INDEX, id).unwrap().state(),
+        TxState::InMempool(_)
+    ));
+    wallet.db = original;
+    wallet.replace_mempool(Default::default(), &[], &events).unwrap();
+    assert!(matches!(
+        events.0.lock().unwrap().as_slice(),
+        [TxState::Inactive(_)]
+    ));
+}
+
+#[tokio::test]
+async fn replacing_node_policy_preserves_the_locked_wallet() {
+    let mut wallet = create_wallet(Arc::new(create_mainnet())).await;
+    let identity = wallet.wallet_info();
+    wallet.encrypt_wallet(&Some("test password".to_owned())).unwrap();
+    wallet.lock_wallet().unwrap();
+    let new_limit = *wallet.mempool_config.max_cluster_size_bytes + 1;
+    let config = mempool::MempoolConfig {
+        max_cluster_size_bytes: new_limit.into(),
+        ..Default::default()
+    };
+    wallet.replace_mempool(config, &[], &WalletEventsNoOp).unwrap();
+    assert_eq!(*wallet.mempool_config.max_cluster_size_bytes, new_limit);
+    assert_eq!(wallet.wallet_info(), identity);
+    assert!(wallet.is_locked());
+}
+
 async fn create_block_with_reward_address<B, P>(
     chain_config: &Arc<ChainConfig>,
     wallet: &mut Wallet<B, P>,

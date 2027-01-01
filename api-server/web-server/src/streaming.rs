@@ -31,8 +31,7 @@ use api_server_common::streaming::{
 use common::chain::ChainConfig;
 use mempool::rpc::MempoolRpcClient;
 use mempool::rpc_event::{RpcEvent, RpcTxOrigin};
-use node_comm::rpc_client::NodeRpcClient;
-use node_comm::{make_rpc_client, rpc_client::NodeRpcError};
+use node_comm::rpc_client::{NodeRpcClient, NodeRpcError};
 use rpc::{ClientErrorExt as _, RpcAuthData};
 
 /// How long to wait for the mempool WebSocket subscription to be established before giving up
@@ -232,7 +231,7 @@ impl MempoolBridgeConnection {
     }
 
     async fn make_client(&self) -> Result<NodeRpcClient, NodeRpcError> {
-        make_rpc_client(
+        NodeRpcClient::new_single_connection(
             Arc::clone(&self.chain_config),
             self.node_rpc_address.clone(),
             self.node_rpc_auth.clone(),
@@ -313,7 +312,7 @@ pub async fn run_mempool_bridge(connection: MempoolBridgeConnection, handle: Str
         let subscription = match client.as_ref() {
             Some(active_client) => match tokio::time::timeout(
                 MEMPOOL_SUBSCRIBE_TIMEOUT,
-                MempoolRpcClient::subscribe_to_events(active_client.ws_client()),
+                MempoolRpcClient::subscribe_to_events(&*active_client.ws_client()),
             )
             .await
             {

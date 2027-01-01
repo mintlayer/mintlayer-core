@@ -9,6 +9,15 @@ Exceptions are the API server and WASM bindings, which have their own changelogs
 
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- After a node RPC disconnect, `wallet-rpc-daemon` and the local hot wallet CLI
+  reconnect automatically to the configured node, verify its genesis block, and
+  resume block and mempool synchronization without reopening the wallet. Calls
+  interrupted by an outage can still fail. The reconnect does not replay them;
+  check transaction status before retrying a submission whose response was lost.
+
 ## [1.5.2]
 
 ### Added

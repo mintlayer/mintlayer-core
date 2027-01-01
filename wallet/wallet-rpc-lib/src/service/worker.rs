@@ -16,7 +16,10 @@
 use std::{collections::VecDeque, ops::ControlFlow, path::PathBuf, sync::Arc};
 
 use futures::future::BoxFuture;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+};
 
 use common::chain::ChainConfig;
 use logging::log;
@@ -89,11 +92,10 @@ where
         // the wallet; honored at the next work boundary so the in-flight unit is not
         // cancelled mid-operation.
         let mut command_channel_closed = false;
-        // One iteration of the background wallet sync, spawned so that a command or
-        // a shutdown request is only observed between iterations and can never cancel
-        // a sync, a block submission or a mempool event handler mid-flight. The
-        // wallet is moved into the task and returned when the iteration completes.
-        let mut background_work: Option<JoinHandle<WalletController<N>>> = None;
+        // A new command may interrupt a pending recovery read, but never a wallet
+        // write or a submission. The worker always joins the task to reclaim the wallet.
+        let mut background_work: Option<(JoinHandle<WalletController<N>>, Arc<Notify>)> = None;
+        let mut yield_at = None;
 
         loop {
             // Buffered commands are processed before new ones to preserve their order,
@@ -120,7 +122,7 @@ where
                 // precedes the user request processing, because buffered commands can
                 // only run once the wallet has been reclaimed.
                 join_result = async {
-                    if let Some(handle) = background_work.as_mut() {
+                    if let Some((handle, _)) = background_work.as_mut() {
                         Some(handle.await)
                     } else {
                         // With no in-flight unit of work, this arm must never resolve.
@@ -128,6 +130,7 @@ where
                     }
                 } => {
                     background_work = None;
+                    yield_at = None;
                     match join_result {
                         Some(Ok(controller)) => self.controller = Some(controller),
                         Some(Err(join_error)) => {
@@ -146,8 +149,30 @@ where
                     }
                 }
 
+                // Let a normal read finish even under frequent status polling.
+                // New arrivals never extend the first waiting command's deadline.
+                _ = async {
+                    if let Some(at) = yield_at {
+                        tokio::time::sleep_until(at).await;
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    yield_at = None;
+                    if let Some((_, interrupt)) = &background_work {
+                        interrupt.notify_one();
+                    }
+                }
+
                 // Give priority to user request processing
                 command = self.command_rx.recv(), if !command_channel_closed => {
+                    if let Some((_, interrupt)) = &background_work {
+                        if matches!(command, Some(WalletCommand::Stop) | None) {
+                            interrupt.notify_one();
+                        } else if yield_at.is_none() {
+                            yield_at = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+                        }
+                    }
                     match command {
                         // While background work owns the wallet, commands are buffered
                         // and executed at the next work boundary.
@@ -163,13 +188,16 @@ where
                         .controller
                         .take()
                         .expect("Wallet presence checked in the arm condition");
-                    background_work = Some(utils::tokio_spawn(
+                    let interrupt = Arc::new(Notify::new());
+                    let signal = Arc::clone(&interrupt);
+                    let task = utils::tokio_spawn(
                         async move {
-                            controller.do_periodic_work().await;
+                            controller.do_periodic_work_until(&signal).await;
                             controller
                         },
                         "Wallet background sync iteration",
-                    ));
+                    );
+                    background_work = Some((task, interrupt));
                 }
             }
         }

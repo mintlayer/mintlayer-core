@@ -110,7 +110,6 @@ class WalletRpcController(WalletCliControllerBase):
     async def __aenter__(self):
         cookie_file = os.path.join(self.node.datadir, ".cookie")
 
-        self.log.info(f"node url: {self.node.url}")
         wallet_rpc = os.path.join(self.config["environment"]["BUILDDIR"], "test_rpc_wallet"+self.config["environment"]["EXEEXT"] )
         if "--rpc-username" in self.wallet_args:
             idx = self.wallet_args.index("--rpc-username")
@@ -118,7 +117,6 @@ class WalletRpcController(WalletCliControllerBase):
             idx = self.wallet_args.index("--rpc-password")
             password = self.wallet_args[idx+1]
             credentials = f"{username}:{password}"
-            self.log.info(f'creds: {credentials}')
             credentials_encoded = base64.b64encode(credentials.encode('utf-8')).decode('utf-8')
 
             def get_headers_user_pass():
@@ -161,7 +159,10 @@ class WalletRpcController(WalletCliControllerBase):
         if "--cold-wallet" in self.wallet_args:
             wallet_args += self.wallet_args + self.chain_config_args
         else:
-            wallet_args += ["--node-rpc-address", self.node.url.split("@")[1], "--node-rpc-cookie-file", cookie_file] + self.wallet_args + self.chain_config_args
+            wallet_args += ["--node-rpc-address", self.node.url.split("@")[1]]
+            if "--node-rpc-cookie-file" not in self.wallet_args:
+                wallet_args += ["--node-rpc-cookie-file", cookie_file]
+            wallet_args += self.wallet_args + self.chain_config_args
         self.wallet_log_file = NamedTemporaryFile(prefix="wallet_stderr_rpc_", dir=os.path.dirname(self.node.datadir), delete=False)
         self.wallet_commands_file = NamedTemporaryFile(prefix="wallet_commands_responses_rpc_", dir=os.path.dirname(self.node.datadir), delete=False)
 
@@ -184,11 +185,8 @@ class WalletRpcController(WalletCliControllerBase):
         self.wallet_commands_file.close()
 
     def _write_command(self, method: str, params = []) -> dict:
-        encoded_cmd = method.encode()
-        encoded_params = str(params).encode()
-        self.wallet_commands_file.write(b"writing command: ")
-        self.wallet_commands_file.write(encoded_cmd)
-        self.wallet_commands_file.write(encoded_params)
+        # Parameters and replies may contain wallet secrets or signed transactions.
+        self.wallet_commands_file.write(f"{method}\n".encode())
 
         payload = {
             "jsonrpc": "2.0",
@@ -202,8 +200,6 @@ class WalletRpcController(WalletCliControllerBase):
         self.log.debug(f"method, {method}")
         self.log.debug(f'response, {response} status: {response.status}')
         body = response.read().decode('utf-8')
-        self.log.debug(f'body, {body}')
-        self.wallet_commands_file.write(response.read())
         return json.loads(body)
 
     async def create_wallet(self, name: str = "wallet", mnemonic: Optional[str] = None) -> str:

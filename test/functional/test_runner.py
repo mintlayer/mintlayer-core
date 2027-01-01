@@ -156,6 +156,7 @@ BASE_SCRIPTS = [
     'wallet_sweep_delegation.py',
     'wallet_recover_accounts.py',
     'wallet_mempool_events.py',
+    'wallet_node_reconnect.py',
     'wallet_scan_mempool.py',
     'wallet_tokens.py',
     'wallet_tokens_freeze.py',
