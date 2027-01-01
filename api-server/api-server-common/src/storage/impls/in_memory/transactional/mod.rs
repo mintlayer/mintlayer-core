@@ -41,6 +41,11 @@ impl<'t> ApiServerInMemoryStorageTransactionalRo<'t> {
 
 #[async_trait::async_trait]
 impl ApiServerTransactionRo for ApiServerInMemoryStorageTransactionalRo<'_> {
+    async fn pin_snapshot(&self) -> Result<(), ApiServerStorageError> {
+        // The transaction already holds a read guard.
+        Ok(())
+    }
+
     async fn close(self) -> Result<(), crate::storage::storage_api::ApiServerStorageError> {
         Ok(())
     }

@@ -45,6 +45,8 @@ pub enum ApiServerWebServerError {
     Forbidden(#[from] ApiServerWebServerForbiddenError),
     #[error("Server error: {0}")]
     ServerError(#[from] ApiServerWebServerServerError),
+    #[error("stale_cursor")]
+    StaleCursor,
     #[error("Too many concurrent stream connections")]
     TooManyStreamConnections,
     #[error("Too many concurrent mempool requests")]
@@ -169,6 +171,7 @@ impl IntoResponse for ApiServerWebServerError {
             ApiServerWebServerError::ServerError(error) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
             }
+            ApiServerWebServerError::StaleCursor => (StatusCode::CONFLICT, self.to_string()),
             ApiServerWebServerError::TooManyStreamConnections => {
                 (StatusCode::TOO_MANY_REQUESTS, self.to_string())
             }

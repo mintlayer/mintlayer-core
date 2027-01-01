@@ -3151,7 +3151,25 @@ where
     assert!(entries.is_empty());
     assert!(!has_more);
 
-    // a fully filled (concluded) order is no longer part of the book
+    // An exact fill remains discoverable until the conclusion, even with zero balances.
+    let exact = order1
+        .clone()
+        .fill(&chain_config, BlockHeight::new(99), order1.ask_balance)
+        .unwrap();
+    db_tx
+        .set_order_at_height(order1_id, &exact, BlockHeight::new(99))
+        .await
+        .unwrap();
+    assert_eq!(
+        db_tx
+            .get_orders_by_destination(&order1.conclude_destination, None, 10)
+            .await
+            .unwrap(),
+        vec![(order1_id, exact)]
+    );
+    db_tx.del_orders_above_height(BlockHeight::new(4)).await.unwrap();
+
+    // a concluded order is no longer part of the book
     let block_height = BlockHeight::new(100);
     let order1_concluded = order1
         .clone()
@@ -3192,8 +3210,31 @@ where
     );
     assert!(!has_more);
 
-    // the rollback restores the original book
+    assert!(
+        db_tx
+            .get_orders_by_destination(&order1.conclude_destination, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        db_tx
+            .get_orders_by_destination(&order2.conclude_destination, None, 10)
+            .await
+            .unwrap(),
+        vec![(order2_id, order2_frozen)]
+    );
+    // the rollback restores the original book and both destination entries
     db_tx.del_orders_above_height(block_height).await.unwrap();
+    for (id, order) in [(order1_id, &order1), (order2_id, &order2)] {
+        assert_eq!(
+            db_tx
+                .get_orders_by_destination(&order.conclude_destination, None, 10)
+                .await
+                .unwrap(),
+            vec![(id, order.clone())]
+        );
+    }
     let (entries, has_more) = db_tx
         .get_order_book_entries(CoinOrTokenId::Coin, CoinOrTokenId::TokenId(token1))
         .await
@@ -3580,6 +3621,7 @@ fn random_order(
         initially_asked: ask_amount,
         ask_balance: ask_amount,
         is_frozen: false,
+        is_concluded: false,
         next_nonce: AccountNonce::new(rng.random::<u64>()),
     };
     (order_id, order)
@@ -3609,6 +3651,7 @@ fn order_with_balances(
         initially_asked: ask_amount,
         ask_balance: ask_amount,
         is_frozen: false,
+        is_concluded: false,
         next_nonce: AccountNonce::new(rng.random::<u64>()),
     };
     (order_id, order)
