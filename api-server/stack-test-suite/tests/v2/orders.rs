@@ -21,6 +21,16 @@ use common::chain::{
 
 use super::*;
 
+mod discovery;
+mod history;
+mod upgrade;
+
+async fn get_json(url: &str) -> serde_json::Value {
+    let response = reqwest::get(url).await.unwrap();
+    assert_eq!(response.status(), 200, "{url}");
+    serde_json::from_str(&response.text().await.unwrap()).unwrap()
+}
+
 #[rstest]
 #[case(Seed::from_entropy(), OrdersVersion::V0)]
 #[case(Seed::from_entropy(), OrdersVersion::V1)]
@@ -133,22 +143,27 @@ async fn create_fill_conclude_order(#[case] seed: Seed, #[case] version: OrdersV
                 let block3 = tf.make_block_builder().add_transaction(tx3).build(&mut rng);
                 tf.process_block(block3.clone(), BlockSource::Local).unwrap();
 
-                _ = tx.send((
+                let ids = (
                     block1.get_id().to_hash().encode_hex::<String>(),
                     tx_1_id.to_hash().encode_hex::<String>(),
                     block2.get_id().to_hash().encode_hex::<String>(),
                     tx_2_id.to_hash().encode_hex::<String>(),
                     block3.get_id().to_hash().encode_hex::<String>(),
                     tx_3_id.to_hash().encode_hex::<String>(),
-                ));
+                );
 
-                vec![
+                let blocks = vec![
                     issue_and_mint_result.issue_block,
                     issue_and_mint_result.mint_block,
                     block1,
                     block2,
                     block3,
-                ]
+                ];
+                if std::env::var_os("ML_CONTAINERIZED_TESTS").is_some() {
+                    upgrade::check(Arc::new(chain_config.clone()), blocks.clone(), order_id).await;
+                }
+                _ = tx.send(ids);
+                blocks
             };
 
             let storage = {
@@ -198,6 +213,12 @@ async fn create_fill_conclude_order(#[case] seed: Seed, #[case] version: OrdersV
     check_url(format!("/api/v2/transaction/{tx2_id}")).await;
     check_url(format!("/api/v2/transaction/{tx3_id}")).await;
 
+    let listing = get_json(&format!("http://{addr}/api/v2/order")).await;
+    assert_eq!(listing[0]["concluded"], true);
+    let owner = listing[0]["conclude_destination"].as_str().unwrap();
+    let live = get_json(&format!("http://{addr}/api/v2/address/{owner}/orders")).await;
+    assert_eq!(live["orders"], json!([]));
+    assert_eq!(live["complete"], true);
     shutdown_task(task).await;
 }
 
@@ -546,6 +567,15 @@ async fn order_pairs(#[case] seed: Seed) {
     });
 
     let (order_id, ml, tkn) = rx.await.unwrap();
+
+    let get = |path: String| async move { get_json(&format!("http://{addr}/api/v2/{path}")).await };
+    let row = get(format!("order/{order_id}")).await;
+    assert_eq!(row["frozen"], false);
+    assert_eq!(row["concluded"], false);
+    assert_eq!(row["ask_decimals"], 11);
+    assert!(row["give_decimals"].is_u64());
+    assert_eq!(get("order".to_owned()).await, json!([row]));
+    assert_eq!(get(format!("order/pair/{ml}_{tkn}")).await, json!([row]));
 
     // ML_TKN
     {

@@ -613,6 +613,18 @@ impl ApiServerStorageRead for ApiServerPostgresTransactionalRo<'_> {
         Ok(res)
     }
 
+    async fn get_orders_by_destination(
+        &self,
+        destination: &Destination,
+        before: Option<(BlockHeight, String)>,
+        len: u32,
+    ) -> Result<Vec<(OrderId, Order)>, ApiServerStorageError> {
+        let conn =
+            QueryFromConnection::new(self.connection.as_ref().expect(CONN_ERR), &self.statements);
+        conn.get_orders_by_destination(destination, before, len, &self.chain_config)
+            .await
+    }
+
     async fn get_orders_for_trading_pair(
         &self,
         pair: (CoinOrTokenId, CoinOrTokenId),

@@ -51,7 +51,11 @@ use crate::streaming::{
 
 use std::collections::HashMap;
 
+mod order_upgrade;
+
 const VERSION_STR: &str = "version";
+const ORDER_OWNER_INDEX: &str = "CREATE INDEX latest_orders_owner_index ON ml.latest_orders_cache
+    (conclude_destination, creation_block_height DESC, order_id DESC) WHERE NOT concluded";
 
 // (experimental) Statement counting for scanner profiling. Enabled via
 // ML_SCANNER_STAGE_TIMING=1; the counter is read and reset per sync batch by
@@ -253,17 +257,6 @@ const fn placeholder_count_1(text: &str) -> usize {
 }
 
 impl<'a, 'b> QueryFromConnection<'a, 'b> {
-    fn get_table_exists_query(table_name: &str) -> String {
-        format!(
-            "SELECT COALESCE( (
-            SELECT 1
-            FROM information_schema.tables
-            WHERE table_name = '{}' AND table_schema = 'ml'
-        ), 0) AS count;",
-            table_name
-        )
-    }
-
     pub fn new(
         tx: &'a PooledConnection<'b, PostgresConnectionManager<NoTls>>,
         statements: &'a StatementCache,
@@ -311,35 +304,23 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
 
     /// Whether the schema exists and carries a storage version. Note that a `true`
     /// result does NOT mean the stored version is current: the caller must compare
-    /// [`Self::get_storage_version`] with the current version and reinitialize when
-    /// they differ (the scanner daemon does exactly that).
+    /// [`Self::get_storage_version`] with the current version before use.
     pub async fn is_initialized(&mut self) -> Result<bool, ApiServerStorageError> {
-        let query_str = Self::get_table_exists_query("misc_data");
-        let row_count = self
-            .tx
-            .query_one(&query_str, &[])
-            .await
-            .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?;
-
-        let row_count: i32 = row_count.get(0);
-
-        if row_count == 0 {
-            return Ok(false);
-        }
-
-        let version = self.get_storage_version().await?;
-
-        let version = match version {
-            Some(v) => v,
-            None => return Ok(false),
-        };
-
-        logging::log::info!("Found database version: {version}");
-
-        Ok(true)
+        Ok(self.get_storage_version().await?.is_some())
     }
 
     pub async fn get_storage_version(&mut self) -> Result<Option<u32>, ApiServerStorageError> {
+        // The web server can start before the scanner. Avoid aborting its read
+        // transaction by querying a missing relation; real query errors propagate.
+        let exists: bool = self
+            .tx
+            .query_one("SELECT to_regclass('ml.misc_data') IS NOT NULL", &[])
+            .await
+            .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?
+            .get(0);
+        if !exists {
+            return Ok(None);
+        }
         let query_result = self
             .tx
             .query_opt(
@@ -1504,6 +1485,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                     next_nonce bytea NOT NULL,
                     conclude_destination bytea NOT NULL,
                     frozen BOOLEAN NOT NULL,
+                    concluded BOOLEAN NOT NULL,
                     PRIMARY KEY (order_id, block_height)
                 );",
         )
@@ -1593,10 +1575,14 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                     give_currency bytea NOT NULL,
                     give_balance NUMERIC NOT NULL,
                     frozen BOOLEAN NOT NULL,
+                    conclude_destination bytea NOT NULL,
+                    concluded BOOLEAN NOT NULL,
                     PRIMARY KEY (order_id)
                 );",
         )
         .await?;
+
+        self.just_execute(ORDER_OWNER_INDEX).await?;
 
         // index for the order book pair lookups; the trailing columns cover the
         // book read's ordering (deepest ask first, encoded order id as tie-break) so
@@ -4042,7 +4028,7 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
             .tx
             .query_opt(
                 r#"
-                SELECT order_id, initially_asked, ask_balance, ask_currency, initially_given, give_balance, give_currency, conclude_destination, next_nonce, creation_block_height, frozen
+                SELECT order_id, initially_asked, ask_balance, ask_currency, initially_given, give_balance, give_currency, conclude_destination, next_nonce, creation_block_height, frozen, concluded
                 FROM ml.orders
                 WHERE order_id = $1 AND ($2::bigint IS NULL OR block_height <= $2)
                 ORDER BY block_height DESC
@@ -4084,10 +4070,10 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         self.tx
             .execute(
                 r#"
-                    INSERT INTO ml.orders (order_id, block_height, initially_asked, ask_balance, ask_currency, initially_given, give_balance, give_currency, conclude_destination, next_nonce, creation_block_height, frozen)
-                    VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                    INSERT INTO ml.orders (order_id, block_height, initially_asked, ask_balance, ask_currency, initially_given, give_balance, give_currency, conclude_destination, next_nonce, creation_block_height, frozen, concluded)
+                    VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                     ON CONFLICT (order_id, block_height) DO UPDATE
-                    SET initially_asked = $3, ask_balance = $4, ask_currency = $5, initially_given = $6, give_balance = $7, give_currency = $8, conclude_destination = $9, next_nonce = $10, creation_block_height = $11, frozen = $12;
+                    SET initially_asked = $3, ask_balance = $4, ask_currency = $5, initially_given = $6, give_balance = $7, give_currency = $8, conclude_destination = $9, next_nonce = $10, creation_block_height = $11, frozen = $12, concluded = $13;
                 "#,
                 &[
                     &order_id.as_str(),
@@ -4101,7 +4087,8 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                     &order.conclude_destination.encode(),
                     &order.next_nonce.encode(),
                     &creation_block_height,
-                    &order.is_frozen
+                    &order.is_frozen,
+                    &order.is_concluded,
                 ],
             )
             .await
@@ -4117,8 +4104,8 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
             .execute(
                 r#"
                     INSERT INTO ml.latest_orders_cache
-                        (order_id, block_height, creation_block_height, ask_currency, ask_balance, give_currency, give_balance, frozen)
-                    VALUES ($1, $2, $3, $4, $5::text::numeric, $6, $7::text::numeric, $8)
+                        (order_id, block_height, creation_block_height, ask_currency, ask_balance, give_currency, give_balance, frozen, conclude_destination, concluded)
+                    VALUES ($1, $2, $3, $4, $5::text::numeric, $6, $7::text::numeric, $8, $9, $10)
                     ON CONFLICT (order_id) DO UPDATE
                     SET block_height = EXCLUDED.block_height,
                         creation_block_height = EXCLUDED.creation_block_height,
@@ -4126,7 +4113,9 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                         ask_balance = EXCLUDED.ask_balance,
                         give_currency = EXCLUDED.give_currency,
                         give_balance = EXCLUDED.give_balance,
-                        frozen = EXCLUDED.frozen
+                        frozen = EXCLUDED.frozen,
+                        conclude_destination = EXCLUDED.conclude_destination,
+                        concluded = EXCLUDED.concluded
                     WHERE ml.latest_orders_cache.block_height <= EXCLUDED.block_height;
                 "#,
                 &[
@@ -4138,6 +4127,8 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                     &order.give_currency.encode(),
                     &give_balance,
                     &order.is_frozen,
+                    &order.conclude_destination.encode(),
+                    &order.is_concluded,
                 ],
             )
             .await
@@ -4177,16 +4168,17 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
                         DELETE FROM ml.latest_orders_cache WHERE block_height > $1 RETURNING order_id
                     )
                     INSERT INTO ml.latest_orders_cache
-                        (order_id, block_height, creation_block_height, ask_currency, ask_balance, give_currency, give_balance, frozen)
+                        (order_id, block_height, creation_block_height, ask_currency, ask_balance, give_currency, give_balance, frozen, conclude_destination, concluded)
                     SELECT
                         o.order_id, o.block_height, o.creation_block_height, o.ask_currency,
-                        o.ask_balance::numeric, o.give_currency, o.give_balance::numeric, o.frozen
+                        o.ask_balance::numeric, o.give_currency, o.give_balance::numeric, o.frozen,
+                        o.conclude_destination, o.concluded
                     FROM deleted_cache_rows d
                     CROSS JOIN LATERAL (
                         SELECT
                             o.order_id, o.block_height, o.creation_block_height,
                             o.ask_currency, o.ask_balance, o.give_currency,
-                            o.give_balance, o.frozen
+                            o.give_balance, o.frozen, o.conclude_destination, o.concluded
                         FROM ml.orders o
                         WHERE o.order_id = d.order_id
                         ORDER BY o.block_height DESC
@@ -4282,9 +4274,9 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         self.tx
             .query(
                 r#"
-                SELECT order_id, initially_asked, ask_balance, ask_currency, initially_given, give_balance, give_currency, conclude_destination, next_nonce, creation_block_height, frozen
+                SELECT order_id, initially_asked, ask_balance, ask_currency, initially_given, give_balance, give_currency, conclude_destination, next_nonce, creation_block_height, frozen, concluded
                 FROM (
-                    SELECT order_id, initially_asked, ask_balance, ask_currency, initially_given, give_balance, give_currency, conclude_destination, next_nonce, creation_block_height, frozen, block_height, ROW_NUMBER() OVER(PARTITION BY order_id ORDER BY block_height DESC) as newest
+                    SELECT *, ROW_NUMBER() OVER(PARTITION BY order_id ORDER BY block_height DESC) as newest
                     FROM ml.orders
                 ) AS sub
                 WHERE newest = 1
@@ -4303,6 +4295,61 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
             .collect()
     }
 
+    pub async fn get_orders_by_destination(
+        &self,
+        destination: &Destination,
+        before: Option<(BlockHeight, String)>,
+        len: u32,
+        chain_config: &ChainConfig,
+    ) -> Result<Vec<(OrderId, Order)>, ApiServerStorageError> {
+        // An empty page from a database for a different chain is not evidence
+        // that this owner has no orders.
+        let genesis: Vec<u8> = self
+            .tx
+            .query_one("SELECT block_id FROM ml.genesis", &[])
+            .await
+            .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?
+            .get(0);
+        if genesis != chain_config.genesis_block_id().encode() {
+            return Err(ApiServerStorageError::InvalidInitializedState(
+                "Order index genesis mismatch".into(),
+            ));
+        }
+        // Seek in the partial owner index before fetching the full order rows.
+        // The cache uses C collation, matching the in-memory address byte order.
+        let (height, id) = match before {
+            Some((h, id)) => (Self::block_height_to_postgres_friendly(h)?, id),
+            None => (i64::MAX, "~".to_owned()), // above every encoded order id
+        };
+        self.tx
+            .query(
+                r#"SELECT o.* FROM (
+                SELECT order_id, block_height, creation_block_height
+                FROM ml.latest_orders_cache
+                WHERE conclude_destination = $1 AND NOT concluded
+                  AND (creation_block_height, order_id) < ($2, $3)
+                ORDER BY creation_block_height DESC, order_id DESC LIMIT $4
+            ) c LEFT JOIN ml.orders o ON o.order_id = c.order_id COLLATE "default"
+                AND o.block_height = c.block_height
+            ORDER BY c.creation_block_height DESC, c.order_id DESC"#,
+                &[&destination.encode(), &height, &id, &i64::from(len)],
+            )
+            .await
+            .map_err(|e| ApiServerStorageError::LowLevelStorageError(e.to_string()))?
+            .into_iter()
+            .map(|row| {
+                // Never silently shorten a page if the cache and history diverge.
+                let (id, order) = decode_order_from_row(&row, chain_config)?;
+                if order.is_concluded || &order.conclude_destination != destination {
+                    return Err(ApiServerStorageError::InvalidInitializedState(
+                        "Inconsistent owner index".into(),
+                    ));
+                }
+                Ok((id, order))
+            })
+            .collect()
+    }
+
     pub async fn get_orders_for_trading_pair(
         &self,
         pair: (CoinOrTokenId, CoinOrTokenId),
@@ -4317,9 +4364,9 @@ impl<'a, 'b> QueryFromConnection<'a, 'b> {
         self.tx
             .query(
                 r#"
-                SELECT order_id, initially_asked, ask_balance, ask_currency, initially_given, give_balance, give_currency, conclude_destination, next_nonce, creation_block_height, frozen
+                SELECT order_id, initially_asked, ask_balance, ask_currency, initially_given, give_balance, give_currency, conclude_destination, next_nonce, creation_block_height, frozen, concluded
                 FROM (
-                    SELECT order_id, initially_asked, ask_balance, ask_currency, initially_given, give_balance, give_currency, conclude_destination, next_nonce, creation_block_height, frozen, block_height, ROW_NUMBER() OVER(PARTITION BY order_id ORDER BY block_height DESC) as newest
+                    SELECT *, ROW_NUMBER() OVER(PARTITION BY order_id ORDER BY block_height DESC) as newest
                     FROM ml.orders
                 ) AS sub
                 WHERE newest = 1 AND ((ask_currency = $1 AND give_currency = $2) OR (ask_currency = $2 AND give_currency = $1))
@@ -4518,7 +4565,9 @@ fn decode_order_from_row(
     data: &tokio_postgres::Row,
     chain_config: &ChainConfig,
 ) -> Result<(OrderId, Order), ApiServerStorageError> {
-    let order_id: String = data.get("order_id");
+    let order_id: String = data
+        .try_get("order_id")
+        .map_err(|e| ApiServerStorageError::DeserializationError(e.to_string()))?;
     let initially_asked: String = data.get("initially_asked");
     let ask_balance: String = data.get("ask_balance");
     let ask_currency: Vec<u8> = data.get("ask_currency");
@@ -4597,6 +4646,9 @@ fn decode_order_from_row(
         give_currency,
         initially_given,
         is_frozen,
+        is_concluded: data
+            .try_get("concluded")
+            .map_err(|e| ApiServerStorageError::DeserializationError(e.to_string()))?,
         next_nonce,
     };
     Ok((order_id, order))

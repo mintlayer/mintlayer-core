@@ -4,6 +4,19 @@ All notable changes to the API server will be documented in this file.
 
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- Order details and listings now expose `frozen`, `concluded`, `ask_decimals`
+  and `give_decimals`. Unknown token precision is `null`, not zero.
+- `GET /api/v2/address/{address}/orders` lists unconcluded orders by exact
+  conclusion destination, with cursors bound to the indexed chain tip.
+
+### Changed
+- The scanner upgrades schema 31 to 32 from locally stored order history and
+  blocks. Back up first. Do not point older scanners at the upgraded database.
+  See [upgrade and rollback instructions](README.md#database-schema-versions-and-upgrades).
+
 ## [1.5.2]
 
 ### Added

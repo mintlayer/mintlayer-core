@@ -3711,6 +3711,7 @@ async fn update_tables_from_transaction_outputs<T: ApiServerStorageWrite>(
                     give_balance,
                     give_currency,
                     is_frozen: false,
+                    is_concluded: false,
                     next_nonce: AccountNonce::new(0),
                 };
 

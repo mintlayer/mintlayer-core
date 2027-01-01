@@ -251,6 +251,15 @@ impl ApiServerTransactionRw for ApiServerPostgresTransactionalRw<'_> {
 
 #[async_trait::async_trait]
 impl ApiServerTransactionRo for ApiServerPostgresTransactionalRo<'_> {
+    async fn pin_snapshot(&self) -> Result<(), ApiServerStorageError> {
+        self.connection
+            .as_ref()
+            .expect(CONN_ERR)
+            .batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .map_err(|e| ApiServerStorageError::RoTxBeginFailed(e.to_string()))
+    }
+
     async fn close(self) -> Result<(), ApiServerStorageError> {
         Ok(())
     }

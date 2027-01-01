@@ -104,6 +104,7 @@ struct ApiServerInMemoryStorage {
     statistics:
         BTreeMap<CoinOrTokenStatistic, BTreeMap<CoinOrTokenId, BTreeMap<BlockHeight, Amount>>>,
     orders_table: BTreeMap<OrderId, BTreeMap<BlockHeight, Order>>,
+    orders_by_destination: BTreeMap<Destination, BTreeMap<(BlockHeight, String), OrderId>>,
     genesis_block: Arc<WithId<Genesis>>,
     number_of_coin_decimals: u8,
     storage_version: u32,
@@ -137,6 +138,7 @@ impl ApiServerInMemoryStorage {
             nft_token_issuances: BTreeMap::new(),
             statistics: BTreeMap::new(),
             orders_table: BTreeMap::new(),
+            orders_by_destination: BTreeMap::new(),
             genesis_block: chain_config.genesis_block().clone(),
             number_of_coin_decimals: chain_config.coin_decimals(),
             storage_version: CURRENT_STORAGE_VERSION,
@@ -688,6 +690,31 @@ impl ApiServerInMemoryStorage {
             .collect();
 
         Ok(latest_orders)
+    }
+
+    fn get_orders_by_destination(
+        &self,
+        destination: &Destination,
+        before: Option<(BlockHeight, String)>,
+        len: u32,
+    ) -> Result<Vec<(OrderId, Order)>, ApiServerStorageError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let Some(index) = self.orders_by_destination.get(destination) else {
+            return Ok(Vec::new());
+        };
+        index
+            .range((Unbounded, before.map_or(Unbounded, Excluded)))
+            .rev()
+            .take(len as usize)
+            .map(|(_, id)| {
+                let order = self.get_order(*id)?.ok_or_else(|| {
+                    ApiServerStorageError::InvalidInitializedState(
+                        "Missing indexed order".to_owned(),
+                    )
+                })?;
+                Ok((*id, order))
+            })
+            .collect()
     }
 
     fn get_orders_for_trading_pair(
@@ -1511,7 +1538,25 @@ impl ApiServerInMemoryStorage {
         order: Order,
         block_height: BlockHeight,
     ) -> Result<(), ApiServerStorageError> {
-        self.orders_table.entry(order_id).or_default().insert(block_height, order);
+        let key = self.order_id_sort_key(&order_id)?;
+        let history = self.orders_table.entry(order_id).or_default();
+        if let Some((height, previous)) = history.last_key_value() {
+            if *height > block_height {
+                history.insert(block_height, order);
+                return Ok(());
+            }
+            if let Some(index) = self.orders_by_destination.get_mut(&previous.conclude_destination)
+            {
+                index.remove(&(previous.creation_block_height, key.clone()));
+            }
+        }
+        if !order.is_concluded {
+            self.orders_by_destination
+                .entry(order.conclude_destination.clone())
+                .or_default()
+                .insert((order.creation_block_height, key), order_id);
+        }
+        history.insert(block_height, order);
         Ok(())
     }
 
@@ -1647,6 +1692,17 @@ impl ApiServerInMemoryStorage {
             v.retain(|k, _| k <= &block_height);
             !v.is_empty()
         });
+        self.orders_by_destination.clear();
+        for (id, history) in &self.orders_table {
+            let order = history.last_key_value().expect("nonempty history").1;
+            if !order.is_concluded {
+                let key = self.order_id_sort_key(id)?;
+                self.orders_by_destination
+                    .entry(order.conclude_destination.clone())
+                    .or_default()
+                    .insert((order.creation_block_height, key), *id);
+            }
+        }
 
         Ok(())
     }
