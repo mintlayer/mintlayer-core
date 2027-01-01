@@ -342,8 +342,6 @@ def rpc_addr(n):
 
 def rpc_url(datadir, i, chain, rpchost):
     rpc_u, rpc_p = get_auth_cookie(datadir)
-    print(rpc_u)
-    print(rpc_p)
     host = '127.0.0.1'
     port = rpc_port(i)
     if rpchost:

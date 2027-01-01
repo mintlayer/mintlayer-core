@@ -31,6 +31,43 @@ pub trait WalletEvents: Sync + Send + 'static {
     fn del_transaction(&self, id: U31, source_id: OutPointSourceId);
 }
 
+/// A replacement scan first resets the previous mempool, then adds the new
+/// transactions. Only the last update for each account/transaction is visible
+/// once the write commits. Dropping the buffer on rollback publishes nothing.
+#[derive(Default)]
+pub(crate) struct MempoolUpdates {
+    updates:
+        std::sync::Mutex<std::collections::BTreeMap<(U31, OutPointSourceId), Option<WalletTx>>>,
+}
+
+impl WalletEvents for MempoolUpdates {
+    fn new_block(&self) {
+        unreachable!("a mempool scan cannot connect a block")
+    }
+
+    fn set_transaction(&self, id: U31, tx: &WalletTx) {
+        self.updates
+            .lock()
+            .expect("mempool event lock")
+            .insert((id, tx.id()), Some(tx.clone()));
+    }
+
+    fn del_transaction(&self, id: U31, source: OutPointSourceId) {
+        self.updates.lock().expect("mempool event lock").insert((id, source), None);
+    }
+}
+
+impl MempoolUpdates {
+    pub fn publish(self, events: &impl WalletEvents) {
+        for ((account, source), update) in self.updates.into_inner().expect("mempool event lock") {
+            match update {
+                Some(tx) => events.set_transaction(account, &tx),
+                None => events.del_transaction(account, source),
+            }
+        }
+    }
+}
+
 pub struct WalletEventsNoOp;
 
 impl WalletEvents for WalletEventsNoOp {

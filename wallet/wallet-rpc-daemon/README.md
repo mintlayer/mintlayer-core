@@ -3,7 +3,22 @@
 This crate provides the ability to control a Mintlayer wallet via RPC. It exposes methods
 to generate addresses, query balances, submit transactions, stake coins and more.
 
-At the moment, the wallet needs to connect to a full node to be operational.
+A hot wallet needs a reachable full node at startup. If the upstream WebSocket closes
+later, the daemon keeps the wallet open and reconnects to the same address. It rereads
+the node cookie on each attempt, or reuses the configured username and password.
+It checks the genesis block before using a connection. Retries continue with randomized
+backoff capped at 30 seconds between attempts. A single slow request does not by itself
+cause a reconnect.
+
+Node-dependent calls can fail during an outage. Once the node catches up, the wallet
+resumes from its saved chain state, refreshes the node's mempool policy and subscription,
+and reconciles the current mempool. This restores current state, not a history of every
+event during the gap. Cold wallets do not use this connection.
+
+Reconnection does not retry interrupted commands. If a transaction submission loses its
+response, check the transaction ID before sending anything again: the node may already
+have accepted it. The wallet's normal periodic reconciliation of pending transactions
+still applies.
 
 ## Available commands for the wallet RPC
 

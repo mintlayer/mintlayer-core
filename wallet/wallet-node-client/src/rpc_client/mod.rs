@@ -15,11 +15,16 @@
 
 pub mod client_impl;
 pub mod cold_wallet_client;
+mod reconnect;
+
+use reconnect::Session;
 
 use std::sync::Arc;
 
 use common::{
-    address::AddressError, chain::ChainConfig, primitives::per_thousand::PerThousandParseError,
+    address::AddressError,
+    chain::{ChainConfig, Transaction},
+    primitives::{Id, per_thousand::PerThousandParseError},
 };
 use rpc::{ClientError, ClientErrorExt as _, RpcAuthData, RpcWsClient, new_ws_client};
 
@@ -42,6 +47,16 @@ pub enum NodeRpcError {
     DecodingError(#[from] serialization::hex::HexError),
     #[error("Client creation error: {0}")]
     ClientCreationError(ClientError),
+    #[error("Node RPC genesis does not match the configured chain")]
+    WrongNetwork,
+    #[error(
+        "Submission outcome unknown for transaction {tx_id:x}; check its status before retrying"
+    )]
+    SubmissionOutcomeUnknown {
+        tx_id: Id<Transaction>,
+        #[source]
+        source: ClientError,
+    },
     #[error("Response error: {0}")]
     ResponseError(ClientError),
     #[error("Address error: {0}")]
@@ -224,6 +239,8 @@ impl NodeInterfaceError for NodeRpcError {
             },
 
             NodeRpcError::InitializationError(_)
+            | NodeRpcError::SubmissionOutcomeUnknown { .. }
+            | NodeRpcError::WrongNetwork
             | NodeRpcError::DecodingError(_)
             | NodeRpcError::ClientCreationError(_)
             | NodeRpcError::AddressError(_)
@@ -280,13 +297,16 @@ impl NodeRpcError {
         match self {
             // The client could not be created or the call did not reach the node (or its
             // response was lost) because of a broken connection.
-            NodeRpcError::ClientCreationError(err) | NodeRpcError::ResponseError(err) => {
+            NodeRpcError::ClientCreationError(err)
+            | NodeRpcError::ResponseError(err)
+            | NodeRpcError::SubmissionOutcomeUnknown { source: err, .. } => {
                 err.is_connection_error()
             }
             // The initial connection check failed; the cause is either a connection problem or
             // an application-level error, both classified by the wrapped error.
             NodeRpcError::InitializationError(err) => err.is_connection_error(),
-            NodeRpcError::DecodingError(_)
+            NodeRpcError::WrongNetwork
+            | NodeRpcError::DecodingError(_)
             | NodeRpcError::AddressError(_)
             | NodeRpcError::PerThousandParseError(_) => false,
         }
@@ -304,14 +324,23 @@ impl ColdWalletClient {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NodeRpcClient {
-    rpc_client: Arc<RpcWsClient>,
+    rpc_client: tokio::sync::watch::Receiver<Session>,
     chain_config: Arc<ChainConfig>,
 }
 
+impl std::fmt::Debug for NodeRpcClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeRpcClient")
+            .field("generation", &self.connection_generation())
+            .finish_non_exhaustive()
+    }
+}
+
 impl NodeRpcClient {
-    pub async fn new(
+    /// A single connection for services that already supervise and replace their own clients.
+    pub async fn new_single_connection(
         chain_config: Arc<ChainConfig>,
         remote_socket_address: String,
         rpc_auth: RpcAuthData,
@@ -322,7 +351,11 @@ impl NodeRpcClient {
             new_ws_client(host, rpc_auth).await.map_err(NodeRpcError::ClientCreationError)?;
 
         let client = Self {
-            rpc_client: Arc::new(rpc_client),
+            rpc_client: tokio::sync::watch::channel(Session {
+                client: Arc::new(rpc_client),
+                generation: 0,
+            })
+            .1,
             chain_config,
         };
 
@@ -334,9 +367,10 @@ impl NodeRpcClient {
         Ok(client)
     }
 
-    /// Direct access to the underlying WebSocket RPC client, e.g. for subscriptions.
-    pub fn ws_client(&self) -> &rpc::RpcWsClient {
-        &self.rpc_client
+    /// Snapshot the current socket for one operation. No watch guard lives across an await.
+    /// Never replay a request on a new socket: the old node may already have applied it.
+    pub fn ws_client(&self) -> Arc<RpcWsClient> {
+        Arc::clone(&self.rpc_client.borrow().client)
     }
 }
 

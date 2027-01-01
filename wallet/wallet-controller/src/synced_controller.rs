@@ -1570,6 +1570,14 @@ where
         // end up having a bogus unconfirmed tx in the wallet; after that, any new tx created by
         // the wallet has a chance to be an orphan if it happens to consume some outputs of the
         // bogus tx.
+        // Signing (in particular hardware approval) can outlive the session that
+        // supplied the tip and policy. Never hand that send to the replacement.
+        if self.rpc_client.connection_generation().is_none() {
+            return Err(ControllerError::SyncError(
+                "Node disconnected before submission; synchronize and review the transaction again"
+                    .into(),
+            ));
+        }
         self.rpc_client
             .submit_transaction(tx.clone(), Default::default())
             .await

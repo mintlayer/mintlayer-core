@@ -37,10 +37,7 @@ use api_server_common::storage::{
 };
 use backoff::ReconnectBackoff;
 use common::chain::ChainConfig;
-use node_comm::{
-    make_rpc_client,
-    rpc_client::{NodeRpcClient, NodeRpcError},
-};
+use node_comm::rpc_client::{NodeRpcClient, NodeRpcError};
 use randomness::Rng;
 use rpc::RpcAuthData;
 
@@ -258,7 +255,7 @@ async fn supervise_sync<S: ApiServerStorage>(
                     // output; expiry is treated like any other connection failure.
                     let connection = tokio::time::timeout(
                         CONNECT_TIMEOUT,
-                        make_rpc_client(
+                        NodeRpcClient::new_single_connection(
                             Arc::clone(chain_config),
                             node_rpc_address.clone(),
                             node_rpc_auth.clone(),

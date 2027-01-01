@@ -30,7 +30,7 @@ use common::{
     primitives::time::Time,
 };
 use logging::log;
-use node_comm::make_rpc_client;
+use node_comm::rpc_client::NodeRpcClient;
 use node_lib::default_rpc_config;
 use rpc::RpcAuthData;
 use std::sync::{Arc, RwLock};
@@ -159,9 +159,13 @@ async fn main() -> Result<(), ApiServerWebServerInitError> {
         rpc_auth.clone(),
     );
 
-    let rpc_client = make_rpc_client(chain_config.clone(), rpc_address.to_string(), rpc_auth)
-        .await
-        .map_err(ApiServerWebServerInitError::RpcError)?;
+    let rpc_client = NodeRpcClient::new_single_connection(
+        chain_config.clone(),
+        rpc_address.to_string(),
+        rpc_auth,
+    )
+    .await
+    .map_err(ApiServerWebServerInitError::RpcError)?;
 
     let rpc_client = Arc::new(rpc_client);
 

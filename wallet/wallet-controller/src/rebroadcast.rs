@@ -152,6 +152,16 @@ impl RepushTracker {
         })
     }
 
+    /// A different node or a restarted mempool cannot corroborate old prune evidence.
+    /// Keep the retry budget, backoff and stuck markers intact.
+    pub fn forget_node_observations(&mut self) {
+        self.absence_streaks.clear();
+        for state in self.entries.values_mut() {
+            state.node_observed = false;
+            state.last_rejection = None;
+        }
+    }
+
     /// Drops state for transactions that are no longer pending, so that the
     /// tracker does not accumulate entries for confirmed/pruned transactions.
     pub fn retain_where(&mut self, mut keep: impl FnMut(&Id<Transaction>) -> bool) {
@@ -570,6 +580,21 @@ mod tests {
         let ordered = topological_order(&pending);
         assert_eq!(ordered.len(), 3);
         assert!(ordered.contains(&test_id(3)));
+    }
+
+    #[test]
+    fn changing_nodes_drops_evidence_but_not_the_retry_schedule() {
+        let mut tracker = RepushTracker::new();
+        let id = test_id(1);
+        tracker.on_rejected(&id, now());
+        tracker.bump_absence(&id);
+        assert!(tracker.has_recent_rejection(&id, now()));
+        let due = tracker.next_wake().unwrap();
+        tracker.forget_node_observations();
+        assert_eq!(tracker.absence_streak(&id), 0);
+        assert!(!tracker.has_recent_rejection(&id, now()));
+        assert_eq!(tracker.next_wake(), Some(due));
+        assert!(!tracker.is_due(&id, now()));
     }
 
     #[test]
