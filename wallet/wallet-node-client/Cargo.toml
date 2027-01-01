@@ -15,6 +15,7 @@ logging = { path = "../../logging" }
 mempool = { path = "../../mempool" }
 node-lib = { path = "../../node-lib" }
 p2p = { path = "../../p2p" }
+randomness = { path = "../../randomness" }
 rpc = { path = "../../rpc" }
 serialization = { path = "../../serialization" }
 subsystem = { path = "../../subsystem" }
@@ -36,6 +37,7 @@ tokio = { workspace = true, default-features = false, features = [
   "net",
   "rt",
   "sync",
+  "time",
 ] }
 tower.workspace = true
 
@@ -43,6 +45,7 @@ tower.workspace = true
 chainstate-storage = { path = "../../chainstate/storage" }
 rpc = { path = "../../rpc", features = ["test-support"] }
 strum.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [build-dependencies]
 build_utils = { path = "../../utils/build_utils" }

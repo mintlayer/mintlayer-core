@@ -4210,6 +4210,7 @@ dependencies = [
  "mockall",
  "node-lib",
  "p2p",
+ "randomness",
  "rpc",
  "serde_json",
  "serialization",

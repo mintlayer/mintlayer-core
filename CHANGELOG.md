@@ -198,6 +198,12 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
       file is no longer silently overridden by the command line or the environment.
 
 ### Fixed
+  - Wallet:
+    - After a node RPC disconnect, `wallet-rpc-daemon` and the local hot wallet CLI
+      reconnect automatically to the configured node, verify its genesis block, and
+      resume block and mempool synchronization without reopening the wallet. Calls
+      interrupted by an outage can still fail. The reconnect does not replay them;
+      check transaction status before retrying a submission whose response was lost.
   - Node:
     - the timestamp search (`node_find_timestamps_for_staking` and
       `blockprod_collect_timestamp_search_data_e2e`) no longer panics on pools that have

@@ -45,6 +45,7 @@ pub struct TestFramework {
     pub node_manager_task: subsystem::ManagerJoinHandle,
     pub test_root: TestRoot,
     pub rpc_server: rpc::Rpc,
+    pub node_rpc_addr: std::net::SocketAddr,
 }
 
 impl TestFramework {
@@ -148,6 +149,7 @@ impl TestFramework {
             node_manager_task,
             test_root,
             rpc_server,
+            node_rpc_addr,
         }
     }
 
@@ -182,6 +184,7 @@ impl TestFramework {
             node_manager_task,
             test_root,
             rpc_server,
+            node_rpc_addr: _,
         } = self;
 
         let wallet_handle = wallet_service.handle();
