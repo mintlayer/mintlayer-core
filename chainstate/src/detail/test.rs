@@ -196,9 +196,20 @@ fn rejected_block_report_levels() {
     // part of the normal operation and a failure of this node is an error.
     assert_eq!(
         rejected_block_report(&BlockError::CheckBlockFailed(
-            CheckBlockError::MerkleRootMismatch { block_id }
+            CheckBlockError::InvalidParent {
+                block_id,
+                parent_block_id: block_id.into()
+            }
         )),
         (log::Level::Warn, "Rejected", "error class: BadBlock")
+    );
+    // A block whose body doesn't match its header is rejected, but its id is not blamed.
+    let mutated = BlockError::CheckBlockFailed(CheckBlockError::MerkleRootMismatch { block_id });
+    assert_eq!(mutated.classify(), BlockProcessingErrorClass::MutatedBlock);
+    assert!(!mutated.classify().block_should_be_invalidated());
+    assert_eq!(
+        rejected_block_report(&mutated),
+        (log::Level::Warn, "Rejected", "error class: MutatedBlock")
     );
     assert_eq!(
         rejected_block_report(&BlockError::PrevBlockNotFoundForNewBlock(block_id)),

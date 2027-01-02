@@ -1350,8 +1350,9 @@ fn log_rejected(block_id: Id<Block>, pool_id: Option<PoolId>, origin: &str, err:
 
 /// The level and the wording of the report of a rejected block.
 ///
-/// The level follows the error class, so that the log tells a misbehaving peer (`BadBlock`)
-/// apart from a block that may become valid later (`TemporarilyBadBlock`, e.g. a block from
+/// The level follows the error class, so that the log tells a misbehaving peer (`BadBlock`,
+/// or `MutatedBlock` for a block whose data doesn't match its id) apart from a block that may
+/// become valid later (`TemporarilyBadBlock`, e.g. a block from
 /// the future, which is part of normal operation) and from a storage or invariant failure
 /// of this node (`General`). Two kinds of errors are special cases of the wording only: a
 /// block that this node already knows is a repeated submission rather than a failure of the
@@ -1375,6 +1376,9 @@ fn rejected_block_report(err: &BlockError) -> (log::Level, &'static str, &'stati
                 "Rejected",
                 "error class: TemporarilyBadBlock",
             ),
+            BlockProcessingErrorClass::MutatedBlock => {
+                (log::Level::Warn, "Rejected", "error class: MutatedBlock")
+            }
             BlockProcessingErrorClass::General => {
                 (log::Level::Error, "Rejected", "error class: General")
             }

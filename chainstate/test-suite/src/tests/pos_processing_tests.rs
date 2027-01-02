@@ -458,14 +458,33 @@ fn pos_block_signature(#[case] seed: Seed) {
     .expect("should be able to mine");
     let consensus_data = ConsensusData::PoS(Box::new(pos_data));
 
-    tf.make_block_builder()
+    let block = tf
+        .make_block_builder()
         .with_consensus_data(consensus_data)
         .with_block_signing_key(staking_sk)
         .with_timestamp(block_timestamp)
         .with_reward(reward_outputs)
-        .build_and_process(&mut rng)
-        .unwrap()
-        .unwrap();
+        .build(&mut rng);
+    let block_id = block.get_id();
+
+    // The signature is not part of the block id, so a copy of the valid block with the signature
+    // stripped has the same id. Rejecting such a copy must not mark the id as invalid.
+    let mut unsigned_block = block.clone();
+    *unsigned_block.header_mut() = block.header().header().clone().with_no_signature();
+    assert_eq!(unsigned_block.get_id(), block_id);
+    assert_eq!(
+        tf.process_block(unsigned_block, BlockSource::Peer).unwrap_err(),
+        ChainstateError::ProcessBlockError(BlockError::CheckBlockFailed(
+            CheckBlockError::ConsensusVerificationFailed(ConsensusVerificationError::PoSError(
+                ConsensusPoSError::BlockSignatureError(
+                    BlockSignatureError::BlockSignatureNotFound(block_id)
+                )
+            ))
+        ))
+    );
+    assert!(tf.block_index_opt(&block_id).is_none());
+
+    tf.process_block(block, BlockSource::Local).unwrap().unwrap();
 }
 
 // PoS consensus activates on height 1.
